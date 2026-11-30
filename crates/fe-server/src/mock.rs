@@ -33,11 +33,13 @@ pub struct MockConfig {
     pub max_context: usize,
     /// Prompt tokens reported as served from a prompt cache (at most the prompt length - 1); 0 = none.
     pub cached_prompt_tokens: usize,
+    /// A fixed raw completion (model markup and all) instead of the canned reply: tests of the output parser through the API.
+    pub reply: Option<String>,
 }
 
 impl Default for MockConfig {
     fn default() -> Self {
-        Self { delay: Duration::from_millis(5), burst: 1, prefill_tps: 0.0, max_batch: 4, max_context: 131_072, cached_prompt_tokens: 0 }
+        Self { delay: Duration::from_millis(5), burst: 1, prefill_tps: 0.0, max_batch: 4, max_context: 131_072, cached_prompt_tokens: 0, reply: None }
     }
 }
 
@@ -75,7 +77,10 @@ fn run(tok: &Tok, cfg: &MockConfig, req: GenRequest, sink: TokenSink) {
         Ok(s) => s,
         Err(e) => return sink.finish(done(FinishReason::Error(format!("mock: {e}")))),
     };
-    let plan = plan_response(&prompt);
+    let plan = match &cfg.reply {
+        Some(t) => Plan { text: t.clone(), long: false, stall: false },
+        None => plan_response(&prompt),
+    };
     let canned = match tok.encode(&plan.text) {
         Ok(ids) => ids,
         Err(e) => return sink.finish(done(FinishReason::Error(format!("mock: {e}")))),

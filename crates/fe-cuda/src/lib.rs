@@ -120,6 +120,10 @@ impl Context {
         c.bind()?;
         Ok(c)
     }
+    /// The raw context handle (for a helper thread that makes it current itself).
+    pub fn raw(&self) -> CUcontext {
+        self.ctx
+    }
     /// Device ordinal of this context.
     pub fn device_id(&self) -> i32 {
         self.dev as i32
@@ -200,6 +204,17 @@ impl DevPtr {
     pub fn is_null(self) -> bool {
         self.0 == 0
     }
+}
+
+/// The calling thread's current context (raw handle; null when none), for code that switches contexts and restores them.
+pub fn current_ctx_raw() -> CUcontext {
+    let mut c: CUcontext = std::ptr::null_mut();
+    unsafe { cuCtxGetCurrent(&mut c) };
+    c
+}
+/// Makes a raw context (from [`current_ctx_raw`]) current again; a null handle leaves the thread without one.
+pub fn set_current_ctx_raw(c: CUcontext) {
+    unsafe { cuCtxSetCurrent(c) };
 }
 
 /// Owned device allocation of `len` elements of `T`.
@@ -766,6 +781,33 @@ impl Stream {
     pub fn sync(&self) -> Result<()> {
         cu!(cuStreamSynchronize(self.s))
     }
+    /// Waits for the stream at most `secs` seconds: Ok(true) when its work is done, Ok(false) on the time limit (the work is
+    /// still queued: a stream that waits on a host flag nobody writes would otherwise block for ever). Spins on cuStreamQuery.
+    pub fn sync_within(&self, secs: f64) -> Result<bool> {
+        let t0 = std::time::Instant::now();
+        let mut n = 0u64;
+        loop {
+            let r = unsafe { cuStreamQuery(self.s) };
+            if r == CUDA_SUCCESS {
+                return Ok(true);
+            }
+            // 600: CUDA_ERROR_NOT_READY (work still queued)
+            if r != 600 {
+                return check(r, "cuStreamQuery").map(|_| true);
+            }
+            n += 1;
+            if n % 1024 == 0 {
+                if t0.elapsed().as_secs_f64() > secs {
+                    return Ok(false);
+                }
+                // past a second (a stuck or very long wait) the thread yields between polls
+                if t0.elapsed().as_secs() >= 1 {
+                    std::thread::yield_now();
+                }
+            }
+            std::hint::spin_loop();
+        }
+    }
     /// Enqueue `f<<<grid, block, smem, self>>>(args...)`.
     ///
     /// # Safety
@@ -895,6 +937,16 @@ unsafe impl Sync for Graph {}
 impl Graph {
     pub fn launch(&self, s: &Stream) -> Result<()> {
         cu!(cuGraphLaunch(self.e, s.s))
+    }
+    /// The executable graph handle (launches from another thread: `ffi::cuGraphLaunch` with the owning context current).
+    pub fn raw_exec(&self) -> usize {
+        self.e as usize
+    }
+    /// Node count of the captured graph (0 if it cannot be read).
+    pub fn nodes(&self) -> usize {
+        let mut n = 0usize;
+        let r: Result<()> = cu!(cuGraphGetNodes(self.g, std::ptr::null_mut(), &mut n));
+        if r.is_ok() { n } else { 0 }
     }
 }
 impl Drop for Graph {

@@ -14,6 +14,10 @@ pub mod engine;
 pub mod fnext;
 #[cfg(feature = "ferrite")]
 pub mod ferrite;
+#[cfg(feature = "glm")]
+pub mod glm;
+#[cfg(feature = "glm")]
+pub mod glm_lanes;
 #[cfg(feature = "ink")]
 pub mod ink;
 #[cfg(feature = "ink")]

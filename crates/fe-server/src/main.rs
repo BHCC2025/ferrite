@@ -16,7 +16,7 @@ use fe_server::tokenizer::Tok;
 /// `fe-server --version`: the release and the engines this binary was built with
 static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let mut e = vec!["mock"];
-    for (on, name) in [(cfg!(feature = "ferrite"), "ferrite"), (cfg!(feature = "fnext"), "fnext"), (cfg!(feature = "dsc"), "dsc"), (cfg!(feature = "ink"), "ink"), (cfg!(feature = "xe"), "xe")] {
+    for (on, name) in [(cfg!(feature = "ferrite"), "ferrite"), (cfg!(feature = "fnext"), "fnext"), (cfg!(feature = "dsc"), "dsc"), (cfg!(feature = "ink"), "ink"), (cfg!(feature = "glm"), "glm"), (cfg!(feature = "xe"), "xe")] {
         if on {
             e.push(name);
         }
@@ -131,10 +131,11 @@ async fn serve(args: Args) -> Result<()> {
                 max_batch: args.max_concurrent.unwrap_or(4),
                 max_context: args.max_model_len,
                 cached_prompt_tokens: 0,
+                reply: None,
             },
         ))
     } else {
-        if args.engine == "fake" { fake_engine(&args, &tok)? } else if args.engine == "fnext" { fnext_engine(&args)? } else if args.engine == "dsc" { dsc_engine(&args)? } else if args.engine == "ink" { ink_engine(&args)? } else if args.engine == "xe" || args.engine == "xe-batch" { xe_engine(&args)? } else { real_engine(&args)? }
+        if args.engine == "fake" { fake_engine(&args, &tok)? } else if args.engine == "fnext" { fnext_engine(&args)? } else if args.engine == "dsc" { dsc_engine(&args)? } else if args.engine == "ink" { ink_engine(&args)? } else if args.engine == "glm" { glm_engine(&args)? } else if args.engine == "xe" || args.engine == "xe-batch" { xe_engine(&args)? } else { real_engine(&args)? }
     };
     let info = engine.info();
     let cfg = ServerConfig {
@@ -289,6 +290,18 @@ fn ink_engine(args: &Args) -> Result<Arc<dyn Engine>> {
 #[cfg(not(feature = "ink"))]
 fn ink_engine(_: &Args) -> Result<Arc<dyn Engine>> {
     bail!("this fe-server was built without the Inkling engine: build with --features ink")
+}
+
+/// `--engine glm`: GLM-5.3 (model folder glm53-t-v1 in --weights-dir or --model-dir) on the visible cards (GLM_* environment, see fe_server::glm).
+#[cfg(feature = "glm")]
+fn glm_engine(args: &Args) -> Result<Arc<dyn Engine>> {
+    let dir = args.weights_dir.clone().unwrap_or_else(|| args.model_dir.clone());
+    Ok(Arc::new(fe_server::glm::GlmEngine::start(dir, args.max_model_len)?))
+}
+
+#[cfg(not(feature = "glm"))]
+fn glm_engine(_: &Args) -> Result<Arc<dyn Engine>> {
+    bail!("this fe-server was built without the GLM engine: build with --features glm")
 }
 
 /// `--engine fnext`: Qwen3.8-Flash-Next from GGUF (FNEXT_MODEL, FNEXT_COUNTS, FNEXT_THREADS, FNEXT_MTP ...).

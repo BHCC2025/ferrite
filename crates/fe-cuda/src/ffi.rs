@@ -84,6 +84,7 @@ unsafe extern "C" {
     pub fn cuDevicePrimaryCtxRetain(ctx: *mut CUcontext, d: CUdevice) -> CUresult;
     pub fn cuDevicePrimaryCtxRelease_v2(d: CUdevice) -> CUresult;
     pub fn cuCtxSetCurrent(ctx: CUcontext) -> CUresult;
+    pub fn cuCtxGetCurrent(ctx: *mut CUcontext) -> CUresult;
     pub fn cuCtxSynchronize() -> CUresult;
 
     pub fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
@@ -118,6 +119,7 @@ unsafe extern "C" {
     pub fn cuCtxGetStreamPriorityRange(least: *mut c_int, greatest: *mut c_int) -> CUresult;
     pub fn cuStreamDestroy_v2(s: CUstream) -> CUresult;
     pub fn cuStreamSynchronize(s: CUstream) -> CUresult;
+    pub fn cuStreamQuery(s: CUstream) -> CUresult;
     pub fn cuStreamWaitEvent(s: CUstream, e: CUevent, flags: c_uint) -> CUresult;
     pub fn cuStreamBeginCapture_v2(s: CUstream, mode: c_int) -> CUresult;
     pub fn cuStreamEndCapture(s: CUstream, g: *mut CUgraph) -> CUresult;
@@ -143,6 +145,7 @@ unsafe extern "C" {
 
     pub fn cuGraphInstantiateWithFlags(e: *mut CUgraphExec, g: CUgraph, flags: u64) -> CUresult;
     pub fn cuGraphLaunch(e: CUgraphExec, s: CUstream) -> CUresult;
+    pub fn cuGraphGetNodes(g: CUgraph, nodes: *mut *mut std::ffi::c_void, n: *mut usize) -> CUresult;
     pub fn cuGraphExecDestroy(e: CUgraphExec) -> CUresult;
     pub fn cuGraphDestroy(g: CUgraph) -> CUresult;
 }

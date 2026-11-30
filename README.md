@@ -59,6 +59,15 @@ and each guide has the full tables, the long-context figures and how they were m
   ([Build, download, start](#build-download-start)).
 - Operating systems, drivers and memory for each row are under [Requirements](#requirements).
 
+### GLM-5.3 (engine only, model not published)
+
+Ferrite also has an engine for **GLM-5.3**, a 753B-parameter mixture-of-experts model, split between four cards and
+host memory (`--features glm`, `--engine glm`). It is not a row of the table above because **the model folder it
+reads is not published and the converter that makes one is not in this repository**. Measured on one machine (four
+cards: three 24 GB, one 16 GB; two CPU sockets; 256 GB of memory): 17.1 tokens/s without drafting, 25.0 on code with
+MTP drafting, 29 to 31 on edits, at a 128K-token context. The guide, with the model format, the build, the launch
+settings and every switch: [docs/glm.md](docs/glm.md).
+
 ## What you get
 
 - **An OpenAI-compatible API** at `http://<your machine>:8000/v1`: `/v1/chat/completions`, `/v1/completions`,
@@ -88,6 +97,7 @@ Each guide has the commands for its row, with the folder to set and the disk spa
 | Qwen3.8-Flash-Next | `FE_KARCH=sm_120a cargo build --release -p fe-server --features ferrite,fnext` | `scripts/fetch-flashnext.sh` | `tools/serve-fnext.sh` |
 | DeepSeek-V4.1-Flash Coder | `cargo build --release -p fe-server --features dsc -p fe-dsc` | `scripts/fetch-deepseek.sh` | `tools/serve-dsc.sh` |
 | Inkling-2-Mini | `FE_KARCH=sm_120a cargo build --release -p fe-server --features ink -p fe-ink` (on a DGX Spark without `FE_KARCH`) | `scripts/fetch-inkling.sh` | `tools/serve-ink.sh` |
+| GLM-5.3 (model not published) | `cargo build --release -p fe-server --features glm -p fe-glm` | none: no published model folder | `fe-server --engine glm` with the settings in [docs/glm.md](docs/glm.md#start) |
 
 - `FE_KARCH` names the card the GPU kernels are built for. It is needed only when the build machine does not hold
   that card: without it the build uses the card `nvidia-smi` reports.
@@ -188,7 +198,7 @@ again (finished steps are skipped):
 curl -fsSL https://raw.githubusercontent.com/BHCC2025/ferrite/main/scripts/install.sh | bash
 ```
 
-It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.9.9` pins one; a few minutes
+It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.10.0` pins one; a few minutes
 the first time: rustup, the pinned toolchains, `cargo build`) and puts the models into
 `/var/tmp/models` (`FERRITE_MODELS`). It starts the server in the background (log `~/ferrite/logs/server-8000.log`;
 stop it with `~/ferrite/scripts/ferritectl.sh stop`) and sends it a test request. `--no-serve` stops after the

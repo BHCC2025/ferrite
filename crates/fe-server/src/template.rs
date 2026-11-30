@@ -19,6 +19,9 @@ pub struct ChatTemplate {
     pub dsml: bool,
     /// The template writes Inkling-2 typed messages (`<|content_thinking|>`, `<|content_invoke_tool_json|>`): the reply is read by `crate::inkling`
     pub inkling: bool,
+    /// The template writes GLM tool calls (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`) and always opens a
+    /// reasoning block (`<|assistant|><think>`)
+    pub glm: bool,
     env: Environment<'static>,
     /// Special-token variables HF passes to every render (`bos_token`, `eos_token`, ...).
     special_tokens: Map<String, Json>,
@@ -68,8 +71,9 @@ impl ChatTemplate {
         env.add_function("strftime_now", strftime_now);
         let dsml = source.contains("｜DSML｜");
         let inkling = source.contains("<|content_thinking|>") && source.contains("<|content_invoke_tool_json|>");
+        let glm = source.contains("<arg_key>") && source.contains("<|assistant|>");
         env.add_template_owned(TEMPLATE_NAME, source).context("compiling chat template")?;
-        Ok(Self { dsml, inkling, env, special_tokens })
+        Ok(Self { dsml, inkling, glm, env, special_tokens })
     }
 
     /// Render a conversation. `messages` / `tools` are OpenAI-format JSON, already normalized

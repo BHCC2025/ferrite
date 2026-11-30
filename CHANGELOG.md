@@ -4,6 +4,46 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-11-29
+
+### Added
+
+- **A GLM-5.3 engine (experimental): `fe-server --features glm`, started with `--engine glm`.** GLM-5.3 is a 753B-parameter
+  mixture-of-experts model, far larger than the cards, so the engine splits it between the cards and host memory:
+  - **Cards:** every layer's attention and dense parts, and the most-used routed experts, on four cards in a chain.
+  - **RAM:** the other routed experts stay in host memory, on their NUMA nodes, and are computed there by a new CPU
+    pool, `crates/fe-tq`. Nothing is moved after the load.
+  - **Drafting:** the model's own MTP layer drafts the next tokens (confidence-gated chains), and copy drafting
+    (`GLM_DRAFT_COPY`, off by default) copies runs from the prompt for edits. A drafted reply is token for token the
+    reply without drafting.
+  - **API:** reasoning, GLM tool calls returned as OpenAI tool calls (string arguments byte for byte), streaming, the
+    prompt cache (`GLM_PREFIX=1`) and a park pool for earlier conversations (`GLM_PARK`).
+  - **New crates:** `fe-glm` (the engine), `fe-glmt` and the kernel crates `k-glm` / `k-glmt` (card kernels),
+    `fe-tq` (CPU kernels and pool).
+- **The model is not published, and the converter is not in this repository.** The engine reads model folders in the
+  `glm53-t-v1` format ([docs/glm.md](docs/glm.md) describes it), made from the released FP8 checkpoint by a quantizer
+  that is not part of Ferrite.
+- **Speed (measured)** on one machine with four cards (three 24 GB RTX PRO 4000 Blackwell and one 16 GB RTX 5060 Ti) and
+  two CPU sockets with 256 GB of memory, one request, a 128K-token context window, the launch settings in
+  [docs/glm.md](docs/glm.md):
+  - without drafting: 17.1 tokens/s;
+  - drafted: 25.0 tokens/s on code, 25.0 on a coding-agent turn, 24.8 on prose;
+  - drafted edits: 29 to 31 tokens/s.
+- **Two more switches measured +2.0% each, same output, still off by default:** `GLM_TQ_CHAIN=1` (the CPU side of a
+  drafted pass as one chain of calls on the pool) and `GLM_FILL=1` (a pass starts with the pending token and the first
+  draft while the deeper drafts are made).
+- **Engine paths that passed their checks but are off by default** (the measured launch turns them on): `GLM_SGU`,
+  `GLM_K2`, `GLM_GW`, `GLM_GD`, `GLM_KCOPY`, `GLM_TQ_REC`, `GLM_HOST_CPUS` and the `GLM_PF_*` prompt-path settings. The full
+  list with defaults is in [docs/glm.md](docs/glm.md#settings).
+
+### Changed
+
+- **Other engines:** the shared code changes are additions, and the unit tests of every other crate pass; no output or speed
+  measurement of the other engines was made for this release. The additions: `fe-cuda` gains a few
+  helpers (current-context save and restore, a stream wait with a time limit, graph node counts), and the server reads
+  GLM tool calls and GLM's reasoning switch only when the chat template is GLM's.
+- Version 0.10.0.
+
 ## [0.9.9] - 2026-11-25
 
 ### Changed

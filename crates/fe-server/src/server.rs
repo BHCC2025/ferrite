@@ -841,7 +841,7 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
     let add_gen = req.add_generation_prompt.unwrap_or(true) && !continue_final;
     let offered = ToolSet::from_openai(template_tools.as_deref().unwrap_or(&[]));
     let mut forced: Option<ForcedCall> = match &choice {
-        _ if ink => None,
+        _ if ink || s.template.glm => None,
         _ if template_tools.is_none() || !add_gen => None,
         ToolChoice::Required => {
             // one function offered: that is the call; several: the name is the model's choice among them (constrained below)
@@ -860,8 +860,11 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
                 kwargs.entry("enable_thinking").or_insert(Json::Bool(false));
             }
             e if !kwargs.contains_key("reasoning_effort") => {
+                // the GLM template knows low and high (anything else is its own default, max)
                 let mapped = match e {
                     "minimal" | "low" => "low",
+                    "medium" | "high" if s.template.glm => "high",
+                    _ if s.template.glm => "max",
                     "medium" => "medium",
                     _ => "xhigh",
                 };
@@ -892,6 +895,11 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
         if let Some(t) = trimmed.strip_suffix("<|im_end|>") {
             prompt = t.to_string();
         }
+    }
+    // GLM-5.3: the template opens a reasoning block for every reply and has no switch. Thinking off closes the block at once, which is
+    // how the template itself writes a turn without reasoning (`<think></think>`).
+    if s.template.glm && add_gen && matches!(kwargs.get("enable_thinking"), Some(Json::Bool(false))) && prompt.ends_with("<think>") {
+        prompt.push_str("</think>");
     }
     let thinking = if ink {
         !matches!(kwargs.get("reasoning_effort"), Some(Json::String(e)) if e == "none") && !matches!(kwargs.get("reasoning_effort"), Some(Json::Number(n)) if n.as_f64() == Some(0.0))
@@ -971,6 +979,7 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
         dsml: s.template.dsml,
         forced,
         inkling: ink,
+        glm: s.template.glm,
     };
     let stream = req.stream.unwrap_or(false);
     Ok(Prepared {

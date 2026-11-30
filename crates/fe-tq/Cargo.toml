@@ -1,0 +1,25 @@
+[package]
+name = "fe-tq"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GLM-5.3 t-format routed experts on the CPU: AVX2 kernels (t2/t3/t4 x g8/g16/g32, 1-8 rows) and a NUMA-pinned expert executor"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+libc = "0.2"
+
+[features]
+# Builds cref/tq_ref.c (the C reference kernel, test only) with gcc and links it into tq-check.
+cref = []
+
+[[bin]]
+name = "tq-check"
+required-features = ["cref"]
+
+[[bin]]
+name = "tq-bench"
+
+[[bin]]
+name = "tq-batch"

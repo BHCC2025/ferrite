@@ -34,6 +34,9 @@ pub struct ParserConfig {
     pub forced: Option<ForcedCall>,
     /// Inkling-2 message markup (`<|message_model|><|content_thinking|>..<|end_message|>`, JSON tool calls): see `crate::inkling`.
     pub inkling: bool,
+    /// GLM tool calls (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`, the template's `glm` flag): a
+    /// `<tool_call>` body that is not JSON is also read in this form. Off for every other template.
+    pub glm: bool,
 }
 
 /// What the generation prompt was prefilled with to force a tool call (Qwen XML format).
@@ -202,6 +205,16 @@ fn lenient_json(raw: &str) -> Option<serde_json::Value> {
     Some(v)
 }
 
+/// [`typed_value`] for a GLM `<arg_value>`: a value the schema types as a string (and nothing else matched first) keeps its exact
+/// text, leading / trailing whitespace included. The template writes a string value as it is, so the model's own text is what a
+/// later turn renders (and a file written by a tool keeps its last newline); other types are trimmed and parsed as before.
+fn typed_value_glm(raw: &str, types: &[String]) -> serde_json::Value {
+    match typed_value(raw, types) {
+        serde_json::Value::String(_) => serde_json::Value::String(raw.to_string()),
+        v => v,
+    }
+}
+
 /// A collected DSML value typed by the schema types (empty = no schema: JSON if it parses, else the text as a string).
 fn typed_value(raw: &str, types: &[String]) -> serde_json::Value {
     use serde_json::Value;
@@ -244,6 +257,8 @@ pub struct OutputParser {
     /// Raw text consumed since `<tool_call>` opened, given back as content if it turns out not to be a call.
     raw_tool: String,
     dsml: bool,
+    /// GLM tool-call bodies are read too (see `ParserConfig::glm`)
+    glm: bool,
     /// deltas owed before any output is parsed (the ToolStart of a call the prompt opened by name)
     pending: Vec<Delta>,
     /// the prompt ended with `<function=`: a model that writes the opener again (`<tool_call>`, `<function=`) has it dropped
@@ -288,6 +303,7 @@ impl OutputParser {
             content_started: false,
             raw_tool: String::new(),
             dsml: cfg.dsml,
+            glm: cfg.glm,
         };
         if let Some(op) = dsml_opener {
             // the prompt ended with this text: what the model writes continues it
@@ -846,7 +862,7 @@ impl OutputParser {
                 self.buf.drain(..consumed);
                 self.mode = Mode::Content;
                 let raw = std::mem::take(&mut self.raw_tool);
-                if !self.emit_json_call(&body, out) {
+                if !self.emit_json_call(&body, out) && !(self.glm && self.emit_glm_call(&body, out)) {
                     // not a call after all: give the text back unchanged
                     let end = if closed { TOOL_END } else { "" };
                     self.emit_content(&format!("{raw}{body}{end}"), out);
@@ -970,6 +986,67 @@ impl OutputParser {
         self.reported_calls += 1;
         out.push(Delta::ToolStart { index, id: random_id("call_", 24), name: name.to_string() });
         out.push(Delta::ToolArgs { index, arguments: args });
+        true
+    }
+
+    /// A GLM call body, `NAME<arg_key>K</arg_key><arg_value>V</arg_value>...`; true if it was one. A string value is written as it is,
+    /// any other value as JSON (the template's rule): a value is typed by the tool's schema, without one it is JSON when it parses.
+    fn emit_glm_call(&mut self, body: &str, out: &mut Vec<Delta>) -> bool {
+        const K0: &str = "<arg_key>";
+        const K1: &str = "</arg_key>";
+        const V0: &str = "<arg_value>";
+        const V1: &str = "</arg_value>";
+        let body = body.trim();
+        let (name, mut rest) = match body.find(K0) {
+            Some(i) => (body[..i].trim(), &body[i..]),
+            None => (body, ""),
+        };
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '{' | '"')) {
+            return false;
+        }
+        let known = self.tools.as_ref().is_some_and(|t| t.names().any(|n| n == name));
+        if rest.is_empty() && !known {
+            return false;
+        }
+        let props = self.tools.as_ref().and_then(|t| t.properties(name)).cloned();
+        let mut args = serde_json::Map::new();
+        while let Some(r) = rest.trim_start().strip_prefix(K0) {
+            let Some(ke) = r.find(K1) else { return false };
+            let key = r[..ke].trim().to_string();
+            let Some(v) = r[ke + K1.len()..].trim_start().strip_prefix(V0) else { return false };
+            // the value ends at the closing tag that is followed by the next key or by the end of the body
+            let mut from = 0;
+            let end = loop {
+                match v[from..].find(V1) {
+                    Some(i) => {
+                        let after = v[from + i + V1.len()..].trim_start();
+                        if after.is_empty() || after.starts_with(K0) {
+                            break Some(from + i);
+                        }
+                        from += i + V1.len();
+                    }
+                    None => break None,
+                }
+            };
+            let (raw, next) = match end {
+                Some(i) => (&v[..i], &v[i + V1.len()..]),
+                None => (v, ""),
+            };
+            let types = props.as_ref().and_then(|p| p.get(&key)).map(crate::toolcall::extract_types_from_schema).unwrap_or_default();
+            args.insert(key, typed_value_glm(raw, &types));
+            rest = next;
+        }
+        if !rest.trim().is_empty() {
+            return false;
+        }
+        self.calls += 1;
+        if self.max_calls.is_some_and(|m| self.reported_calls >= m) {
+            return true;
+        }
+        let index = self.reported_calls;
+        self.reported_calls += 1;
+        out.push(Delta::ToolStart { index, id: random_id("call_", 24), name: name.to_string() });
+        out.push(Delta::ToolArgs { index, arguments: crate::pyjson::dumps(&serde_json::Value::Object(args), None) });
         true
     }
 
@@ -1116,7 +1193,7 @@ mod tests {
     }
 
     fn cfg(thinking: bool, tools_on: bool) -> ParserConfig {
-        ParserConfig { thinking, tools: tools_on.then(tools), max_tool_calls: None, dsml: false, forced: None, inkling: false }
+        ParserConfig { thinking, tools: tools_on.then(tools), max_tool_calls: None, dsml: false, forced: None, inkling: false, glm: false }
     }
 
     fn call(name: &str, args: serde_json::Value) -> (String, String, String) {
@@ -1129,6 +1206,43 @@ mod tests {
         assert_eq!(p.reasoning, "Let me think.\nOK.");
         assert_eq!(p.content, "The answer is 4.");
         assert!(p.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn glm_tool_calls() {
+        let text = "I should check.</think>Let me look.<tool_call>get_weather<arg_key>location</arg_key><arg_value>Paris</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>search<arg_key>query</arg_key><arg_value>a </arg_value> b</arg_value></tool_call>";
+        let p = parse(ParserConfig { glm: true, ..cfg(true, true) }, text);
+        assert_eq!(p.reasoning, "I should check.");
+        assert_eq!(p.content, "Let me look.");
+        assert_eq!(p.tool_calls.len(), 2);
+        assert_eq!(p.tool_calls[0].1, "get_weather");
+        let a: serde_json::Value = serde_json::from_str(&p.tool_calls[0].2).unwrap();
+        assert_eq!(a["location"], "Paris");
+        assert_eq!(a["days"], 3);
+        assert_eq!(p.tool_calls[1].1, "search");
+        let a: serde_json::Value = serde_json::from_str(&p.tool_calls[1].2).unwrap();
+        assert_eq!(a["query"], "a </arg_value> b");
+        // text after the tag that is no call stays content
+        let p = parse(ParserConfig { glm: true, ..cfg(false, true) }, "see <tool_call>this is prose</tool_call> ok");
+        assert!(p.tool_calls.is_empty() && p.content.contains("this is prose"));
+        // any other template: the same text is content, as before (a GLM body is read only with the GLM template)
+        let p = parse(cfg(true, true), text);
+        assert!(p.tool_calls.is_empty() && p.content.contains("<arg_key>location</arg_key>"));
+    }
+
+    #[test]
+    fn glm_string_values_keep_their_whitespace() {
+        // with a schema typing them as strings: a file's last newline and an edit's indentation survive; numbers still parse
+        let ts = ToolSet::from_openai(&[json!({"type": "function", "function": {"name": "write", "parameters": {"type": "object",
+            "properties": {"content": {"type": "string"}, "path": {"type": "string"}, "n": {"type": "integer"}}}}})]);
+        let c = ParserConfig { thinking: true, tools: Some(ts), max_tool_calls: None, dsml: false, forced: None, inkling: false, glm: true };
+        let text = "ok</think><tool_call>write<arg_key>content</arg_key><arg_value>    x = 1\n</arg_value><arg_key>path</arg_key><arg_value>a.py</arg_value><arg_key>n</arg_key><arg_value> 3 </arg_value></tool_call>";
+        let p = parse(c, text);
+        assert_eq!(p.tool_calls.len(), 1);
+        let a: serde_json::Value = serde_json::from_str(&p.tool_calls[0].2).unwrap();
+        assert_eq!(a["content"], "    x = 1\n");
+        assert_eq!(a["path"], "a.py");
+        assert_eq!(a["n"], 3);
     }
 
     #[test]
@@ -1238,7 +1352,7 @@ mod tests {
     #[test]
     fn parallel_calls_off_keeps_first() {
         let text = "<tool_call>\n<function=search>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=search>\n<parameter=query>\nb\n</parameter>\n</function>\n</tool_call>";
-        let p = parse(ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: Some(1), dsml: false, forced: None, inkling: false }, text);
+        let p = parse(ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: Some(1), dsml: false, forced: None, inkling: false, glm: false }, text);
         assert_eq!(p.tool_calls, vec![call("search", json!({"query": "a"}))]);
     }
 
@@ -1311,7 +1425,7 @@ mod tests {
     }
 
     fn dcfg() -> ParserConfig {
-        ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false }
+        ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false, glm: false }
     }
 
     fn dcall(name: &str, body: &str) -> String {
@@ -1445,7 +1559,7 @@ mod tests {
     }
 
     fn pcfg() -> ParserConfig {
-        ParserConfig { thinking: false, tools: Some(pi_tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false }
+        ParserConfig { thinking: false, tools: Some(pi_tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false, glm: false }
     }
 
     fn args_of(p: &Parsed, i: usize) -> serde_json::Value {
@@ -1590,7 +1704,7 @@ mod tests {
     /// DSML, tool_choice required / named: the prompt ended with the calls block opened, the output continues it.
     #[test]
     fn forced_call_openers_dsml() {
-        let base = || ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false };
+        let base = || ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false, glm: false };
         assert_eq!(ForcedCall::Any.opener_for(true), "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"");
         assert_eq!(ForcedCall::Named("get_weather".into()).opener_for(true), "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n");
         let p = parse(ParserConfig { forced: Some(ForcedCall::Any), ..base() }, "get_weather\">\n<｜DSML｜ parameter name=\"location\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>");

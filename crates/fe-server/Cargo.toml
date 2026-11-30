@@ -26,6 +26,7 @@ fe-xdf = { path = "../fe-xdf", optional = true }
 fe-fnext = { path = "../fe-fnext", optional = true }
 fe-dsc = { path = "../fe-dsc", optional = true }
 fe-ink = { path = "../fe-ink", optional = true }
+fe-glm = { path = "../fe-glm", optional = true }
 fe-gguf = { path = "../fe-gguf", optional = true }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = "0.1.19"
@@ -45,6 +46,8 @@ fnext = ["dep:fe-fnext"]
 dsc = ["dep:fe-dsc", "dep:fe-gguf"]
 # --features ink: Inkling-2-Mini (safetensors) through crates/fe-ink as --engine ink
 ink = ["dep:fe-ink"]
+# --features glm: GLM-5.3 (model folder glm53-t-v1) through crates/fe-glm as --engine glm
+glm = ["dep:fe-glm"]
 
 [dev-dependencies]
 http-body-util = "0.1"

@@ -1,0 +1,13 @@
+[package]
+name = "fe-glmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GLM t-format routed experts on the card: layout, host reference, grouped-expert decode kernels (k-glmt)"
+
+[dependencies]
+fe-cuda.workspace = true
+anyhow.workspace = true
+
+[build-dependencies]
+fe-kbuild.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "fe-glm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GLM-5.3 (glm_moe_dsa) engine: model folder glm53-t-v1, layer split over cards, MLA + DSA decode rows, routed experts on cards (fe-glmt) and CPU (fe-tq)"
+
+[dependencies]
+fe-cuda.workspace = true
+fe-glmt = { path = "../fe-glmt" }
+fe-tq = { path = "../fe-tq" }
+anyhow.workspace = true
+serde_json.workspace = true
+libc = "0.2"
+
+[build-dependencies]
+fe-kbuild.workspace = true
+
+[[bin]]
+name = "glm-tf"
+
+[[bin]]
+name = "glm-ramtest"

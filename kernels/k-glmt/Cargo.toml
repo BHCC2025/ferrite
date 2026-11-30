@@ -1,0 +1,15 @@
+[package]
+name = "k-glmt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GLM t-format kernels (linear 2/3/4-bit codes, 4-bit table scales per group of 8/16/32): grouped-expert decode GEMVs"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kcommon = { path = "../kcommon" }
+
+[lints]
+workspace = true

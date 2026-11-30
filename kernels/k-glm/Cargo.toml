@@ -1,0 +1,15 @@
+[package]
+name = "k-glm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GLM-5.3 model kernels: FP8 dense with 128x128 block scales, MLA attention in absorbed form, DSA indexer and top-k, router, MoE combine"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kcommon = { path = "../kcommon" }
+
+[lints]
+workspace = true
