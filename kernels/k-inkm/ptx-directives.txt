@@ -1,0 +1,5 @@
+# per-entry PTX directives (fe-kbuild ptx_directives)
+# pass 2 of the Small tensor-core attention: two blocks of 192 threads a SM
+inks_attn_tc2 .maxnreg 168
+inks_attn_tcf .maxnreg 168
+inks_attn_tcs_o .maxnreg 168

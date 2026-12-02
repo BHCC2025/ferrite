@@ -27,6 +27,8 @@ fe-fnext = { path = "../fe-fnext", optional = true }
 fe-dsc = { path = "../fe-dsc", optional = true }
 fe-ink = { path = "../fe-ink", optional = true }
 fe-glm = { path = "../fe-glm", optional = true }
+fe-inks = { path = "../fe-inks", optional = true }
+fe-copy = { path = "../fe-copy", optional = true }
 fe-gguf = { path = "../fe-gguf", optional = true }
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = "0.1.19"
@@ -48,6 +50,9 @@ dsc = ["dep:fe-dsc", "dep:fe-gguf"]
 ink = ["dep:fe-ink"]
 # --features glm: GLM-5.3 (model folder glm53-t-v1) through crates/fe-glm as --engine glm
 glm = ["dep:fe-glm"]
+# --features inks: Inkling-2-Small (EXL3, one or two DGX Sparks) through crates/fe-inks as --engine inks (fe-ink for
+# the image intake it shares with Mini, fe-copy for copy drafts)
+inks = ["dep:fe-inks", "dep:fe-ink", "dep:fe-copy"]
 
 [dev-dependencies]
 http-body-util = "0.1"

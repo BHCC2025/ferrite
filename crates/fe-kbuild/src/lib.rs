@@ -149,8 +149,25 @@ pub fn build(crate_name: &str) -> PathBuf {
     assert!(ptx.exists(), "fe-kbuild: expected {}", ptx.display());
     let ptx_out = out_dir.join(format!("{ident}.ptx"));
     std::fs::copy(&ptx, &ptx_out).expect("copy ptx");
+    ptx_directives(&kdir.join(crate_name).join("ptx-directives.txt"), &ptx_out);
     assemble(&ptx_out, &cubin);
     cubin
+}
+
+/// Per-entry PTX performance directives from an optional `kernels/<crate>/ptx-directives.txt`: lines `<entry> <directive>`
+/// (e.g. `inks_attn_tc2 .maxnreg 168`; `#` comments), placed between the entry's parameter list and its body. Entries
+/// not listed are untouched.
+fn ptx_directives(list: &Path, ptx: &Path) {
+    let Ok(text) = std::fs::read_to_string(list) else { return };
+    let mut src = std::fs::read_to_string(ptx).expect("read ptx");
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let (entry, dir) = line.split_once(char::is_whitespace).unwrap_or_else(|| panic!("fe-kbuild: bad directive line `{line}`"));
+        let head = format!(".entry {entry}(");
+        let at = src.find(&head).unwrap_or_else(|| panic!("fe-kbuild: {}: no entry {entry}", list.display()));
+        let close = at + src[at..].find(')').expect("parameter list end") + 1;
+        src.insert_str(close, &format!("\n{}", dir.trim()));
+    }
+    std::fs::write(ptx, src).expect("write ptx");
 }
 
 /// `ptxas -arch=sm_121a -O3 [FE_PTXAS_FLAGS] in.ptx -o out.cubin` (prints register/spill info as warnings

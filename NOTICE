@@ -10,10 +10,13 @@ Ferrite drew on.
 -------------------------------------------------------------------------------
 TensorFold (https://github.com/ashhart/TensorFold), Apache License 2.0
 
-Derived from TensorFold: the EXL3 decode GEMV (kernels/k-exl3/src/gemv.rs) and
-its plan rule (crates/fe-exl3/src/linear.rs), the RoCE one-shot exchange
-(kernels/k-fabric, crates/fe-fabric/src/roce.rs), the DFlash2 verify tree
-(crates/fe-dflash/src/lib.rs) and copy rows (crates/fe-model/src/copy.rs).
+Derived from TensorFold: the EXL3 decode GEMV (kernels/k-exl3/src/gemv.rs, with
+its shared body in body.rs, which group.rs, rotgemv.rs and kernels/k-moe also
+run) and its plan rule (crates/fe-exl3/src/linear.rs), the grouped MoE experts' plans
+(gate / up 4 K splits x 4 warps, down 1 x 4: crates/fe-moe, kernels/k-moe), the
+RoCE one-shot exchange (kernels/k-fabric, crates/fe-fabric/src/roce.rs), the
+DFlash2 verify tree (crates/fe-dflash/src/lib.rs) and copy rows
+(crates/fe-model/src/copy.rs).
 TensorFold's NOTICE:
 
     TensorFold
@@ -66,7 +69,11 @@ exllamav3 (https://github.com/turboderp-org/exllamav3), MIT License
 
 crates/fe-exl3 and kernels/k-exl3 implement exllamav3's EXL3 tensor format and
 its reconstruction, and the decode GEMV descends, through TensorFold, from
-exllamav3's kernels.
+exllamav3's kernels. The half-integer bit widths (1.5 / 2.5 / 3.5) follow
+exllamav3 1.6.6's fractional-rate trellis (frac_k, frac.cu, dq8_half in
+exl3_dq.cuh).
+kernels/k-moe and crates/fe-moe run the same decode (k-exl3's body.rs and
+ptile.rs) for MoE experts, one width per expert.
 
     MIT License
 

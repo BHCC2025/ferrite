@@ -1235,3 +1235,452 @@ pub unsafe extern "ptx-kernel" fn dr_sample_filtered(tok_out: *mut u32, s: *cons
         *tok_out = if found != 0xffff_ffff { found } else { last };
     }
 }
+
+// ---- Inkling-2-Small draft head (crates/fe-inks draft.rs): the shape-generic forms of the entries above (Mini's are unchanged) ----
+
+/// out[r] = bf16( rms( sum_t alpha[t] * taps[r][t] ) * w ) for `nt` taps of width `d` (taps bf16 [rows][nt][d], row stride ldt
+/// elements; alpha f32 [nt], the bf16 values of softmax(fuse_weight row)). The f32 sum runs t = 0, 1, .. as the reference's.
+/// grid = rows, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_mix(out: *mut u16, taps: *const u16, w: *const u16, alpha: *const f32, nt: u32, d: u32, ldt: u32) {
+    let red: Shared<f32> = static_shared!(drsmix_red, f32, 128);
+    let r = bid_x() as usize;
+    let base = taps.add(r * ldt as usize);
+    let mixed = |i: usize| -> f32 {
+        let mut m = 0.0f32;
+        let mut t = 0;
+        while t < nt as usize {
+            m += bf(*base.add(t * d as usize + i)) * *alpha.add(t);
+            t += 1;
+        }
+        m
+    };
+    let mut ss = 0.0f32;
+    let mut i = tid_x() as usize;
+    while i < d as usize {
+        let m = mixed(i);
+        ss += m * m;
+        i += 256;
+    }
+    let tot = warp::block_sum(ss, red);
+    let inv = math::rsqrt(tot / d as f32 + 1e-6);
+    i = tid_x() as usize;
+    while i < d as usize {
+        *out.add(r * d as usize + i) = tb(mixed(i) * inv * bf(*w.add(i)));
+        i += 256;
+    }
+}
+
+/// Block attention for `nq` query heads over `nkv` kv heads (GQA nq / nkv): 8 queries over [draft K/V cache rows lo..m) + the 8 block
+/// tokens (bidirectional), f32 online softmax; `dr_attn` with the head counts as arguments. q bf16 [8][nq][128]; kc / vc [pos][nkv][128]
+/// (`ring` > 0: row pos % ring); kb / vb [8][nkv][128]; out bf16 [8][nq * 128]. window > 0: ctx position p visible to query i iff
+/// (qpos0 + i) - p < window. grid (nq, 8), block 256 (8 warps, a warp takes every 8th key).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_attn(out: *mut u16, q: *const u16, kc: *const u16, vc: *const u16, kb: *const u16, vb: *const u16, m: u32,
+    qpos0: u32, window: u32, ring: u32, nq: u32, nkv: u32) {
+    let sh_m: Shared<f32> = static_shared!(drsa_m, f32, 32);
+    let sh_l: Shared<f32> = static_shared!(drsa_l, f32, 32);
+    let sh_a: Shared<f32> = static_shared!(drsa_a, f32, 4096);
+    let head = bid_x();
+    let qi = bid_y();
+    let g = head / (nq / nkv);
+    let l = lane();
+    let w = warp_id();
+    let qrow = q.add(((qi * nq + head) * 128) as usize);
+    let mut qv = [0.0f32; 4];
+    let mut e = 0;
+    while e < 4 {
+        qv[e] = bf(*qrow.add((4 * l + e as u32) as usize));
+        e += 1;
+    }
+    let qpos = qpos0 + qi;
+    let lo = if window > 0 && qpos + 1 > window { qpos + 1 - window } else { 0 };
+    let nctx = if m > lo { m - lo } else { 0 };
+    let nk = nctx + 8;
+    let scale: f32 = 0.088388346;
+    let mut mx = -3.0e38f32;
+    let mut lsum = 0.0f32;
+    let mut acc = [0.0f32; 4];
+    let mut t = w;
+    while t < nk {
+        let (kp, vp) = if t < nctx {
+            let mut pos = (lo + t) as usize;
+            if ring > 0 {
+                pos %= ring as usize;
+            }
+            (kc.add((pos * nkv as usize + g as usize) * 128), vc.add((pos * nkv as usize + g as usize) * 128))
+        } else {
+            let j = (t - nctx) as usize;
+            (kb.add((j * nkv as usize + g as usize) * 128), vb.add((j * nkv as usize + g as usize) * 128))
+        };
+        let kw = *(kp.add(4 * l as usize) as *const u64);
+        let vw = *(vp.add(4 * l as usize) as *const u64);
+        let mut dot = 0.0f32;
+        let mut vv = [0.0f32; 4];
+        e = 0;
+        while e < 4 {
+            let kk = bf(((kw >> (16 * e as u64)) & 0xffff) as u16);
+            vv[e] = bf(((vw >> (16 * e as u64)) & 0xffff) as u16);
+            dot += qv[e] * kk;
+            e += 1;
+        }
+        let s = warp::sum(dot) * scale;
+        let mnew = if s > mx { s } else { mx };
+        let corr = if mx < -1.0e38 { 0.0 } else { ex(mx - mnew) };
+        let p = ex(s - mnew);
+        lsum = lsum * corr + p;
+        e = 0;
+        while e < 4 {
+            acc[e] = acc[e] * corr + p * vv[e];
+            e += 1;
+        }
+        mx = mnew;
+        t += 8;
+    }
+    if l == 0 {
+        sh_m.set(w, mx);
+        sh_l.set(w, lsum);
+    }
+    e = 0;
+    while e < 4 {
+        sh_a.set(w * 128 + 4 * l + e as u32, acc[e]);
+        e += 1;
+    }
+    sync_threads();
+    let d = tid_x();
+    if d < 128 {
+        let mut mm = -3.0e38f32;
+        let mut i = 0;
+        while i < 8 {
+            let v = sh_m.at(i);
+            if v > mm {
+                mm = v;
+            }
+            i += 1;
+        }
+        let mut ll = 0.0f32;
+        let mut aa = 0.0f32;
+        i = 0;
+        while i < 8 {
+            let v = sh_m.at(i);
+            if v > -1.0e38 {
+                let f = ex(v - mm);
+                ll += sh_l.at(i) * f;
+                aa += sh_a.at(i * 128 + d) * f;
+            }
+            i += 1;
+        }
+        *out.add((qi * nq * 128 + head * 128 + d) as usize) = tb(aa / ll);
+    }
+}
+
+/// res = bf16(res + bf16(x)) for an f32 x (the reduced o_proj / down partials): the reference rounds the projection to bf16 before the
+/// residual add. n elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_add_f32(res: *mut u16, x: *const f32, n: u32) {
+    let mut i = bid_x() * bdim_x() + tid_x();
+    while i < n {
+        *res.add(i as usize) = tb(bf(*res.add(i as usize)) + rb(*x.add(i as usize)));
+        i += gdim_x() * bdim_x();
+    }
+}
+
+/// out = bf16(x), f32 -> bf16, n elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_to_bf16(out: *mut u16, x: *const f32, n: u32) {
+    let mut i = bid_x() * bdim_x() + tid_x();
+    while i < n {
+        *out.add(i as usize) = tb(*x.add(i as usize));
+        i += gdim_x() * bdim_x();
+    }
+}
+
+/// inp[2 r + 2 d] = [state (r) | markov_w1[tok] (r) | y (d) | f_rnn (d)], bf16. grid 1, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_rnn_in(out: *mut u16, state: *const u16, w1: *const u16, tok: *const u32, y: *const u16, f: *const u16, d: u32, r: u32) {
+    let t = *tok as usize;
+    let (d, r) = (d as usize, r as usize);
+    let mut i = tid_x() as usize;
+    while i < 2 * r + 2 * d {
+        let v = if i < r { *state.add(i) } else if i < 2 * r { *w1.add(t * r + i - r) } else if i < 2 * r + d { *y.add(i - 2 * r) } else { *f.add(i - 2 * r - d) };
+        *out.add(i) = v;
+        i += 256;
+    }
+}
+
+/// This rank's best of a Markov step: over the np per-block winners of `dr_bias_step` (largest value, lowest row on ties) -> xch[0] = the
+/// value's bits, xch[1] = its vocabulary index (local row + off). grid 1, block 1024.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_win(xch: *mut u32, pv: *const f32, pi: *const u32, np: u32, off: u32) {
+    let sh_v: Shared<f32> = static_shared!(drsw_v, f32, 128);
+    let sh_i: Shared<u32> = static_shared!(drsw_i, u32, 128);
+    let mut bv = -3.0e38f32;
+    let mut bi = 0xffff_ffffu32;
+    let mut i = tid_x();
+    while i < np {
+        let v = *pv.add(i as usize);
+        let ix = *pi.add(i as usize);
+        if v > bv || (v == bv && ix < bi) {
+            bv = v;
+            bi = ix;
+        }
+        i += 1024;
+    }
+    let mut o = 16;
+    while o > 0 {
+        let v2 = warp::shfl_xor(bv, o);
+        let i2 = warp::shfl_xor_u32(bi, o);
+        if v2 > bv || (v2 == bv && i2 < bi) {
+            bv = v2;
+            bi = i2;
+        }
+        o >>= 1;
+    }
+    if lane() == 0 {
+        sh_v.set(warp_id(), bv);
+        sh_i.set(warp_id(), bi);
+    }
+    sync_threads();
+    if tid_x() == 0 {
+        let mut b = sh_v.at(0);
+        let mut ix = sh_i.at(0);
+        let mut w = 1;
+        while w < 32 {
+            let v = sh_v.at(w);
+            let j = sh_i.at(w);
+            if v > b || (v == b && j < ix) {
+                b = v;
+                ix = j;
+            }
+            w += 1;
+        }
+        *xch = b.to_bits();
+        *xch.add(1) = ix + off;
+    }
+}
+
+/// tokbuf[step + 1] = the best of the ranks' winners xall [world][2] (value bits, index): largest value, lowest index on ties. grid 1, block 32.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_pick(tokbuf: *mut u32, step: u32, xall: *const u32, world: u32) {
+    if tid_x() == 0 {
+        let mut b = f32::from_bits(*xall);
+        let mut ix = *xall.add(1);
+        let mut r = 1;
+        while r < world as usize {
+            let v = f32::from_bits(*xall.add(2 * r));
+            let j = *xall.add(2 * r + 1);
+            if v > b || (v == b && j < ix) {
+                b = v;
+                ix = j;
+            }
+            r += 1;
+        }
+        *tokbuf.add(step as usize + 1) = ix;
+    }
+}
+
+/// out[r][0..cols] = x[r][0..cols] (bf16 rows, strides ldo / ldx elements). grid = rows, block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_copy_rows(out: *mut u16, ldo: u32, x: *const u16, ldx: u32, cols: u32) {
+    let r = bid_x() as usize;
+    let mut i = tid_x() as usize;
+    while i < cols as usize {
+        *out.add(r * ldo as usize + i) = *x.add(r * ldx as usize + i);
+        i += 256;
+    }
+}
+
+/// BF16 weights [n][k] -> FP8 E4M3 codes [n][k] + scale[n] = max(amax_row, 1e-30) / 448 (f32), q = e4m3(w / scale) (RNE,
+/// saturating): k-ink's ink_fp8_quant_rows (Mini's draft FP8 format; k-inkm ink_gemm_s8w reads it). grid = n, block = 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_fp8_quant_rows(w8: *mut u8, scale: *mut f32, w: *const u16, n: u32, k: u32) {
+    let red: Shared<f32> = static_shared!(drsq_red, f32, 128);
+    let r = bid_x() as usize;
+    if r >= n as usize {
+        return;
+    }
+    let row = w.add(r * k as usize);
+    let mut amax = 0.0f32;
+    let mut i = tid_x();
+    while i < k {
+        let v = bf(*row.add(i as usize));
+        let a = if v < 0.0 { -v } else { v };
+        if a > amax {
+            amax = a;
+        }
+        i += 256;
+    }
+    amax = warp::block_max(amax, red);
+    let s = (if amax > 1e-30 { amax } else { 1e-30 }) / 448.0;
+    if tid_x() == 0 {
+        *scale.add(r) = s;
+    }
+    let out = w8.add(r * k as usize);
+    i = tid_x();
+    while i < k {
+        let x = bf(*row.add(i as usize)) / s;
+        let h: u16;
+        core::arch::asm!("cvt.rn.satfinite.e4m3x2.f32 {h}, {z}, {x};", h = out(reg16) h, z = in(reg32) 0.0f32, x = in(reg32) x,
+            options(pure, nomem, nostack));
+        *out.add(i as usize) = (h & 0xff) as u8;
+        i += 256;
+    }
+}
+
+/// out = f32(x), bf16 -> f32, n elements.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_from_bf16(out: *mut f32, x: *const u16, n: u32) {
+    let mut i = bid_x() * bdim_x() + tid_x();
+    while i < n {
+        *out.add(i as usize) = bf(*x.add(i as usize));
+        i += gdim_x() * bdim_x();
+    }
+}
+
+/// Split-K block attention for a full-attention draft layer (every query sees all `m` context keys), shape-generic: grid
+/// (nsplit, nkv), block 256. A block takes one kv head's `gqa` x 8 (query, head) rows (gqa = nq / nkv <= 8, warp w the rows of
+/// query w) over a contiguous range of `chunk` context keys (split 0 also the 8 block keys, all visible), so a kv head's K / V
+/// are read once for all its rows. Keys in 32-key tiles through shared memory, a lane a key for the scores (f32 online
+/// softmax per row), a lane 4 dims for the values. part: [split][kv head][row = query * gqa + j][132] = (m, l, -, -, acc[128]).
+/// Deterministic (fixed split and key order); not the bits of `drs_attn` (the draft is verified by the target).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_attn_split(part: *mut f32, q: *const u16, kc: *const u16, vc: *const u16, kb: *const u16, vb: *const u16,
+    m: u32, nq: u32, nkv: u32, chunk: u32) {
+    let sk: Shared<u32> = static_shared!(drss_k, u32, 32 * 65 * 4);
+    let sv: Shared<u32> = static_shared!(drss_v, u32, 32 * 64 * 4);
+    let sq: Shared<u32> = static_shared!(drss_q, u32, 64 * 64 * 4);
+    let split = bid_x();
+    let g = bid_y();
+    let gqa = nq / nkv;
+    let w = warp_id();
+    let l = lane();
+    // the queries of this kv head: row (query w, head j) = q[w][g * gqa + j], j < gqa
+    let mut e = tid_x();
+    while e < 8 * gqa * 64 {
+        let (row, wd) = (e / 64, e % 64);
+        let (qi, j) = (row / gqa, row % gqa);
+        sq.set(row * 64 + wd, *(q.add(((qi * nq + g * gqa + j) * 128) as usize) as *const u32).add(wd as usize));
+        e += 256;
+    }
+    let k0 = split * chunk;
+    let k1 = if k0 + chunk < m { k0 + chunk } else { m };
+    let nctx = if k1 > k0 { k1 - k0 } else { 0 };
+    let nk = nctx + if split == 0 { 8 } else { 0 };
+    let scale: f32 = 0.088388346;
+    let mut mx = [-3.0e38f32; 8];
+    let mut ls = [0.0f32; 8];
+    let mut acc = [[0.0f32; 4]; 8];
+    let mut t0 = 0;
+    while t0 < nk {
+        sync_threads();
+        // the tile's keys: 32 x 128 bf16 K (rows padded to 65 words) and V
+        let mut c = tid_x();
+        while c < 32 * 64 {
+            let (kk, wd) = (c / 64, c % 64);
+            let t = t0 + kk;
+            let (kv, vv) = if t < nk {
+                let (kp, vp) = if t < nctx {
+                    let pos = (k0 + t) as usize;
+                    (kc.add((pos * nkv as usize + g as usize) * 128), vc.add((pos * nkv as usize + g as usize) * 128))
+                } else {
+                    let j = (t - nctx) as usize;
+                    (kb.add((j * nkv as usize + g as usize) * 128), vb.add((j * nkv as usize + g as usize) * 128))
+                };
+                (*(kp as *const u32).add(wd as usize), *(vp as *const u32).add(wd as usize))
+            } else {
+                (0, 0)
+            };
+            sk.set(kk * 65 + wd, kv);
+            sv.set(kk * 64 + wd, vv);
+            c += 256;
+        }
+        sync_threads();
+        let valid = t0 + l < nk;
+        let mut j = 0;
+        while j < 8 {
+            if j < gqa as usize {
+                let row = w * gqa + j as u32;
+                // lane l: the score of key t0 + l
+                let mut dot = 0.0f32;
+                let mut wd = 0;
+                while wd < 64 {
+                    let kw = sk.at(l * 65 + wd);
+                    let qw = sq.at(row * 64 + wd);
+                    dot += bf((qw & 0xffff) as u16) * bf((kw & 0xffff) as u16) + bf((qw >> 16) as u16) * bf((kw >> 16) as u16);
+                    wd += 1;
+                }
+                let s = if valid { dot * scale } else { -3.0e38 };
+                let cm = warp::max(s);
+                let mnew = if cm > mx[j] { cm } else { mx[j] };
+                let corr = if mx[j] < -1.0e38 { 0.0 } else { ex(mx[j] - mnew) };
+                let p = if valid { ex(s - mnew) } else { 0.0 };
+                ls[j] = ls[j] * corr + warp::sum(p);
+                let mut a = [acc[j][0] * corr, acc[j][1] * corr, acc[j][2] * corr, acc[j][3] * corr];
+                let mut kk = 0;
+                while kk < 32 {
+                    let pk = warp::shfl_idx(p, kk);
+                    let v0 = sv.at(kk * 64 + 2 * l);
+                    let v1 = sv.at(kk * 64 + 2 * l + 1);
+                    a[0] += pk * bf((v0 & 0xffff) as u16);
+                    a[1] += pk * bf((v0 >> 16) as u16);
+                    a[2] += pk * bf((v1 & 0xffff) as u16);
+                    a[3] += pk * bf((v1 >> 16) as u16);
+                    kk += 1;
+                }
+                acc[j] = a;
+                mx[j] = mnew;
+            }
+            j += 1;
+        }
+        t0 += 32;
+    }
+    let mut j = 0;
+    while j < 8 {
+        if j < gqa as usize {
+            let row = w * gqa + j as u32;
+            let o = part.add((((split * nkv + g) * 8 * gqa + row) * 132) as usize);
+            if l == 0 {
+                *o = mx[j];
+                *o.add(1) = ls[j];
+            }
+            let mut e2 = 0;
+            while e2 < 4 {
+                *o.add(4 + 4 * l as usize + e2) = acc[j][e2];
+                e2 += 1;
+            }
+        }
+        j += 1;
+    }
+}
+
+/// Combine `drs_attn_split`'s partials: out bf16 [8][nq * 128], (query i, head g * gqa + j). grid (8 * gqa, nkv), block 128.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn drs_attn_comb(out: *mut u16, part: *const f32, nsplit: u32, nq: u32, nkv: u32) {
+    let row = bid_x();
+    let g = bid_y();
+    let gqa = nq / nkv;
+    let d = tid_x();
+    let mut mm = -3.0e38f32;
+    let mut s = 0;
+    while s < nsplit {
+        let v = *part.add((((s * nkv + g) * 8 * gqa + row) * 132) as usize);
+        if v > mm {
+            mm = v;
+        }
+        s += 1;
+    }
+    let (mut ll, mut aa) = (0.0f32, 0.0f32);
+    s = 0;
+    while s < nsplit {
+        let o = part.add((((s * nkv + g) * 8 * gqa + row) * 132) as usize);
+        let v = *o;
+        if v > -1.0e38 {
+            let f = ex(v - mm);
+            ll += *o.add(1) * f;
+            aa += *o.add(4 + d as usize) * f;
+        }
+        s += 1;
+    }
+    let (qi, j) = (row / gqa, row % gqa);
+    *out.add((qi * nq * 128 + (g * gqa + j) * 128 + d) as usize) = tb(aa / ll);
+}

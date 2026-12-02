@@ -29,7 +29,7 @@ fn main() {
         if b.starts_with("model.visual") || !b.contains(&filter) {
             continue;
         }
-        let bits = ck.info(&format!("{b}.trellis")).unwrap().shape[2] as u32 / 16;
+        let bits = fe_exl3::format::code_from_tile_i16(ck.info(&format!("{b}.trellis")).unwrap().shape[2]).unwrap_or(0);
         let kind: String = b.split('.').filter(|p| p.parse::<u32>().is_err()).collect::<Vec<_>>().join(".");
         picked.entry((kind, bits)).or_insert(b);
     }

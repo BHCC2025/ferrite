@@ -7,3 +7,7 @@ target/
 /tools/site.local.sh
 /logs/
 __pycache__/
+tools/exl3-ref/exl3_ref_hat
+# fetched by crates/fe-inks/fixtures/fetch-e255-headers.sh
+crates/fe-inks/fixtures/e255/
+crates/fe-inks/fixtures/e255-tree.json

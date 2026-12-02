@@ -3,7 +3,9 @@
 //! trellis bytes / GEMV time. Calls cycle over enough device copies of the weight (>= 96 MB in all) that
 //! nothing is served from L2, as in a real forward. Run under the GPU lock (`flock $FERRITE_GPU_LOCK`, tools/site.sh).
 //! usage: exl3-bench <model dir> [name filter] [iters] [sk,wk plan override]
-//! env: FE_BENCH_ROWS2 (second row count, 16), FE_BENCH_TP2=1 (rank 0's TP2 slices), FE_BENCH_COPIES
+//! env: FE_BENCH_ROWS2 (second row count, 16), FE_BENCH_TP2=1 (rank 0's TP2 slices), FE_BENCH_COPIES,
+//! FE_BENCH_SLICE=cols:A:B | rows:A:B (that slice of each tensor, e.g. an expert's TP2 half), FE_BENCH_REPN=N (N copies of
+//! the tensor side by side: the program count of N expert matrices in one grouped launch)
 
 use std::collections::BTreeMap;
 
@@ -31,7 +33,7 @@ fn main() {
         if b.starts_with("model.visual") || !b.contains(&filter) {
             continue;
         }
-        let bits = ck.info(&format!("{b}.trellis")).unwrap().shape[2] as u32 / 16;
+        let bits = fe_exl3::format::code_from_tile_i16(ck.info(&format!("{b}.trellis")).unwrap().shape[2]).unwrap_or(0);
         let kind: String = b.split('.').filter(|p| p.parse::<u32>().is_err()).collect::<Vec<_>>().join(".");
         picked.entry((kind, bits)).or_insert((b.clone(), 0)).1 += 1;
     }
@@ -51,6 +53,14 @@ fn main() {
                 Split::Rows(a, b) => t.slice_rows(a, b).unwrap(),
                 Split::Replicate => t,
             };
+        }
+        if let Ok(sl) = std::env::var("FE_BENCH_SLICE") {
+            let v: Vec<&str> = sl.split(':').collect();
+            let (a, b): (usize, usize) = (v[1].parse().unwrap(), v[2].parse().unwrap());
+            t = if v[0] == "rows" { t.slice_rows(a, b).unwrap() } else { t.slice_cols(&[(a, b)]).unwrap() };
+        }
+        if let Some(r) = std::env::var("FE_BENCH_REPN").ok().and_then(|v| v.parse::<usize>().ok()) {
+            t = t.repeat_cols(r);
         }
         let copies = std::env::var("FE_BENCH_COPIES").ok().and_then(|v| v.parse().ok()).unwrap_or((96usize << 20).div_ceil(t.trellis_bytes()).clamp(1, 64));
         let mut lins = Vec::new();

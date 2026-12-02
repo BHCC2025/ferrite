@@ -6,7 +6,12 @@
 
 extern crate kcommon;
 
+pub mod body;
 pub mod gemv;
+pub mod group;
 pub mod probe;
+pub mod prompt;
+pub mod ptile;
 pub mod recon;
+pub mod rotgemv;
 pub mod util;

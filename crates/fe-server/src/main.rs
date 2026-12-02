@@ -16,7 +16,7 @@ use fe_server::tokenizer::Tok;
 /// `fe-server --version`: the release and the engines this binary was built with
 static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let mut e = vec!["mock"];
-    for (on, name) in [(cfg!(feature = "ferrite"), "ferrite"), (cfg!(feature = "fnext"), "fnext"), (cfg!(feature = "dsc"), "dsc"), (cfg!(feature = "ink"), "ink"), (cfg!(feature = "glm"), "glm"), (cfg!(feature = "xe"), "xe")] {
+    for (on, name) in [(cfg!(feature = "ferrite"), "ferrite"), (cfg!(feature = "fnext"), "fnext"), (cfg!(feature = "dsc"), "dsc"), (cfg!(feature = "ink"), "ink"), (cfg!(feature = "inks"), "inks"), (cfg!(feature = "glm"), "glm"), (cfg!(feature = "xe"), "xe")] {
         if on {
             e.push(name);
         }
@@ -121,6 +121,9 @@ async fn serve(args: Args) -> Result<()> {
     let template = Arc::new(ChatTemplate::from_dir(&args.model_dir)?);
     let mut defaults = GenDefaults::from_dir(&args.model_dir, &tok);
     defaults.apply_template(&template);
+    if !args.mock && args.engine == "inks" {
+        model_eos(&args.model_dir, &mut defaults.eos_ids);
+    }
     let engine: Arc<dyn Engine> = if args.mock {
         Arc::new(MockEngine::new(
             tok.clone(),
@@ -135,7 +138,7 @@ async fn serve(args: Args) -> Result<()> {
             },
         ))
     } else {
-        if args.engine == "fake" { fake_engine(&args, &tok)? } else if args.engine == "fnext" { fnext_engine(&args)? } else if args.engine == "dsc" { dsc_engine(&args)? } else if args.engine == "ink" { ink_engine(&args)? } else if args.engine == "glm" { glm_engine(&args)? } else if args.engine == "xe" || args.engine == "xe-batch" { xe_engine(&args)? } else { real_engine(&args)? }
+        if args.engine == "fake" { fake_engine(&args, &tok)? } else if args.engine == "fnext" { fnext_engine(&args)? } else if args.engine == "dsc" { dsc_engine(&args)? } else if args.engine == "ink" { ink_engine(&args)? } else if args.engine == "inks" { inks_engine(&args)? } else if args.engine == "glm" { glm_engine(&args)? } else if args.engine == "xe" || args.engine == "xe-batch" { xe_engine(&args)? } else { real_engine(&args)? }
     };
     let info = engine.info();
     let cfg = ServerConfig {
@@ -302,6 +305,30 @@ fn glm_engine(args: &Args) -> Result<Arc<dyn Engine>> {
 #[cfg(not(feature = "glm"))]
 fn glm_engine(_: &Args) -> Result<Arc<dyn Engine>> {
     bail!("this fe-server was built without the GLM engine: build with --features glm")
+}
+
+/// `--engine inks`: Inkling-2-Small (the EXL3 pack in --weights-dir or --model-dir) on one rank or as TP rank 0 of two
+/// (FE_TP_RANK / FE_TP_WORLD / FE_TP_ADDR; rank 1 is inks-follow).
+#[cfg(feature = "inks")]
+fn inks_engine(args: &Args) -> Result<Arc<dyn Engine>> {
+    let dir = args.weights_dir.clone().unwrap_or_else(|| args.model_dir.clone());
+    Ok(Arc::new(fe_server::inks::InksEngine::start(dir, args.max_model_len)?))
+}
+
+#[cfg(not(feature = "inks"))]
+fn inks_engine(_: &Args) -> Result<Arc<dyn Engine>> {
+    bail!("this fe-server was built without the Inkling-2-Small engine: build with --features inks")
+}
+
+/// A model folder without generation_config.json and without an eos_token in tokenizer_config.json (the Inkling-2-Small
+/// EXL3 pack): the eos_token_id of config.json ends generation.
+fn model_eos(dir: &std::path::Path, eos: &mut Vec<u32>) {
+    let id = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|c| c.get("eos_token_id").and_then(|v| v.as_u64()));
+    if let Some(id) = id.map(|v| v as u32).filter(|id| !eos.contains(id)) {
+        tracing::info!("eos {id} from config.json");
+        eos.push(id);
+    }
 }
 
 /// `--engine fnext`: Qwen3.8-Flash-Next from GGUF (FNEXT_MODEL, FNEXT_COUNTS, FNEXT_THREADS, FNEXT_MTP ...).

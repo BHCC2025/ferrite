@@ -1,0 +1,8 @@
+[package]
+name = "fe-copy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Copy rows: suffix-lookup draft proposals from a stream's own history (host only)"
+
+[dependencies]

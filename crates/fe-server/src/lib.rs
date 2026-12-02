@@ -23,6 +23,8 @@ pub mod ink;
 #[cfg(feature = "ink")]
 pub mod ink_lanes;
 pub mod inkling;
+#[cfg(feature = "inks")]
+pub mod inks;
 pub mod guard;
 pub mod loopdet;
 pub mod mock;

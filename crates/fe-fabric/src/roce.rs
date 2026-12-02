@@ -152,8 +152,12 @@ impl Layout {
     pub fn src(&self, s: usize) -> usize {
         self.ctrl() + 64 + 4 * s
     }
+    /// chunked exchanges: chunk c's staged word (the exchange's seq once the kernel staged it)
+    pub fn staged(&self, c: usize) -> usize {
+        self.ctrl() + 128 + 4 * c
+    }
     pub fn bytes(&self) -> usize {
-        self.ctrl() + 128
+        self.ctrl() + 128 + 4 * MAX_CHUNKS
     }
 }
 
@@ -168,6 +172,8 @@ struct Verbs {
 /// Exchanges above this many bytes are split across the queue pairs (both halves on their own PCIe link);
 /// smaller ones go whole through the first (latency). The kernel waits for the matching flags (`split_min`).
 pub const SPLIT_MIN: usize = 32 << 10;
+/// Chunks a pipelined exchange at most (k-fabric MAX_CHUNKS).
+pub const MAX_CHUNKS: usize = 64;
 unsafe impl Send for Verbs {}
 unsafe impl Sync for Verbs {}
 
@@ -188,6 +194,11 @@ unsafe impl Send for Roce {}
 unsafe impl Sync for Roce {}
 
 impl Roce {
+    /// Queue pairs (HCAs) the exchanges use.
+    pub fn nqp(&self) -> u32 {
+        self.verbs.len() as u32
+    }
+
     /// Both ranks: open the HCAs (fe_site::roce_hca, FERRITE_ROCE_HCA; port 1, GID index FERRITE_ROCE_GID), exchange
     /// queue pair / region keys over `link`, connect, start the proxy. `cap` = the largest exchange in bytes.
     pub fn connect(link: &mut Link, cap: usize) -> Result<Self> {
@@ -229,7 +240,7 @@ impl Roce {
                 r
             })
             .context("spawn proxy")?;
-        let counters = DeviceBuffer::<u32>::zeroed(16)?;
+        let counters = DeviceBuffer::<u32>::zeroed(16 + MAX_CHUNKS)?;
         let split_min = if names.len() > 1 { SPLIT_MIN as u32 } else { u32::MAX };
         Ok(Self { layout, hca, region, counters, split_min, verbs, stop, proxy: Some(proxy) })
     }
@@ -403,6 +414,16 @@ fn proxy_loop(v: Arc<Vec<Verbs>>, stop: Arc<AtomicBool>, base: usize, l: Layout,
                 let s = (q & 1) as usize;
                 let n = std::ptr::read_volatile(ctrl.add(1 + s));
                 let src = (base + l.src(s)) as *mut u32;
+                // a chunked exchange (its kernel set the chunk size; cleared here, before the slot can come round again)
+                let cb = std::ptr::read_volatile(ctrl.add(4 + s));
+                if cb != 0 {
+                    std::ptr::write_volatile(ctrl.add(4 + s) as *mut u32, 0);
+                    serve_chunked(&v, &fns, &keys, &stop, base, l, paddr, q, s, n, cb, &mut wc)?;
+                    if debug {
+                        eprintln!("fe-roce proxy: served seq {q} slot {s} {n} bytes in chunks of {cb}");
+                    }
+                    continue;
+                }
                 std::ptr::write_volatile(src, q);
                 // the parts: whole on the first queue pair, or halves (a 256-byte boundary) on both
                 let nq = if v.len() > 1 && n as usize > SPLIT_MIN { v.len() } else { 1 };
@@ -451,6 +472,81 @@ fn proxy_loop(v: Arc<Vec<Verbs>>, stop: Arc<AtomicBool>, base: usize, l: Layout,
             last = seq;
         }
         Ok(served)
+    }
+}
+
+/// One chunked exchange: chunk c (cb bytes, the last shorter) RDMA-written from the send slot to the peer's receive slot
+/// once the kernel marked it staged, on queue pair c % nq, then that pair's flag = seq << 8 | its chunks so far (same
+/// queue pair: the flag lands after the data).
+#[allow(clippy::too_many_arguments)]
+unsafe fn serve_chunked(v: &[Verbs], fns: &[(PostSend, PollCq)], keys: &[(u32, u32)], stop: &AtomicBool, base: usize, l: Layout,
+    paddr: u64, q: u32, s: usize, n: u32, cb: u32, wc: &mut [u8; 48]) -> Result<()> {
+    unsafe {
+    let nq = v.len();
+    let chunks = n.div_ceil(cb) as usize;
+    if chunks > MAX_CHUNKS {
+        bail!("roce proxy: {chunks} chunks at seq {q}");
+    }
+    let src = (base + l.src(s)) as *mut u32;
+    let mut done = [0u32; 2];
+    let mut pending = [0u32; 2];
+    let poll_one = |k: usize, wc: &mut [u8; 48]| -> Result<()> {
+        loop {
+            let got = (fns[k].1)(v[k].cq, 1, wc.as_mut_ptr());
+            if got < 0 {
+                bail!("roce proxy: poll_cq failed");
+            }
+            if got == 1 {
+                let status = u32::from_le_bytes(wc[8..12].try_into().unwrap());
+                if status != 0 {
+                    bail!("roce proxy: completion status {status} at seq {q} (queue pair {k})");
+                }
+                return Ok(());
+            }
+        }
+    };
+    for c in 0..chunks {
+        // staged when the word holds this exchange's seq (or a later one: then the kernel finished staging this one)
+        let w = (base + l.staged(c)) as *const u32;
+        loop {
+            let x = std::ptr::read_volatile(w);
+            if (x.wrapping_sub(q) as i32) >= 0 && x != 0 {
+                break;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            std::hint::spin_loop();
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let k = c % nq;
+        let (lkey, prkey) = keys[k];
+        let off = c as u32 * cb;
+        let len = cb.min(n - off);
+        done[k] += 1;
+        // the flag's inline source: copied at post time, so one word serves every post
+        std::ptr::write_volatile(src, (q << 8) | done[k]);
+        let mut sges = [Sge { addr: (base + l.send(s)) as u64 + off as u64, length: len, lkey }, Sge { addr: src as u64, length: 4, lkey }];
+        let mut flag = SendWr::rdma_write(&mut sges[1], paddr + (l.flag(s) + 64 * k) as u64, prkey, SEND_SIGNALED | SEND_INLINE,
+            std::ptr::null_mut());
+        let mut data = SendWr::rdma_write(&mut sges[0], paddr + (l.recv(s) + off as usize) as u64, prkey, 0, &mut flag);
+        let mut bad = std::ptr::null_mut();
+        if (fns[k].0)(v[k].qp, &mut data, &mut bad) != 0 {
+            bail!("roce proxy: post_send failed at seq {q} chunk {c} (queue pair {k})");
+        }
+        pending[k] += 1;
+        if pending[k] >= 16 {
+            poll_one(k, wc)?;
+            pending[k] -= 1;
+        }
+    }
+    for k in 0..nq {
+        while pending[k] > 0 {
+            poll_one(k, wc)?;
+            pending[k] -= 1;
+        }
+    }
+    Ok(())
     }
 }
 

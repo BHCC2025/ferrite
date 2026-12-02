@@ -17,6 +17,7 @@ pub static K_EXL3_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/k_exl
 pub struct Exl3View {
     pub k: u32,
     pub n: u32,
+    /// the width code (crate::format: K, or 10 K for 1.5 / 2.5 / 3.5)
     pub bits: u32,
     pub trellis: DevPtr,
     pub suh: DevPtr,
@@ -28,7 +29,7 @@ pub struct Exl3View {
 impl Exl3View {
     /// (words between k steps, words between 128-column blocks) of the trellis layout.
     pub fn strides(&self) -> (u32, u32) {
-        let tw = 8 * self.bits;
+        let tw = crate::format::tile_words_of(self.bits) as u32;
         if self.strips { (8 * tw, self.k / 16 * 8 * tw) } else { (self.n / 16 * tw, 8 * tw) }
     }
 }
@@ -82,7 +83,18 @@ pub struct Kernels {
     pub had_rows: Function,
     pub had_cols_bf16: Function,
     pub rot_in: Function,
+    /// exl3_pgemm_b{bits} (prompt GEMM), indexed by the width code (crate::format)
+    pub pgemm: Vec<Option<Function>>,
+    /// the prompt GEMM forms' dynamic smem (PGEMM_SMEM, or PGEMM_SMEM_R for the weight-ring forms, FE_PGEMM_RING=1)
+    pub pgemm_smem: u32,
 }
+
+/// The prompt GEMM's dynamic shared memory (k-exl3 prompt.rs PGEMM_SMEM).
+pub const PGEMM_SMEM: u32 = 64 * 136 * 4;
+/// The weight-ring prompt tiles' dynamic shared memory (k-exl3 ptile.rs PGEMM_SMEM_R): A ring + 4 ring stages + barriers.
+pub const PGEMM_SMEM_R: u32 = 3 * 128 * 32 * 2 + 4 * (2 * 8 * 8 * 6 * 4) + 64;
+/// The cp.async weight-ring tiles' dynamic shared memory (k-exl3 ptile.rs PGEMM_SMEM_C): 4 activation + 4 weight stages.
+pub const PGEMM_SMEM_C: u32 = 4 * 128 * 32 * 2 + 4 * (2 * 8 * 8 * 6 * 4);
 
 impl Kernels {
     /// Load the embedded cubin (or the file named by FE_EXL3_CUBIN, for kernel experiments).
@@ -97,6 +109,42 @@ impl Kernels {
             had_rows: module.function("exl3_had_rows")?,
             had_cols_bf16: module.function("exl3_had_cols_bf16")?,
             rot_in: module.function("exl3_rot_in")?,
+            pgemm: {
+                let mut v = Vec::new();
+                for bits in 0..=35u32 {
+                    // exl3_pgemm_b{2,3,4,5,6,8} (k-exl3 prompt.rs), and for 1 bit and the half widths (codes 1, 15, 25,
+                    // 35) the flushed, one-chain and cp.async-ring forms only (the TMA ring settings take exl3_pgemmc)
+                    let new = matches!(bits, 1 | 15 | 25 | 35);
+                    // the one-chain forms by default (exl3_pgemmc_*: 128 registers, two blocks a SM, 1.5-2x faster; fp32
+                    // error 2-5e-5 of rms); FE_PGEMM_FLUSH=1: the flushed forms (2-8e-6, the GEMV's level)
+                    // FE_PGEMM_RING=1: the one-chain forms with the TMA weight ring, 2: with the cp.async weight ring (up to
+                    // 6 bits; 8 keeps exl3_pgemmc)
+                    // default 2 (w11b2: the attention prompt GEMMs 2-22 % faster, bitwise)
+                    let ring = std::env::var("FE_PGEMM_RING").unwrap_or_else(|_| "2".into());
+                    let pre = if std::env::var("FE_PGEMM_FLUSH").is_ok_and(|v| v == "1") {
+                        "exl3_pgemm"
+                    } else if ring == "1" && bits <= 6 && !new {
+                        "exl3_pgemmcr"
+                    } else if ring == "3" && bits == 5 {
+                        "exl3_pgemmcrw"
+                    } else if ring == "2" && (bits <= 6 || new) {
+                        "exl3_pgemmcc"
+                    } else {
+                        "exl3_pgemmc"
+                    };
+                    let f = if matches!(bits, 2..=6 | 8) || new { Some(module.function(&format!("{pre}_b{bits}"))?) } else { None };
+                    if let Some(f) = &f {
+                        f.set_max_dynamic_smem(PGEMM_SMEM.max(PGEMM_SMEM_R).max(PGEMM_SMEM_C))?;
+                    }
+                    v.push(f);
+                }
+                v
+            },
+            pgemm_smem: match std::env::var("FE_PGEMM_RING").as_deref() {
+                Ok("1") | Ok("3") => PGEMM_SMEM_R,
+                Ok("0") => PGEMM_SMEM,
+                _ => PGEMM_SMEM_C,
+            },
             module,
         })
     }

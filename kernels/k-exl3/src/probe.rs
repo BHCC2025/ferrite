@@ -45,7 +45,7 @@ macro_rules! op_probe {
             let mut x = [seed ^ tid_x(), seed + 1, seed + 2, seed + 3, seed + 4, seed + 5, seed + 6, seed + 7];
             let mut i = 0;
             while i < iters {
-                crate::gemv::unroll_pub!(8, j, {
+                crate::body::unroll_pub!(8, j, {
                     core::arch::asm!($asm, x = inout(reg32) x[j], c = in(reg32) 0x83DC_D12Du32, options(pure, nomem, nostack));
                 });
                 i += 1;

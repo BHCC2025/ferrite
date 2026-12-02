@@ -1,0 +1,67 @@
+{
+  "name": "qwen27b-cards",
+  "model": "qwen3.8-27b",
+  "hardware": "one RTX PRO 4000 Blackwell (24 GB), tools/serve-pro4000.sh defaults with 4 slots; for a 16 GB card set launch.cmd to tools/serve-5080.sh in the local file",
+  "tested": false,
+  "untested_note": "written from tools/serve-pro4000.sh, tools/serve-5080.sh and docs/rtx-pro-4000.md / docs/rtx-5080.md; never run. The launcher's default is 1 slot: the default variant sets 4 (one pool of 4 x 32768 tokens; a longer request takes the whole pool and runs alone, so the deep chat and the alternating cells run one at a time by design). Drafting is mtp or off. Binaries must be built for the card (FE_KARCH=sm_120a). No planted-fault switch exists in this engine yet.",
+  "refs": "",
+  "port": 8031,
+  "paths": {"model_dir": "{model_dir}"},
+  "binaries": ["{build}/target/release/fe-server"],
+  "launch": {
+    "cmd": ["{root}/tools/serve-pro4000.sh"],
+    "unset": ["FERRITE_SLOTS", "SLOTS", "FERRITE_CACHE", "CACHE", "FERRITE_DRAFT", "DRAFT", "FERRITE_PARK_GB", "PARK_GB", "FERRITE_CTX", "CTX", "FERRITE_RESIDENT"],
+    "env": {"FERRITE_BIN": "{build}/target/release/fe-server", "FERRITE_MODELS": "{model_dir}", "FERRITE_HOST": "127.0.0.1", "FERRITE_PORT": "{port}", "FERRITE_LOCK_WAIT": "0"},
+    "ready_timeout_s": 1500,
+    "stop_signal": "TERM",
+    "stop_timeout_s": 90,
+    "settle_s": 5,
+    "startup_log": ["slots?[^\\n]{0,80}", "prompt cache[^\\n]{0,80}"],
+    "min_mem_available_gb": 24
+  },
+  "request": {
+    "exact": {"chat_template_kwargs": {"enable_thinking": false}},
+    "thinking_off": {"chat_template_kwargs": {"enable_thinking": false}},
+    "thinking_low": {"chat_template_kwargs": {"enable_thinking": true}},
+    "thinking_none": {"chat_template_kwargs": {"enable_thinking": false}}
+  },
+  "variants": {
+    "default": {"FERRITE_SLOTS": "4"},
+    "slots1": {"FERRITE_SLOTS": "1"},
+    "nocache": {"FERRITE_SLOTS": "4", "FERRITE_CACHE": "0"},
+    "cold": {"FERRITE_SLOTS": "1", "FERRITE_CACHE": "0"},
+    "nodraft": {"FERRITE_SLOTS": "4", "FERRITE_DRAFT": "off"},
+    "pooloff": {"FERRITE_SLOTS": "4", "FERRITE_PARK_GB": "0"},
+    "ref_sampled": {"FERRITE_SLOTS": "1", "FERRITE_DRAFT": "off"}
+  },
+  "refs_make": {"greedy": "slots1", "sampled": "ref_sampled"},
+  "engine": {
+    "tool": "{build}/target/release",
+    "env": {"FERRITE_MODELS": "{model_dir}"},
+    "checks": [
+      {"name": "ulea-scan", "tier": "quick", "cmd": ["python3", "{suite}/engine/uleascan.py", "glob:{build}/target/release/build/*/out/*.cubin"], "pass": "^total 0$", "show": ["^scanning \\d+ cubins", "^total \\d+"]},
+      {"name": "fp4-determinism", "cmd": ["{tool}/fp4-determinism"], "requires": "{build}/target/release/fp4-determinism", "rc0": true},
+      {"name": "exl3-detcheck", "cmd": ["{tool}/exl3-detcheck", "{model_dir}/Qwen3.8-27B-EXL3-3.0bpw-mix"], "requires": "{build}/target/release/exl3-detcheck", "rc0": true}
+    ]
+  },
+  "cells": [
+    {"name": "exact-greedy-quick", "check": "exact", "tier": "quick", "variant": "default", "mode": "greedy", "scenarios": ["diff4", "stagger", "drop", "park8"]},
+    {"name": "streams-short-code-quick", "check": "streams", "tier": "quick", "variant": "default", "cell": "short", "kind": "code", "conc": [1, 4], "runs": 1},
+    {"name": "exact-greedy", "check": "exact", "variant": "default", "mode": "greedy"},
+    {"name": "exact-sampled", "check": "exact", "variant": "default", "mode": "sampled", "expect": "info", "note": "seeded sampling with drafting on is not known to be draft-length independent in this engine"},
+    {"name": "seeded-drafting", "check": "seeded", "variant": "default", "conc": [1, 4], "expect": "info"},
+    {"name": "streams-short-code", "check": "streams", "variant": "default", "cell": "short", "kind": "code", "conc": [1, 2, 4], "runs": 3},
+    {"name": "streams-short-prose", "check": "streams", "variant": "default", "cell": "short", "kind": "prose", "conc": [1, 2, 4], "runs": 3, "tier": "release"},
+    {"name": "streams-8k-code", "check": "streams", "variant": "default", "cell": "8k", "kind": "code", "conc": [1, 2, 4], "runs": 3},
+    {"name": "longmid", "check": "longmid", "variant": "default"},
+    {"name": "chat88k-cache-on", "check": "pcache_chat", "variant": "default", "depth": 88000, "turns": 5, "save_as": "chat-on", "expect_cached": true, "tier": "release"},
+    {"name": "alt8-10k", "check": "alternating", "variant": "default", "conversations": 8, "tokens": 10000, "rounds": 2, "save_as": "alt10-on", "tier": "release"},
+    {"name": "exact-greedy-nocache", "check": "exact", "variant": "nocache", "mode": "greedy", "tier": "release"},
+    {"name": "chat88k-cache-off", "check": "pcache_chat", "variant": "nocache", "depth": 88000, "turns": 5, "compare_to": "chat-on"},
+    {"name": "streams-short-code-one-slot", "check": "streams", "variant": "slots1", "cell": "short", "kind": "code", "conc": [4], "runs": 3},
+    {"name": "exact-greedy-nodraft", "check": "exact", "variant": "nodraft", "mode": "greedy"},
+    {"name": "alt8-10k-pool-off", "check": "alternating", "variant": "pooloff", "conversations": 8, "tokens": 10000, "rounds": 2, "compare_to": "alt10-on", "tier": "release"},
+    {"name": "speed-cold", "check": "speed", "arms": {"A": {"build": "ref", "variant": "cold"}, "B": {"build": "test", "variant": "cold"}}, "drafts": {"on": {}, "off": {"FERRITE_DRAFT": "off"}}, "contexts": ["short", "8k", "32k"], "kinds": ["code", "prose"], "runs": 3, "tokens": 256}
+  ],
+  "context": 131072
+}

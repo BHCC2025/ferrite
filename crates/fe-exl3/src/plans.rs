@@ -118,8 +118,94 @@ pub const TUNED_RTXPRO4000: &[((u32, u32, u32), Plan)] = &[
     ((17408, 5120, 4), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }), // 89.7 / 101.3 us
 ];
 
+/// DeepSeek-V4.1-Flash (LibertAI EXL3 2.9 bpw) shapes, TP1 and the TP2 rank slices, all v8 / v9
+/// forms (17..64-row verify windows take one 24- to 48-row pass). The TP2 and replicated shapes are tuned; the experts'
+/// entries are the MoE kernels' own plans (fe-moe), so a Linear over one expert gives the MoE path's bits. None of these
+/// keys is a Qwen3.8-27B shape.
+pub const DS_TUNED: &[((u32, u32, u32), Plan)] = &[
+    // TP2 rank shapes and the replicated ones: exl3-tune (FE_TUNE_TP2=1 FE_TUNE_V8=1, rows 1 and 16 weighted equally,
+    // one DGX Spark, 2026-11-09); us at rows 1 / 16, then the previous placeholder's
+    ((512, 128, 8), Plan { sk: 1, wk: 8, ver: 9, occ: 0 }),       // indexer wk 3.8 / 5.3 us
+    ((1280, 4096, 5), Plan { sk: 1, wk: 8, ver: 9, occ: 0 }),     // indexer wq_b 17.6 / 18.7 (18.3 / 20.5)
+    ((1280, 16384, 5), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),    // wq_b 58.1 / 59.1 (60.5 / 63.1)
+    ((1280, 16384, 6), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),    // wq_b (DSpark) 67.6 / 68.4
+    ((3072, 25600, 4), Plan { sk: 1, wk: 8, ver: 8, occ: 0 }),    // Engram wkv (layer 14) 169.1 / 179.2
+    ((3072, 25600, 5), Plan { sk: 1, wk: 8, ver: 9, occ: 0 }),    // Engram wkv (layer 1) 209.0 / 218.7
+    ((4096, 1024, 5), Plan { sk: 4, wk: 8, ver: 9, occ: 0 }),     // wo_a group 15.0 / 16.5 (15.3 / 20.8)
+    ((4096, 1024, 6), Plan { sk: 4, wk: 8, ver: 9, occ: 0 }),     // wo_a group (DSpark) 16.4 / 17.7
+    ((4096, 5120, 5), Plan { sk: 8, wk: 4, ver: 8, occ: 0 }),     // wo_b 57.7 / 62.4 (kept)
+    ((4096, 5120, 6), Plan { sk: 4, wk: 8, ver: 8, occ: 0 }),     // wo_b (DSpark) 66.5 / 72.3
+    ((5120, 512, 5), Plan { sk: 10, wk: 8, ver: 8, occ: 0 }),     // wkv, compressor wkv / wgate 10.3 / 12.3 (12.8 / 17.3)
+    ((5120, 512, 6), Plan { sk: 10, wk: 8, ver: 8, occ: 0 }),     // wkv (layer 0, DSpark) 10.6 / 12.7
+    ((5120, 1280, 5), Plan { sk: 4, wk: 8, ver: 9, occ: 0 }),     // wq_a 20.8 / 21.9 (21.7 / 27.1)
+    ((5120, 1280, 6), Plan { sk: 4, wk: 8, ver: 8, occ: 0 }),     // wq_a (layer 0, DSpark) 23.8 / 24.3
+    ((5120, 64640, 6), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),    // head 1056.8 / 1087.5
+    ((15360, 5120, 6), Plan { sk: 4, wk: 4, ver: 8, occ: 4 }),    // DSpark main_proj 236.4 / 256.1
+    // TP1 shapes (one-node layer slices): TensorFold's rule with the v8 forms, untuned
+    ((1280, 32768, 5), Plan { sk: 1, wk: 8, ver: 8, occ: 0 }),    // wq_b
+    ((1280, 32768, 6), Plan { sk: 1, wk: 8, ver: 8, occ: 0 }),    // wq_b (DSpark)
+    ((8192, 5120, 5), Plan { sk: 8, wk: 4, ver: 8, occ: 0 }),     // wo_b
+    ((8192, 5120, 6), Plan { sk: 8, wk: 4, ver: 8, occ: 0 }),     // wo_b (DSpark)
+    ((5120, 129280, 6), Plan { sk: 1, wk: 8, ver: 8, occ: 0 }),   // head
+    ((6144, 25600, 4), Plan { sk: 1, wk: 8, ver: 8, occ: 0 }),    // Engram wkv (layer 14)
+    ((6144, 25600, 5), Plan { sk: 1, wk: 8, ver: 8, occ: 0 }),    // Engram wkv (layer 1)
+    // the experts: fe-moe's plans (gate / up 4 x 4, down 1 x 4; the MoE plan sweep keeps them: 8-warp and other splits
+    // were slower inside the grouped launches), so a Linear over one expert gives the MoE path's bits
+    ((5120, 2304, 2), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),     // expert w1 / w3, TP1
+    ((5120, 2304, 3), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((5120, 2304, 4), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((5120, 2304, 5), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((5120, 2304, 6), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((2304, 5120, 2), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),     // expert w2, TP1
+    ((2304, 5120, 3), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((2304, 5120, 4), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((2304, 5120, 5), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((2304, 5120, 6), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((5120, 1152, 2), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),     // expert w1 / w3, TP2 rank
+    ((5120, 1152, 3), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((5120, 1152, 4), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((5120, 1152, 5), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((5120, 1152, 6), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((1152, 5120, 2), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),     // expert w2, TP2 rank
+    ((1152, 5120, 3), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((1152, 5120, 4), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((1152, 5120, 5), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((1152, 5120, 6), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+];
+
+/// Inkling-2-Small (E255 pack) expert shapes, TP1 and the TP2 rank slices: fe-moe's plans (gate / up 4 x 4, down
+/// 1 x 4, v8), so a Linear over one expert gives the mixed-width MoE path's bits (moe-check leg 1). The pack's widths
+/// 1.5 to 4 bits (width codes 15, 2, 25, 3, 35, 4).
+pub const INKS_TUNED: &[((u32, u32, u32), Plan)] = &[
+    ((4608, 2304, 15), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }), // expert gate / up, TP1
+    ((4608, 2304, 2), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((4608, 2304, 25), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((4608, 2304, 3), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((4608, 2304, 35), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((4608, 2304, 4), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((2304, 4608, 15), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }), // expert down, TP1
+    ((2304, 4608, 2), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((2304, 4608, 25), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((2304, 4608, 3), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((2304, 4608, 35), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((2304, 4608, 4), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((4608, 1152, 15), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }), // expert gate / up, TP2 rank
+    ((4608, 1152, 2), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((4608, 1152, 25), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((4608, 1152, 3), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((4608, 1152, 35), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((4608, 1152, 4), Plan { sk: 4, wk: 4, ver: 8, occ: 0 }),
+    ((1152, 4608, 15), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }), // expert down, TP2 rank
+    ((1152, 4608, 2), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((1152, 4608, 25), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((1152, 4608, 3), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((1152, 4608, 35), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+    ((1152, 4608, 4), Plan { sk: 1, wk: 4, ver: 8, occ: 0 }),
+];
+
 /// The tuned plan of a shape on a device with `sm_count` SMs: the RTX 5080's table on 84 SMs, the RTX PRO 4000
-/// Blackwell's on 70, the RTX 5060 Ti's on 36, else GB10's.
+/// Blackwell's on 70, the RTX 5060 Ti's on 36, else GB10's; then the DeepSeek-V4.1 shapes (DS_TUNED, GB10-tuned, no
+/// key shared with a Qwen table).
 pub fn tuned(k: u32, n: u32, bits: u32, sm_count: u32) -> Option<Plan> {
     let t = match sm_count {
         84 => TUNED_RTX5080,
@@ -127,5 +213,25 @@ pub fn tuned(k: u32, n: u32, bits: u32, sm_count: u32) -> Option<Plan> {
         36 => TUNED_RTX5060TI,
         _ => TUNED,
     };
-    t.iter().find(|(key, _)| *key == (k, n, bits)).map(|(_, p)| *p)
+    t.iter().chain(DS_TUNED).chain(INKS_TUNED).find(|(key, _)| *key == (k, n, bits)).map(|(_, p)| *p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ds_keys_are_not_qwen_keys() {
+        for (key, _) in DS_TUNED.iter().chain(INKS_TUNED) {
+            for t in [TUNED, TUNED_RTX5080, TUNED_RTXPRO4000, TUNED_RTX5060TI] {
+                assert!(!t.iter().any(|(q, _)| q == key), "{key:?} is a Qwen shape");
+            }
+            let n = DS_TUNED.iter().chain(INKS_TUNED).filter(|(d, _)| d == key).count();
+            assert_eq!(n, 1, "{key:?} twice");
+        }
+        // every plan divides its shape (Linear::from_view's check)
+        for ((k, n, _), p) in TUNED.iter().chain(TUNED_RTX5080).chain(TUNED_RTXPRO4000).chain(TUNED_RTX5060TI).chain(DS_TUNED).chain(INKS_TUNED) {
+            assert!(k % 128 == 0 && n % 128 == 0 && (k / 16) % (p.sk * p.wk) == 0, "{k}x{n} {p:?}");
+        }
+    }
 }

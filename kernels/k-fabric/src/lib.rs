@@ -93,7 +93,7 @@ pub unsafe extern "ptx-kernel" fn fab_gather_sum_bf16(
     split_min: u32,
 ) {
     let flag_sh = static_shared!(fab_ok, u32, 4);
-    gather_sum::<false>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, split_min, flag_sh);
+    gather_sum::<false, false>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, split_min, flag_sh);
 }
 
 /// fab_gather_sum_bf16 for bf16 partials: `packs` 16-byte packs of 8 bf16, out / resid bf16 [packs * 8]; each
@@ -113,12 +113,52 @@ pub unsafe extern "ptx-kernel" fn fab_gather_sum_bf16in(
     split_min: u32,
 ) {
     let flag_sh = static_shared!(fab_ok16, u32, 4);
-    gather_sum::<true>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, split_min, flag_sh);
+    gather_sum::<true, false>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, split_min, flag_sh);
+}
+
+/// The f32-output exchange (DeepSeek-V4.1's TP2 partials, consumed in f32 by the next kernel): out f32 [packs * 4] =
+/// (rank 0's partial + rank 1's) [+ resid f32] for f32 partials; identical bits on both ranks.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn fab_gather_sum_f32(
+    inp: *const u32,
+    out: *mut u32,
+    resid: *const u32,
+    packs: u32,
+    rank: u32,
+    region: *mut u8,
+    slot_bytes: u32,
+    counters: *mut u32,
+    spin_limit: u32,
+    klass: u32,
+    split_min: u32,
+) {
+    let flag_sh = static_shared!(fab_ok32, u32, 4);
+    gather_sum::<false, true>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, split_min, flag_sh);
+}
+
+/// fab_gather_sum_f32 for bf16 partials (half the bytes): `packs` packs of 8 bf16, out f32 [packs * 8] = f32(rank 0's)
+/// + f32(rank 1's) [+ resid f32].
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn fab_gather_sum_bf16in_f32(
+    inp: *const u32,
+    out: *mut u32,
+    resid: *const u32,
+    packs: u32,
+    rank: u32,
+    region: *mut u8,
+    slot_bytes: u32,
+    counters: *mut u32,
+    spin_limit: u32,
+    klass: u32,
+    split_min: u32,
+) {
+    let flag_sh = static_shared!(fab_ok16f, u32, 4);
+    gather_sum::<true, true>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, split_min, flag_sh);
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gather_sum<const BF16: bool>(
+unsafe fn gather_sum<const BF16: bool, const F32OUT: bool>(
     inp: *const u32,
     out: *mut u32,
     resid: *const u32,
@@ -194,28 +234,52 @@ unsafe fn gather_sum<const BF16: bool>(
                     s[2 * q] = f32::from_bits(a[q] << 16) + f32::from_bits(b[q] << 16);
                     s[2 * q + 1] = f32::from_bits(a[q] & 0xffff_0000) + f32::from_bits(b[q] & 0xffff_0000);
                 }
-                if !resid.is_null() {
-                    let r = *(resid.add(4 * i as usize) as *const [u32; 4]);
-                    for q in 0..4 {
-                        s[2 * q] += f32::from_bits(r[q] << 16);
-                        s[2 * q + 1] += f32::from_bits(r[q] & 0xffff_0000);
+                if F32OUT {
+                    if !resid.is_null() {
+                        let r = resid.add(8 * i as usize) as *const [u32; 4];
+                        let (r0, r1) = (*r, *r.add(1));
+                        for q in 0..4 {
+                            s[q] += f32::from_bits(r0[q]);
+                            s[4 + q] += f32::from_bits(r1[q]);
+                        }
                     }
+                    let o = out.add(8 * i as usize) as *mut [u32; 4];
+                    *o = [s[0].to_bits(), s[1].to_bits(), s[2].to_bits(), s[3].to_bits()];
+                    *o.add(1) = [s[4].to_bits(), s[5].to_bits(), s[6].to_bits(), s[7].to_bits()];
+                } else {
+                    if !resid.is_null() {
+                        let r = *(resid.add(4 * i as usize) as *const [u32; 4]);
+                        for q in 0..4 {
+                            s[2 * q] += f32::from_bits(r[q] << 16);
+                            s[2 * q + 1] += f32::from_bits(r[q] & 0xffff_0000);
+                        }
+                    }
+                    *(out.add(4 * i as usize) as *mut [u32; 4]) =
+                        [bf2(s[0], s[1]), bf2(s[2], s[3]), bf2(s[4], s[5]), bf2(s[6], s[7])];
                 }
-                *(out.add(4 * i as usize) as *mut [u32; 4]) =
-                    [bf2(s[0], s[1]), bf2(s[2], s[3]), bf2(s[4], s[5]), bf2(s[6], s[7])];
             } else {
                 let mut s = [0f32; 4];
                 for q in 0..4 {
                     s[q] = f32::from_bits(a[q]) + f32::from_bits(b[q]);
                 }
-                if !resid.is_null() {
-                    let r = *(resid.add(2 * i as usize) as *const [u32; 2]);
-                    s[0] += f32::from_bits(r[0] << 16);
-                    s[1] += f32::from_bits(r[0] & 0xffff_0000);
-                    s[2] += f32::from_bits(r[1] << 16);
-                    s[3] += f32::from_bits(r[1] & 0xffff_0000);
+                if F32OUT {
+                    if !resid.is_null() {
+                        let r = *(resid.add(4 * i as usize) as *const [u32; 4]);
+                        for q in 0..4 {
+                            s[q] += f32::from_bits(r[q]);
+                        }
+                    }
+                    *(out.add(4 * i as usize) as *mut [u32; 4]) = [s[0].to_bits(), s[1].to_bits(), s[2].to_bits(), s[3].to_bits()];
+                } else {
+                    if !resid.is_null() {
+                        let r = *(resid.add(2 * i as usize) as *const [u32; 2]);
+                        s[0] += f32::from_bits(r[0] << 16);
+                        s[1] += f32::from_bits(r[0] & 0xffff_0000);
+                        s[2] += f32::from_bits(r[1] << 16);
+                        s[3] += f32::from_bits(r[1] & 0xffff_0000);
+                    }
+                    *(out.add(2 * i as usize) as *mut [u32; 2]) = [bf2(s[0], s[1]), bf2(s[2], s[3])];
                 }
-                *(out.add(2 * i as usize) as *mut [u32; 2]) = [bf2(s[0], s[1]), bf2(s[2], s[3])];
             }
             i += stride;
         }
@@ -228,6 +292,27 @@ unsafe fn gather_sum<const BF16: bool>(
         if ld_relaxed_gpu(counters.add(K_POISON)) == 0 {
             st_release_gpu(counters.add(K_EPOCH), seq);
         }
+    }
+}
+
+/// NCCL fallback of the f32-output exchange: out f32 [n] = gathered[0] + gathered[1] [+ resid f32] for an all-gather of
+/// both ranks' partials (`bf16in`: bf16 partials), the RoCE kernel's arithmetic. grid-stride over n.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn fab_sum_halves_f32(gathered: *const u32, out: *mut f32, resid: *const f32, n: u32, bf16in: u32) {
+    let mut i = bid_x() * bdim_x() + tid_x();
+    while i < n {
+        let (a, b) = if bf16in != 0 {
+            let g = gathered as *const u16;
+            (f32::from_bits((*g.add(i as usize) as u32) << 16), f32::from_bits((*g.add((n + i) as usize) as u32) << 16))
+        } else {
+            (f32::from_bits(*gathered.add(i as usize)), f32::from_bits(*gathered.add((n + i) as usize)))
+        };
+        let mut v = a + b;
+        if !resid.is_null() {
+            v += *resid.add(i as usize);
+        }
+        *out.add(i as usize) = v;
+        i += gdim_x() * bdim_x();
     }
 }
 
@@ -278,5 +363,289 @@ pub unsafe extern "ptx-kernel" fn fab_add_bf16(x: *mut u32, y: *const u32, pairs
             f32::from_bits(a & 0xffff_0000) + f32::from_bits(b & 0xffff_0000),
         );
         i += gdim_x() * bdim_x();
+    }
+}
+
+// Chunked (pipelined) exchanges, prompt sizes: ctrl word C_CHUNKB + slot = the exchange's chunk bytes (the proxy reads
+// it as the mode; one-shot exchanges leave it 0), staged words (one a chunk) after the ctrl / src words, a stage
+// arrival counter a chunk in the device counters from K_CHUNK.
+const C_CHUNKB: usize = 4;
+const STAGED_OFF: u32 = 128; // bytes after ctrl
+const K_CHUNK: usize = 16;
+/// Chunks an exchange at most (fe_fabric::roce::MAX_CHUNKS).
+pub const MAX_CHUNKS: u32 = 64;
+
+/// The f32-output exchange pipelined over chunks (prompt-size partials): every block stages chunk 0, 1, .. of this
+/// rank's f32 partial; the last block to stage a chunk marks it staged (the first one also rings the exchange) and the
+/// proxy RDMA-writes each chunk as it is marked, round robin over the queue pairs, each followed by that pair's flag
+/// (seq << 8 | chunks so far on the pair); every block then sums chunk c (rank 0's + rank 1's [+ resid f32]) as soon as
+/// its pair's flag counts it. The arithmetic of fab_gather_sum_f32: the same bits. `chunk_packs` 16-byte packs a chunk
+/// (packs / chunk_packs <= MAX_CHUNKS), `nqp` queue pairs.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn fab_gather_sum_f32_chunked(
+    inp: *const u32,
+    out: *mut u32,
+    resid: *const u32,
+    packs: u32,
+    rank: u32,
+    region: *mut u8,
+    slot_bytes: u32,
+    counters: *mut u32,
+    spin_limit: u32,
+    klass: u32,
+    chunk_packs: u32,
+    nqp: u32,
+) {
+    let flag_sh = static_shared!(fab_okc32, u32, 4);
+    gather_sum_chunked::<false>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, chunk_packs, nqp, flag_sh);
+}
+
+/// fab_gather_sum_f32_chunked for bf16 partials (packs of 8 bf16; out f32 [packs * 8] = f32(rank 0's) + f32(rank 1's)
+/// [+ resid f32], fab_gather_sum_bf16in_f32's arithmetic).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn fab_gather_sum_bf16in_f32_chunked(
+    inp: *const u32,
+    out: *mut u32,
+    resid: *const u32,
+    packs: u32,
+    rank: u32,
+    region: *mut u8,
+    slot_bytes: u32,
+    counters: *mut u32,
+    spin_limit: u32,
+    klass: u32,
+    chunk_packs: u32,
+    nqp: u32,
+) {
+    let flag_sh = static_shared!(fab_okc16, u32, 4);
+    gather_sum_chunked::<true>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, chunk_packs, nqp, flag_sh);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gather_sum_chunked<const BF16: bool>(
+    inp: *const u32,
+    out: *mut u32,
+    resid: *const u32,
+    packs: u32,
+    rank: u32,
+    region: *mut u8,
+    slot_bytes: u32,
+    counters: *mut u32,
+    spin_limit: u32,
+    klass: u32,
+    chunk_packs: u32,
+    nqp: u32,
+    flag_sh: kcommon::smem::Shared<u32>,
+) {
+    let klass = klass as usize;
+    if ld_relaxed_gpu(counters.add(K_POISON)) != 0 {
+        return;
+    }
+    let seq = ld_relaxed_gpu(counters.add(K_EPOCH)) + 1;
+    let slot = seq & 1;
+    let recv = region.add((slot * slot_bytes) as usize) as *const u32;
+    let flags = region.add((2 * slot_bytes + slot * 128) as usize) as *const u32;
+    let send = region.add((2 * slot_bytes + 256 + slot * slot_bytes) as usize) as *mut u32;
+    let ctrl = region.add((4 * slot_bytes + 256) as usize) as *mut u32;
+    let staged = region.add((4 * slot_bytes + 256 + STAGED_OFF) as usize) as *mut u32;
+    let at = bid_x() * bdim_x() + tid_x();
+    let stride = gdim_x() * bdim_x();
+    let chunks = packs.div_ceil(chunk_packs);
+    // 1. stage, chunk by chunk; the last block to stage a chunk marks it (chunk 0 also rings the exchange)
+    let mut c = 0;
+    while c < chunks {
+        let hi = if (c + 1) * chunk_packs < packs { (c + 1) * chunk_packs } else { packs };
+        let mut i = c * chunk_packs + at;
+        while i < hi {
+            let v = kcommon::ldg_nc_v4(inp.add(4 * i as usize));
+            kcommon::stg_v4(send.add(4 * i as usize), v);
+            i += stride;
+        }
+        sync_threads();
+        if tid_x() == 0 {
+            fence_sys();
+            let cnt = counters.add(K_CHUNK + c as usize);
+            if arrive(cnt) + 1 == gdim_x() {
+                st_release_gpu(cnt, 0);
+                if c == 0 {
+                    st_relaxed_sys(ctrl.add(C_NBYTES + slot as usize), packs * 16);
+                    st_relaxed_sys(ctrl.add(C_CHUNKB + slot as usize), chunk_packs * 16);
+                }
+                fence_sys();
+                st_relaxed_sys(staged.add(c as usize), seq);
+                if c == 0 {
+                    fence_sys();
+                    st_relaxed_sys(ctrl.add(C_SEQ), seq);
+                }
+            }
+        }
+        c += 1;
+    }
+    // 2. sum each chunk once it has landed: chunk c came on queue pair c % nqp as that pair's (c / nqp + 1)-th
+    let tag = seq & 0x00ff_ffff;
+    let mut c = 0;
+    while c < chunks {
+        if tid_x() == 0 {
+            let f = flags.add(16 * (c % nqp) as usize);
+            let want = c / nqp + 1;
+            let mut polls = 0u32;
+            let mut ok = 1u32;
+            loop {
+                let v = ld_acquire_sys(f);
+                if (v >> 8) == tag && (v & 255) >= want {
+                    break;
+                }
+                polls += 1;
+                if polls >= spin_limit {
+                    st_relaxed_sys(ctrl.add(C_ERROR), seq);
+                    st_release_gpu(counters.add(K_POISON), seq);
+                    ok = 0;
+                    break;
+                }
+            }
+            flag_sh.st(ok);
+        }
+        sync_threads();
+        if flag_sh.ld() == 0 {
+            break;
+        }
+        let hi = if (c + 1) * chunk_packs < packs { (c + 1) * chunk_packs } else { packs };
+        let mut i = c * chunk_packs + at;
+        while i < hi {
+            let own = kcommon::ldg_nc_v4(inp.add(4 * i as usize));
+            let peer = ld_relaxed_sys_v4(recv.add(4 * i as usize));
+            let (a, b) = if rank == 0 { (own, peer) } else { (peer, own) };
+            if BF16 {
+                let mut s = [0f32; 8];
+                for q in 0..4 {
+                    s[2 * q] = f32::from_bits(a[q] << 16) + f32::from_bits(b[q] << 16);
+                    s[2 * q + 1] = f32::from_bits(a[q] & 0xffff_0000) + f32::from_bits(b[q] & 0xffff_0000);
+                }
+                if !resid.is_null() {
+                    let r = resid.add(8 * i as usize) as *const [u32; 4];
+                    let (r0, r1) = (*r, *r.add(1));
+                    for q in 0..4 {
+                        s[q] += f32::from_bits(r0[q]);
+                        s[4 + q] += f32::from_bits(r1[q]);
+                    }
+                }
+                let o = out.add(8 * i as usize) as *mut [u32; 4];
+                *o = [s[0].to_bits(), s[1].to_bits(), s[2].to_bits(), s[3].to_bits()];
+                *o.add(1) = [s[4].to_bits(), s[5].to_bits(), s[6].to_bits(), s[7].to_bits()];
+            } else {
+                let mut s = [0f32; 4];
+                for q in 0..4 {
+                    s[q] = f32::from_bits(a[q]) + f32::from_bits(b[q]);
+                }
+                if !resid.is_null() {
+                    let r = *(resid.add(4 * i as usize) as *const [u32; 4]);
+                    for q in 0..4 {
+                        s[q] += f32::from_bits(r[q]);
+                    }
+                }
+                *(out.add(4 * i as usize) as *mut [u32; 4]) = [s[0].to_bits(), s[1].to_bits(), s[2].to_bits(), s[3].to_bits()];
+            }
+            i += stride;
+        }
+        c += 1;
+    }
+    // 3. the epoch, by the last block to finish
+    fence_gpu();
+    sync_threads();
+    if tid_x() == 0 && (arrive(counters.add(K_TAIL + klass)) + 1) % gdim_x() == 0 {
+        fence_gpu();
+        if ld_relaxed_gpu(counters.add(K_POISON)) == 0 {
+            st_release_gpu(counters.add(K_EPOCH), seq);
+        }
+    }
+}
+
+/// The f32-output exchange for a partial its producer already wrote into the send slot (fe-fabric `presend`: the
+/// producer picked the slot from the device epoch): block 0 rings the doorbell (the producer grid has completed: this
+/// kernel is launched after it in stream order), every block waits for the peer's flag(s), then out f32 = rank 0's
+/// partial + rank 1's [+ resid f32] (own from the send slot), the arithmetic of fab_gather_sum_f32: the same bits. The
+/// last block to finish advances the epoch.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn fab_presend_sum_f32(
+    out: *mut u32,
+    resid: *const u32,
+    packs: u32,
+    rank: u32,
+    region: *mut u8,
+    slot_bytes: u32,
+    counters: *mut u32,
+    spin_limit: u32,
+    klass: u32,
+    split_min: u32,
+) {
+    let flag_sh = static_shared!(fab_okps, u32, 4);
+    let klass = klass as usize;
+    if ld_relaxed_gpu(counters.add(K_POISON)) != 0 {
+        return;
+    }
+    let seq = ld_relaxed_gpu(counters.add(K_EPOCH)) + 1;
+    let slot = seq & 1;
+    let recv = region.add((slot * slot_bytes) as usize) as *const u32;
+    let flags = region.add((2 * slot_bytes + slot * 128) as usize) as *const u32;
+    let send = region.add((2 * slot_bytes + 256 + slot * slot_bytes) as usize) as *const u32;
+    let ctrl = region.add((4 * slot_bytes + 256) as usize) as *mut u32;
+    let at = bid_x() * bdim_x() + tid_x();
+    let stride = gdim_x() * bdim_x();
+    if tid_x() == 0 {
+        if bid_x() == 0 {
+            // the producer's writes to the send slot are complete (an earlier grid): make them visible to the proxy and
+            // the NIC, then ring
+            fence_sys();
+            st_relaxed_sys(ctrl.add(C_NBYTES + slot as usize), packs * 16);
+            fence_sys();
+            st_relaxed_sys(ctrl.add(C_SEQ), seq);
+        }
+        let mut polls = 0u32;
+        let mut ok = 1u32;
+        let nflags = if packs * 16 > split_min { 2 } else { 1 };
+        let mut f = 0;
+        while f < nflags {
+            while ld_acquire_sys(flags.add(16 * f)) != seq {
+                polls += 1;
+                if polls >= spin_limit {
+                    st_relaxed_sys(ctrl.add(C_ERROR), seq);
+                    st_release_gpu(counters.add(K_POISON), seq);
+                    ok = 0;
+                    break;
+                }
+            }
+            f += 1;
+        }
+        flag_sh.st(ok);
+    }
+    sync_threads();
+    if flag_sh.ld() != 0 {
+        let mut i = at;
+        while i < packs {
+            let own = ld_relaxed_sys_v4(send.add(4 * i as usize));
+            let peer = ld_relaxed_sys_v4(recv.add(4 * i as usize));
+            let (a, b) = if rank == 0 { (own, peer) } else { (peer, own) };
+            let mut s = [0f32; 4];
+            for q in 0..4 {
+                s[q] = f32::from_bits(a[q]) + f32::from_bits(b[q]);
+            }
+            if !resid.is_null() {
+                let r = *(resid.add(4 * i as usize) as *const [u32; 4]);
+                for q in 0..4 {
+                    s[q] += f32::from_bits(r[q]);
+                }
+            }
+            *(out.add(4 * i as usize) as *mut [u32; 4]) = [s[0].to_bits(), s[1].to_bits(), s[2].to_bits(), s[3].to_bits()];
+            i += stride;
+        }
+    }
+    fence_gpu();
+    sync_threads();
+    if tid_x() == 0 && (arrive(counters.add(K_TAIL + klass)) + 1) % gdim_x() == 0 {
+        fence_gpu();
+        if ld_relaxed_gpu(counters.add(K_POISON)) == 0 {
+            st_release_gpu(counters.add(K_EPOCH), seq);
+        }
     }
 }

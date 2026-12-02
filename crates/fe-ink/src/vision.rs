@@ -170,21 +170,58 @@ impl Encoded {
     }
 }
 
+/// Where the vision weights come from: a checkpoint's tensors by name (Mini's one-file `Ckpt`, Inkling-2-Small's
+/// many-file pack in fe-inks).
+pub trait VisionSrc {
+    /// (dtype as in the safetensors header, shape, bytes) of a tensor; an error when it is absent.
+    fn tensor_info(&self, name: &str) -> Result<(String, Vec<usize>, usize)>;
+    /// A tensor's bytes as stored.
+    fn tensor_bytes(&self, name: &str) -> Result<Vec<u8>>;
+    /// A BF16 or F32 tensor as f32.
+    fn tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
+        let (dtype, _, _) = self.tensor_info(name)?;
+        let raw = self.tensor_bytes(name)?;
+        Ok(match dtype.as_str() {
+            "F32" => raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+            "BF16" => raw.chunks_exact(2).map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16)).collect(),
+            d => anyhow::bail!("{name}: dtype {d}"),
+        })
+    }
+}
+
+impl VisionSrc for Ckpt {
+    fn tensor_info(&self, name: &str) -> Result<(String, Vec<usize>, usize)> {
+        let i = self.info(name)?;
+        Ok((i.dtype.clone(), i.shape.clone(), i.bytes))
+    }
+    fn tensor_bytes(&self, name: &str) -> Result<Vec<u8>> {
+        self.read(name)
+    }
+    fn tensor_f32(&self, name: &str) -> Result<Vec<f32>> {
+        self.read_f32(name)
+    }
+}
+
 impl Vision {
     /// Read the vision weights (`model.visual.*`) into pinned host memory. Needs a current CUDA context; takes no device memory
     /// beyond the kernel module.
     pub fn load(ck: &Ckpt) -> Result<Vision> {
+        Self::load_from(ck, crate::D)
+    }
+
+    /// `load` from any tensor source, for a text model of width `text_width` (the projector's output must match it).
+    pub fn load_from(ck: &dyn VisionSrc, text_width: usize) -> Result<Vision> {
         let pre = "model.visual.";
         let need = |name: &str, shape: &[usize]| -> Result<usize> {
-            let i = ck.info(&format!("{pre}{name}"))?;
-            ensure!(i.dtype == "BF16" && i.shape == shape, "{pre}{name}: {} {:?}, expected BF16 {shape:?}", i.dtype, i.shape);
-            Ok(i.bytes)
+            let (dtype, sh, bytes) = ck.tensor_info(&format!("{pre}{name}"))?;
+            ensure!(dtype == "BF16" && sh == shape, "{pre}{name}: {dtype} {sh:?}, expected BF16 {shape:?}");
+            Ok(bytes)
         };
-        let proj_hidden = ck.info(&format!("{pre}proj_in.weight"))?.shape[0];
-        let text_dim = ck.info(&format!("{pre}proj_out.weight"))?.shape[0];
-        ensure!(text_dim == crate::D, "vision projector output {text_dim} != text width {}", crate::D);
-        ensure!(ck.info(&format!("{pre}backbone.layers.{}.ln_1.weight", VLAYERS - 1)).is_ok()
-            && ck.info(&format!("{pre}backbone.layers.{VLAYERS}.ln_1.weight")).is_err(), "vision backbone: expected {VLAYERS} layers");
+        let proj_hidden = ck.tensor_info(&format!("{pre}proj_in.weight"))?.1[0];
+        let text_dim = ck.tensor_info(&format!("{pre}proj_out.weight"))?.1[0];
+        ensure!(text_dim == text_width, "vision projector output {text_dim} != text width {text_width}");
+        ensure!(ck.tensor_info(&format!("{pre}backbone.layers.{}.ln_1.weight", VLAYERS - 1)).is_ok()
+            && ck.tensor_info(&format!("{pre}backbone.layers.{VLAYERS}.ln_1.weight")).is_err(), "vision backbone: expected {VLAYERS} layers");
         // plan
         let mut names: Vec<(String, usize)> = vec![];
         let add = |names: &mut Vec<(String, usize)>, n: String, shape: &[usize]| -> Result<usize> {
@@ -236,14 +273,14 @@ impl Vision {
         let mut host = HostBuffer::<u8>::alloc(total)?;
         let mut off = 0;
         for (n, b) in &names {
-            let raw = ck.read(&format!("{pre}{n}"))?;
+            let raw = ck.tensor_bytes(&format!("{pre}{n}"))?;
             host.as_mut_slice()[off..off + b].copy_from_slice(&raw);
             off += b;
         }
-        let pos_table = ck.read_f32(&format!("{pre}backbone.embeddings.position_embedding"))?;
+        let pos_table = ck.tensor_f32(&format!("{pre}backbone.embeddings.position_embedding"))?;
         ensure!(pos_table.len() == POS_GRID * POS_GRID * VD, "vision position table: {} values", pos_table.len());
-        let ce = ck.read_f32(&format!("{pre}backbone.embeddings.class_embedding"))?;
-        let cp = ck.read_f32(&format!("{pre}backbone.embeddings.cls_position_embedding"))?;
+        let ce = ck.tensor_f32(&format!("{pre}backbone.embeddings.class_embedding"))?;
+        let cp = ck.tensor_f32(&format!("{pre}backbone.embeddings.cls_position_embedding"))?;
         let cls: Vec<f32> = ce.iter().zip(&cp).map(|(a, b)| a + b).collect();
         let m = Module::load(crate::K_INKV_CUBIN)?;
         let k = Kern { gemm: m.function("inkv_gemm")?, ln: m.function("inkv_ln")?, softmax: m.function("inkv_softmax")?,

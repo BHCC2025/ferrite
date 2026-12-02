@@ -4,13 +4,15 @@
 //! Prints the table and the Rust `TUNED` entries for crates/fe-exl3/src/plans.rs.
 //! FE_TUNE_TP2=1 tunes the TP2 slices instead (o_proj / out_proj / down_proj / mtp.fc: halves of k, the
 //! rest: halves of n), the shapes each rank of a two-Spark split runs.
+//! DeepSeek-V4.1 packs (`head.trellis`) take `tp::dsv41_split`'s rank-0 slices with FE_TUNE_TP2=1 and skip the routed
+//! experts (the MoE kernels keep their own plans); FE_TUNE_V8=1 searches only the v8 / v9 forms (multi-row passes).
 //! usage: exl3-tune <model dir> [name filter] [iters] [weight of the 16-row time, default 0.25]
 
 use std::collections::BTreeMap;
 
 use fe_cuda::{Context, DeviceBuffer, Stream};
 use fe_exl3::gpu::{DeviceExl3, Kernels};
-use fe_exl3::linear::{default_blocks, plan as default_plan, Dtype, Linear, Plan, Workspace};
+use fe_exl3::linear::{default_blocks, Dtype, Linear, Plan, Workspace};
 use fe_exl3::st::Checkpoint;
 use fe_exl3::{exl3_bases, Exl3Tensor};
 
@@ -29,17 +31,26 @@ fn main() {
     // distinct (k, n, bits) shapes, with a representative tensor and a use count
     let tp2 = std::env::var("FE_TUNE_TP2").is_ok();
     let row_split = |b: &str| ["o_proj", "out_proj", "down_proj", "mtp.fc"].iter().any(|p| b.contains(p));
+    let ds = ck.has("head.trellis");
+    let v8_only = std::env::var("FE_TUNE_V8").is_ok_and(|v| v == "1");
     let mut shapes: BTreeMap<(u32, u32, u32), (String, usize)> = BTreeMap::new();
     for b in exl3_bases(&ck) {
-        if b.starts_with("model.visual") || !b.contains(&filter) {
+        if b.starts_with("model.visual") || !b.contains(&filter) || (ds && b.contains(".ffn.experts.")) {
             continue;
         }
         let sh = &ck.info(&format!("{b}.trellis")).unwrap().shape;
         let (mut k, mut n) = (sh[0] as u32 * 16, sh[1] as u32 * 16);
-        if tp2 {
+        if tp2 && ds {
+            match fe_exl3::tp::dsv41_split(&b, k as usize, n as usize, 0, 2) {
+                None => continue,
+                Some(fe_exl3::tp::Split::Cols(r)) => n = r.iter().map(|(a, b)| (b - a) as u32).sum(),
+                Some(fe_exl3::tp::Split::Rows(a, b)) => k = (b - a) as u32,
+                Some(fe_exl3::tp::Split::Replicate) => {}
+            }
+        } else if tp2 {
             if row_split(&b) { k /= 2 } else { n /= 2 }
         }
-        let key = (k, n, sh[2] as u32 / 16);
+        let key = (k, n, fe_exl3::format::code_from_tile_i16(sh[2]).expect("width"));
         shapes.entry(key).or_insert((b.clone(), 0)).1 += 1;
     }
     let mut entries = Vec::new();
@@ -48,7 +59,10 @@ fn main() {
     println!("|---|---|---|---|---|---|---|---|");
     for ((k, n, bits), (base, uses)) in shapes {
         let mut t = Exl3Tensor::load(&ck, &base).unwrap();
-        if tp2 {
+        if tp2 && ds {
+            let sp = fe_exl3::tp::dsv41_split(&base, t.k, t.n, 0, 2).unwrap();
+            t = t.split(&sp).unwrap();
+        } else if tp2 {
             t = if row_split(&base) { t.slice_rows(0, t.k / 2).unwrap() } else { t.slice_cols(&[(0, t.n / 2)]).unwrap() };
         }
         let copies = (96usize << 20).div_ceil(t.trellis_bytes()).clamp(1, 64);
@@ -61,8 +75,15 @@ fn main() {
                 if (k / 16) % (sk * wk) != 0 || (k / 16) / (sk * wk) < 4 {
                     continue;
                 }
-                for occ in if wk == 8 { vec![0, 2] } else { vec![0, 3, 4] } {
-                    cands.push(Plan { sk, wk, ver: 1, occ });
+                // 1 bit and the half widths: the v8 forms without launch bounds only (k-exl3 gemv.rs)
+                if matches!(bits, 1 | 15 | 25 | 35) {
+                    cands.push(Plan { sk, wk, ver: 8, occ: 0 });
+                    continue;
+                }
+                if !v8_only && bits <= 5 {
+                    for occ in if wk == 8 { vec![0, 2] } else { vec![0, 3, 4] } {
+                        cands.push(Plan { sk, wk, ver: 1, occ });
+                    }
                 }
                 for occ in if wk == 8 { vec![0, 2] } else { vec![0, 4, 5] } {
                     cands.push(Plan { sk, wk, ver: 8, occ });
@@ -94,7 +115,7 @@ fn main() {
             }
             r
         };
-        let dp = default_plan(k, n, blocks, 8);
+        let dp = Linear::plan_for(k, n, bits, blocks);
         let dt = time(dp);
         // best (sk, wk) by m1 + w16 * m16 over its best variant; then the best variant at each row count
         let mut res: Vec<(Plan, [f64; 2])> = cands.iter().map(|&p| (p, time(p))).collect();

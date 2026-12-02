@@ -3,6 +3,7 @@
 pub mod cpu;
 pub mod format;
 pub mod gpu;
+pub mod group;
 pub mod half;
 pub mod linear;
 pub mod plans;

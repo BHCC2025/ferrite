@@ -30,7 +30,8 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    /// Open `dir` holding `model.safetensors.index.json` (or a single `model.safetensors`).
+    /// Open `dir` holding `model.safetensors.index.json`, or a single `model.safetensors`, or else every `*.safetensors`
+    /// file in it (packs shipped without an index, e.g. Inkling-2-Small E255's per-layer files).
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         let idx = dir.join("model.safetensors.index.json");
@@ -46,8 +47,19 @@ impl Checkpoint {
                 }
             }
             shard_names.sort();
-        } else {
+        } else if dir.join("model.safetensors").exists() {
             shard_names.push("model.safetensors".into());
+        } else {
+            for e in std::fs::read_dir(&dir).with_context(|| format!("listing {dir:?}"))? {
+                let name = e?.file_name().to_string_lossy().to_string();
+                if name.ends_with(".safetensors") && !name.starts_with('.') {
+                    shard_names.push(name);
+                }
+            }
+            shard_names.sort();
+            if shard_names.is_empty() {
+                return Err(Error::msg(format!("{dir:?}: no model.safetensors.index.json and no .safetensors files")));
+            }
         }
         let mut files = Vec::new();
         let mut names = Vec::new();

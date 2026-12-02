@@ -2,16 +2,24 @@
 //!   1. exl3_recon_hat_f32: trellis -> W_hat (f32 scratch [k][ns], rotated basis)
 //!   2. exl3_had_rows:      H over n (each row's 128-column blocks), * svh / sqrt(128), in place
 //!   3. exl3_had_cols_bf16: H over k (128-row blocks), * suh / sqrt(128), -> bf16 in [k][n] or [n][k]
-//! Bits are a runtime argument: this is load-time code, simplicity over speed.
+//! Bits (the width code, body.rs `half_k`) are a runtime argument: this is load-time code, simplicity over speed.
 
+use crate::body::{half_k, k_int, tw_of};
 use crate::util::*;
 use kcommon::{bid_x, bid_y, static_shared, sync_threads, tid_x};
 
-/// The 16-bit state of position p (0..256) of a tile with `bits` bits a value.
+/// The 16-bit state of position p (0..256) of a tile of width code `bits`: its window ends at bit (p + 1) K, or for a
+/// half width KA + 0.5 at (p / 2) (2 KA + 1) + KA, plus KA + 1 at an odd p.
 #[inline(always)]
 unsafe fn tile_state(tile: *const u32, bits: u32, p: u32) -> u32 {
-    let words = 8 * bits;
-    let b1 = (p + 1) * bits + 256 * bits; // one past the window's last bit (+ one tile so b1 - 16 >= 0)
+    let words = tw_of(bits);
+    let end = if half_k(bits) {
+        let a = k_int(bits);
+        (p / 2) * (2 * a + 1) + a + (p & 1) * (a + 1)
+    } else {
+        (p + 1) * bits
+    };
+    let b1 = end + 32 * words; // one past the window's last bit (+ one tile so b1 - 16 >= 0)
     let b0 = b1 - 16;
     let i0 = b0 / 32;
     let i1 = (b1 - 1) / 32;
@@ -35,7 +43,7 @@ pub unsafe extern "ptx-kernel" fn exl3_recon_hat_f32(
     let lane = tid_x() % 32;
     let kt = bid_y();
     let ntl = bid_x() * 8 + warp;
-    let tile = trellis.add(((kt * n_tiles + nt0 + ntl) * 8 * bits) as usize);
+    let tile = trellis.add(((kt * n_tiles + nt0 + ntl) * tw_of(bits)) as usize);
     let mut j = 0;
     while j < 8 {
         let s0 = tile_state(tile, bits, lane * 8 + j);
@@ -141,7 +149,7 @@ pub unsafe extern "ptx-kernel" fn exl3_recon_hat_f16(
     let lane = tid_x() % 32;
     let kt = bid_y();
     let ntl = bid_x() * 8 + warp;
-    let tile = trellis.add(((kt * n_tiles + nt0 + ntl) * 8 * bits) as usize);
+    let tile = trellis.add(((kt * n_tiles + nt0 + ntl) * tw_of(bits)) as usize);
     let mut j = 0;
     while j < 8 {
         let s0 = tile_state(tile, bits, lane * 8 + j);

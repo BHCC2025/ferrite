@@ -4,6 +4,53 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-02
+
+### Added
+
+- **Inkling-2-Small on two DGX Sparks** (experimental): Thinking Machines Lab's 48-layer mixture-of-experts model
+  (384 experts, 8 a token), served across two nodes. Guide: [docs/inkling-2-small.md](docs/inkling-2-small.md).
+  - **Weights:** the 2.55 bit-per-weight EXL3 pack Evanguo12/Inkling-2-Small-EXL3-2.55bpw-2Spark (about 185 GiB, on
+    both nodes): experts at 1.5 to 4 bits in half-bit steps, one width per expert, 6-bit attention, an 8-bit head.
+    fe-exl3 now decodes the 1-bit and half-integer widths (1.5 / 2.5 / 3.5), and fe-moe runs a layer whose experts
+    have different widths in one grouped launch, each expert with the bits of its own linear.
+  - **Two nodes:** each rank holds half of every expert, half of the attention heads (24 query / 4 key-value heads)
+    and half of the vocabulary; only activations cross the RoCE link, two sums a layer. `tools/serve-inks-tp2.sh`
+    starts rank 0 and the server on node A and `inks-follow` on node B.
+  - **Context and requests:** 128K tokens a request, four requests at once (`INKS_LANES`).
+  - **Prompt cache** with a park pool for conversations a lane gave up. A 16K-token chat: first token after 15.5 s
+    cold, 0.53-0.68 s on later turns. A 120K-token chat: 158 s cold, 1.0-1.1 s on later turns.
+    Resumed turns give the same tokens as a fresh prompt.
+  - **Pictures:** the vision encoder runs on rank 0. A chart (300 image tokens) with a 160-token reply takes 6.2 s including
+    the encode; asked again, the picture comes from the prompt cache without an encode (3.5 s, the same reply).
+  - **Drafting:** the model's own draft head, for a greedy request that is alone on the server; the output is the
+    tokens plain decode gives. Copies propose text the reply repeats from the prompt or itself. One stream: 39-55 tok/s on short code
+    prompts (29-30 without drafting), 58.7 on long code (27.9), 78.7 when editing a whole file (28.7), 76.3 when repeating a passage (29.2), 36.7 on a
+    code / prose mix (31.5), 32.0 on prose (32.0).
+  - **Defaults:** prompt attention `INKS_ATTN=tc`, decode attention `INKS_ATTN_DECODE=tcg` (tensor-core attention on the 8
+    full-attention layers, the reference kernels on the 40 sliding-window layers: about 6 ms a token faster at short
+    context), 6-bit full-attention K/V (`INKS_KV=6bit`). `INKS_ATTN_DECODE=tc` runs tensor-core decode attention on all 48
+    layers: the closest to the original model by KL, slightly slower.
+  - **Speed:** one stream without drafting 30.6 tok/s on code, 32.0 on prose; four streams 58.3 tok/s in total on code,
+    61.2 on prose. A cold prompt is read at about 1,030 tok/s at 16K and 760 at 120K. Load 233-242 s.
+  - **Accuracy** (KL, teacher forced): against the exactly decoded pack 0.0031 on code and 0.0048 on prose, below the
+    reference's own noise floor (0.0053, 0.0051), and 0.0105 on tool calls; against the original model 0.0140, 0.0418 and 0.0225, most of it
+    the cost of the 2.55-bit pack; 0.0089 at 16K and 0.0103 at 32K. Details in the guide.
+- **Gate suite** (`tools/gate`): one command that starts a server through its launcher, runs exactness, cache, streams
+  and engine self-test checks, and writes one report; profiles for Inkling-2-Mini on one DGX Spark (tested) and
+  Inkling-2-Small on two.
+- **`scripts/fetch-inkling-small.sh`:** downloads and checks the Inkling-2-Small pack (both nodes) and the serve files
+  (node A) at the tested revisions.
+
+### Changed
+
+- **Other engines:** their GPU kernels are unchanged. Every kernel of the Qwen3.8-27B, Inkling-2-Mini, DeepSeek-V4.1-Flash
+  Coder, Qwen3.8-Flash-Next and GLM-5.3 engines compiles to the same PTX as in 0.10.0, except the two load-time EXL3
+  reconstruct kernels (they now take the bit width at run time). On one DGX Spark Inkling-2-Mini passes its gate suite
+  release tier: every stream equals its v0.9.5 reference (greedy, sampled, drafting off, cache off), the prompt logits
+  hash to the release values, the three planted faults are caught, and decode and 8K prompt speed match the 0.9.9 build
+  within 1% (A B B A; 0.10.0 changed no Mini code).
+- Version 0.11.0.
 ## [0.10.0] - 2026-11-29
 
 ### Added

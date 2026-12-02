@@ -30,6 +30,15 @@ impl Dtype {
     }
 }
 
+/// The TP2 exchange's send slot for a producer that writes its f32 partial there itself (fe-fabric `Fabric::presend`):
+/// the pinned region, its slot size and the fabric's device epoch (the slot of the next exchange is (epoch + 1) & 1).
+#[derive(Clone, Copy, Debug)]
+pub struct Presend {
+    pub region: DevPtr,
+    pub slot_bytes: u32,
+    pub epoch: DevPtr,
+}
+
 /// A launch plan: K splits (programs a 128-column block) and warps a program fix the summation order;
 /// `ver` picks the kernel form (1: x as the mma A operand, 2: the same with two k steps prefetched; 8: W^T as A,
 /// 8-row groups; 9: v8 with two k steps prefetched; 1/2 and 8/9 give identical bits) and `occ` the programs
@@ -173,6 +182,11 @@ pub struct Linear {
     gemv: [Function; 6],
     /// dynamic smem of each form
     smem: [u32; 6],
+    /// the fused-rotation g1 GEMV (k-exl3 rotgemv.rs) for up to 8 rows, when the plan allows it (v8, k / sk % 128 == 0)
+    gemv_r: Option<Function>,
+    /// exl3_gemv8ps_* (rows 1-8, 9-16): the GEMV with its output in a TP2 exchange's send slot (v8 plans, no occupancy
+    /// bound, 5 / 6 bits, 4 / 8 warps)
+    gemv_ps: [Option<Function>; 2],
 }
 
 impl Linear {
@@ -209,6 +223,16 @@ impl Linear {
         Ok((Self::new(kern, DeviceExl3::upload_strips(&t)?, blocks)?, split))
     }
 
+    /// This rank's part of a DeepSeek-V4.1 linear (`crate::tp::dsv41_split`), or None when the rank does not keep it
+    /// (the other ranks' wo_a groups).
+    pub fn load_dsv41(kern: &Kernels, ck: &Checkpoint, base: &str, rank: usize, world: usize, blocks: u32) -> Result<Option<(Self, crate::tp::Split)>> {
+        let info = ck.info(&format!("{base}.trellis"))?;
+        let (k, n) = (info.shape[0] * 16, info.shape[1] * 16);
+        let Some(split) = crate::tp::dsv41_split(base, k, n, rank, world) else { return Ok(None) };
+        let t = crate::Exl3Tensor::load(ck, base)?.split(&split)?;
+        Ok(Some((Self::new(kern, DeviceExl3::upload_strips(&t)?, blocks)?, split)))
+    }
+
     pub fn new(kern: &Kernels, w: DeviceExl3, blocks: u32) -> Result<Self> {
         let p = Self::plan_for(w.view.k, w.view.n, w.view.bits, blocks);
         Self::with_plan(kern, w, p)
@@ -220,7 +244,15 @@ impl Linear {
             let sms = if std::env::var("FE_EXL3_TABLE").is_ok_and(|v| v == "gb10") { 48 } else { blocks / 4 };
             crate::plans::tuned(k, n, bits, sms)
         } };
-        let mut p = tuned.unwrap_or_else(|| plan(k, n, blocks, 8));
+        let mut p = tuned.unwrap_or_else(|| {
+            let mut p = plan(k, n, blocks, 8);
+            if !(2..=5).contains(&bits) {
+                // 6 / 8 bits have only the v8 forms beyond v1 (no d2 / launch-bounded v1 builds); 1 bit and the half
+                // widths only the v8 forms
+                p.ver = 8;
+            }
+            p
+        });
         // FE_EXL3_NOSPLIT=1 (or FE_EXL3_SPLIT=0) forces one K split (no counters / partial reduction; debugging).
         // The tuned splits are the default again: the suspected split-K race did not reproduce (exl3-stress 1.28M
         // calls, hybrid repro identical in 5 pairs) and one split costs ~4% TP1 / 11% TP2 decode.
@@ -262,12 +294,131 @@ impl Linear {
             gemv.push(f);
         }
         let gemv: [Function; 6] = gemv.try_into().map_err(|_| Error::msg("gemv forms"))?;
-        Ok(Self { name: name.to_string(), k, n, bits, plan: p, view, owned: None, gemv, smem })
+        let mut gemv_r = None;
+        if matches!(p.ver, 8 | 9) && (k / p.sk) % 128 == 0 && matches!(bits, 1..=6 | 8 | 15 | 25 | 35) && matches!(p.wk, 4 | 8) && view.strips {
+            let need = Self::smem_r(p, k, 8);
+            if need <= 101_376 {
+                let f = kern.module.function(&format!("exl3_gemv8r_b{bits}_w{}", p.wk))?;
+                f.set_max_dynamic_smem(need)?;
+                gemv_r = Some(f);
+            }
+        }
+        let mut gemv_ps = [None, None];
+        if p.ver == 8 && p.occ == 0 && matches!(bits, 5 | 6) && matches!(p.wk, 4 | 8) && view.strips {
+            for (g, f) in gemv_ps.iter_mut().enumerate() {
+                *f = Some(kern.module.function(&format!("exl3_gemv8ps_b{bits}_w{}_g{}", p.wk, g + 1))?);
+            }
+        }
+        Ok(Self { name: name.to_string(), k, n, bits, plan: p, view, owned: None, gemv, smem, gemv_r, gemv_ps })
+    }
+
+    /// Dynamic smem of the fused-rotation GEMV at `rows` rows: the warps' partial sums, then the rotated rows.
+    fn smem_r(p: Plan, k: u32, rows: u32) -> u32 {
+        p.wk * 8 * 128 * 4 + rows.min(8) * (k / p.sk / 2 + 4) * 4
+    }
+
+    /// Whether the fused-rotation GEMV exists for this linear (v8 plan, k / sk % 128 == 0, its smem fits).
+    pub fn fused_rot(&self, rows: u32) -> bool {
+        rows <= 8 && self.gemv_r.is_some()
+    }
+
+    /// Whether `forward_rows` fuses the input rotation at `rows` rows: up to 4 rows, and only while the programs'
+    /// redundant rotations stay small: programs x rows x k / sk <= FE_EXL3_FUSEROT_MAX values (default 160K;
+    /// 0 = never). exl3-fusedcheck on a TP2 rank's DS shapes, 1 row: wkv / compressor 12.7-15.4 -> 10.7-12.6 us, wq_a
+    /// 26.8 -> 22.3, wo_a 17.1 -> 15.6, indexer 19.9 -> 18.5; the head (2.6M values a row) and main_proj lose at 4-8
+    /// rows (head 8 rows 1.06 -> 1.49 ms), so they keep rot_in + GEMV.
+    pub fn fuse_rows(&self, rows: u32) -> bool {
+        static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let max = *MAX.get_or_init(|| std::env::var("FE_EXL3_FUSEROT_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(160_000));
+        let programs = (self.n / 128 * self.plan.sk) as u64;
+        rows <= 4 && self.fused_rot(rows) && programs * rows as u64 * (self.k / self.plan.sk) as u64 <= max
+    }
+
+    /// y = x @ W for up to 8 rows with the rotation inside the GEMV (one launch; the same bits as `forward`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_fused(&self, s: &Stream, x: DevPtr, x_dtype: Dtype, y: DevPtr, y_dtype: Dtype, rows: u32, ws: &Workspace) -> Result<()> {
+        let f = self.gemv_r.as_ref().ok_or_else(|| Error::msg(format!("{}: no fused-rotation GEMV for this plan", self.name)))?;
+        if rows == 0 || rows > 8 || rows > ws.max_rows || (self.plan.sk > 1 && (ws.z.len() as u64) < self.plan.sk as u64 * rows as u64 * self.n as u64) {
+            return Err(Error::msg(format!("{}: {rows} rows for the fused GEMV (max 8, workspace {})", self.name, ws.max_rows)));
+        }
+        if (ws.counters.len() as u32) < self.n / 128 {
+            return Err(Error::msg(format!("{}: workspace counters too small", self.name)));
+        }
+        let p = self.plan;
+        let (stride_k, stride_nb) = self.view.strides();
+        unsafe {
+            crate::gpu::pdl::launch(
+                s,
+                f,
+                (self.n / 128 * p.sk, 1),
+                p.wk * 32,
+                Self::smem_r(p, self.k, rows),
+                (
+                    x,
+                    x_dtype.flag() & 1,
+                    self.view.suh,
+                    self.view.trellis,
+                    self.view.svh,
+                    y,
+                    ws.z.ptr(),
+                    ws.counters.ptr(),
+                    self.n,
+                    self.k,
+                    rows,
+                    p.sk,
+                    y_dtype.flag(),
+                    stride_k,
+                    stride_nb,
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether `forward_presend` takes `rows` rows (a presend form for the plan, up to 16 rows).
+    pub fn presend_ok(&self, rows: u32) -> bool {
+        (1..=16).contains(&rows) && self.gemv_ps[(rows > 8) as usize].is_some()
+    }
+
+    /// `forward` with the f32 output [rows][n] written into the TP2 exchange's send slot (`p`, fe-fabric
+    /// `Fabric::presend`) instead of memory of the caller's; fe-fabric's `presend_sum_f32` then finishes the exchange.
+    /// The GEMV is the plan's exl3_gemv8 program (the same bits as `forward`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_presend(&self, kern: &Kernels, s: &Stream, x: DevPtr, x_dtype: Dtype, rows: u32, ws: &Workspace, p: &Presend) -> Result<()> {
+        if !self.presend_ok(rows) {
+            return Err(Error::msg(format!("{}: no presend GEMV for plan {:?} at {rows} rows", self.name, self.plan)));
+        }
+        if (p.slot_bytes as u64) < rows as u64 * self.n as u64 * 4 {
+            return Err(Error::msg(format!("{}: {rows} rows of {} f32 do not fit the send slot ({} bytes)", self.name, self.n, p.slot_bytes)));
+        }
+        if rows > ws.max_rows || (self.plan.sk > 1 && (ws.z.len() as u64) < self.plan.sk as u64 * rows as u64 * self.n as u64)
+            || (ws.counters.len() as u32) < rows.div_ceil(8) * (self.n / 128)
+        {
+            return Err(Error::msg(format!("{}: rows {rows} do not fit the workspace", self.name)));
+        }
+        self.rotate_input(kern, s, x, x_dtype, rows, ws)?;
+        let pl = self.plan;
+        let (stride_k, stride_nb) = self.view.strides();
+        let f = self.gemv_ps[(rows > 8) as usize].as_ref().unwrap();
+        unsafe {
+            crate::gpu::pdl::launch(
+                s,
+                f,
+                (self.n / 128 * pl.sk, 1),
+                pl.wk * 32,
+                pl.smem(self.bits, rows),
+                (
+                    ws.xh.ptr(), self.view.trellis, self.view.svh, p.region, p.slot_bytes, p.epoch, ws.z.ptr(), ws.counters.ptr(),
+                    self.n, self.k, rows, pl.sk, stride_k, stride_nb,
+                ),
+            )?;
+        }
+        Ok(())
     }
 
     /// Trellis bytes streamed per call.
     pub fn weight_bytes(&self) -> usize {
-        self.k as usize * self.n as usize * self.bits as usize / 8
+        self.k as usize * self.n as usize * crate::format::k2(self.bits) as usize / 16
     }
 
     /// y[rows][n] = x[rows][k] @ W. x bf16 or f32, y bf16 or f32 (row-major, contiguous).
@@ -284,6 +435,80 @@ impl Linear {
     ) -> Result<()> {
         self.rotate_input(kern, s, x, x_dtype, rows, ws)?;
         self.gemv_rotated(s, ws.xh.ptr(), y, y_dtype, rows, ws)
+    }
+
+    /// Prompt rows: y[rows][n] = x[rows][k] @ W through the prompt GEMM (`gemm_rotated`); the workspace must hold
+    /// `rows` rotated rows. Sums in a different order than `forward` (fp32 tolerance).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prompt(
+        &self,
+        kern: &Kernels,
+        s: &Stream,
+        x: DevPtr,
+        x_dtype: Dtype,
+        y: DevPtr,
+        y_dtype: Dtype,
+        rows: u32,
+        ws: &Workspace,
+    ) -> Result<()> {
+        self.rotate_input(kern, s, x, x_dtype, rows, ws)?;
+        self.gemm_rotated(kern, s, ws.xh.ptr(), y, y_dtype, rows)
+    }
+
+    /// The row count above which `forward_rows` takes the prompt GEMM (FE_PROMPT_ROWS, default 64). Verify windows of
+    /// up to that many rows stay on the GEMV, whose rows are bit-identical to their 1-row calls.
+    pub fn prompt_rows() -> u32 {
+        static T: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *T.get_or_init(|| std::env::var("FE_PROMPT_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(64))
+    }
+
+    /// `forward` for up to `prompt_rows()` rows (with the rotation fused into the GEMV where `fuse_rows` says it pays:
+    /// one launch, the same bits), `forward_prompt` above (prompt passes: the tensor-core tile reads each
+    /// weight once for 128 rows instead of once per 32-row GEMV pass; fp32-tolerance equal, not bitwise). `ws` must hold
+    /// `rows` rotated rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_rows(
+        &self,
+        kern: &Kernels,
+        s: &Stream,
+        x: DevPtr,
+        x_dtype: Dtype,
+        y: DevPtr,
+        y_dtype: Dtype,
+        rows: u32,
+        ws: &Workspace,
+    ) -> Result<()> {
+        if rows > Self::prompt_rows() && self.view.strips && self.k % 32 == 0 && kern.pgemm.get(self.bits as usize).is_some_and(|f| f.is_some()) {
+            self.forward_prompt(kern, s, x, x_dtype, y, y_dtype, rows, ws)
+        } else if self.fuse_rows(rows) && matches!(x_dtype, Dtype::Bf16 | Dtype::F32) {
+            self.forward_fused(s, x, x_dtype, y, y_dtype, rows, ws)
+        } else {
+            self.forward(kern, s, x, x_dtype, y, y_dtype, rows, ws)
+        }
+    }
+
+    /// The prompt GEMM (k-exl3 prompt.rs) on rotated fp16 inputs `xh` [rows][k]: 128 x 128 tiles, each weight value
+    /// decoded once a tile for 128 rows. Strips layout, k % 32 == 0.
+    pub fn gemm_rotated(&self, kern: &Kernels, s: &Stream, xh: DevPtr, y: DevPtr, y_dtype: Dtype, rows: u32) -> Result<()> {
+        if rows == 0 || !self.view.strips || self.k % 32 != 0 {
+            return Err(Error::msg(format!("{}: prompt GEMM needs the strips layout, k % 32 == 0 and rows > 0", self.name)));
+        }
+        let f = kern
+            .pgemm
+            .get(self.bits as usize)
+            .and_then(|f| f.as_ref())
+            .ok_or_else(|| Error::msg(format!("{}: no prompt GEMM for {} bits", self.name, self.bits)))?;
+        unsafe {
+            crate::gpu::pdl::launch(
+                s,
+                f,
+                (rows.div_ceil(128) * (self.n / 128), 1),
+                256,
+                kern.pgemm_smem.max(crate::gpu::PGEMM_SMEM),
+                (xh, self.view.trellis, self.view.svh, y, rows, self.n, self.k, y_dtype.flag()),
+            )?;
+        }
+        Ok(())
     }
 
     /// xh = fp16(H(x * suh) / sqrt(128)) into the workspace.

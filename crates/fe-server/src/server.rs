@@ -262,7 +262,7 @@ pub struct AppState {
     /// `<id>.meta.json` when the request completes. Set once at start (tests set it directly).
     pub dump_dir: OnceLock<PathBuf>,
     /// Image input (the ink engine with the Inkling template): the limits of a request. None: image parts become a text placeholder.
-    #[cfg(feature = "ink")]
+    #[cfg(any(feature = "ink", feature = "inks"))]
     image_limits: Option<fe_ink::images::Limits>,
 }
 
@@ -305,9 +305,9 @@ impl AppState {
             tracing::info!("request capture on: chat-completions bodies and .meta.json sidecars go to {}", Path::new(&d).display());
             let _ = dump_dir.set(PathBuf::from(d));
         }
-        #[cfg(feature = "ink")]
+        #[cfg(any(feature = "ink", feature = "inks"))]
         let image_limits = (engine.accepts_images() && template.inkling).then(fe_ink::images::Limits::from_env);
-        #[cfg(feature = "ink")]
+        #[cfg(any(feature = "ink", feature = "inks"))]
         if let Some(l) = &image_limits {
             let over = if l.drop_oldest {
                 format!("a request with more pictures or image tokens leaves out its oldest pictures, {} at a time (INK_IMAGE_OVERFLOW=drop)", l.overflow_batch())
@@ -318,7 +318,7 @@ impl AppState {
                 l.max_images, l.max_tokens, l.max_tokens_each, l.max_bytes >> 20);
         }
         Arc::new(Self {
-            #[cfg(feature = "ink")]
+            #[cfg(any(feature = "ink", feature = "inks"))]
             image_limits,
             dump_dir,
             slots: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
@@ -344,9 +344,9 @@ impl AppState {
 
     /// The engine reads pictures: image parts of a chat request are decoded and placed in the prompt.
     pub fn accepts_images(&self) -> bool {
-        #[cfg(feature = "ink")]
+        #[cfg(any(feature = "ink", feature = "inks"))]
         return self.image_limits.is_some();
-        #[cfg(not(feature = "ink"))]
+        #[cfg(not(any(feature = "ink", feature = "inks")))]
         false
     }
 }
@@ -639,12 +639,12 @@ fn resolve_sampling(
 }
 
 /// The text an image part becomes when its picture is left out of the prompt (see [`take_pictures`]).
-#[cfg(feature = "ink")]
+#[cfg(any(feature = "ink", feature = "inks"))]
 const PICTURE_OMITTED: &str = "[earlier picture omitted]";
 
 /// The `data:` URL of an image part (`image_url` with a `data:` URL; also `input_image` and `image` parts that carry one); None for
 /// a part that is not an image part.
-#[cfg(feature = "ink")]
+#[cfg(any(feature = "ink", feature = "inks"))]
 fn image_part_url<'a>(p: &'a Json, at: &str) -> Result<Option<&'a str>, String> {
     let ty = p.get("type").and_then(Json::as_str).unwrap_or("");
     if !matches!(ty, "image_url" | "input_image" | "image") {
@@ -668,7 +668,7 @@ fn image_part_url<'a>(p: &'a Json, at: &str) -> Result<Option<&'a str>, String> 
 /// then part order) are left out, each image part becoming the text part "[earlier picture omitted]". How many:
 /// `fe_ink::images::omit_count`, in whole batches, so that the prompt in front of the kept pictures stays the same from turn to
 /// turn and the prompt cache resumes it. Returns the pictures kept and the number left out.
-#[cfg(feature = "ink")]
+#[cfg(any(feature = "ink", feature = "inks"))]
 fn take_pictures(messages: &mut [Json], lim: &fe_ink::images::Limits) -> Result<(Vec<fe_ink::images::Picture>, usize), String> {
     let mut pics = Vec::new();
     if !lim.drop_oldest {
@@ -740,7 +740,7 @@ fn take_pictures(messages: &mut [Json], lim: &fe_ink::images::Limits) -> Result<
 
 /// Image input: every placeholder token the template wrote (one a picture, in order) becomes the picture's image tokens, which carry
 /// the picture's id (fe_ink::images) so that the prompt cache tells pictures apart.
-#[cfg(feature = "ink")]
+#[cfg(any(feature = "ink", feature = "inks"))]
 fn place_pictures(ids: Vec<u32>, pics: Vec<fe_ink::images::Picture>) -> Result<(Vec<u32>, Vec<ImageInput>), ApiError> {
     let ph = fe_ink::vision::IMAGE_TOKEN;
     let n = ids.iter().filter(|&&t| t == ph).count();
@@ -764,7 +764,7 @@ fn place_pictures(ids: Vec<u32>, pics: Vec<fe_ink::images::Picture>) -> Result<(
 }
 
 fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
-    #[cfg(feature = "ink")]
+    #[cfg(any(feature = "ink", feature = "inks"))]
     let mut req = req;
     if req.messages.is_empty() {
         return Err(ApiError::bad_request("messages must be a non-empty list"));
@@ -775,12 +775,12 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
     if wants_logprobs(&req.logprobs) || wants_logprobs(&req.top_logprobs) {
         return Err(ApiError::bad_request("logprobs are not supported"));
     }
-    #[cfg(feature = "ink")]
+    #[cfg(any(feature = "ink", feature = "inks"))]
     let (pictures, images_omitted) = match &s.image_limits {
         Some(lim) => take_pictures(&mut req.messages, lim).map_err(ApiError::bad_request)?,
         None => (Vec::new(), 0),
     };
-    #[cfg(not(feature = "ink"))]
+    #[cfg(not(any(feature = "ink", feature = "inks")))]
     let images_omitted = 0usize;
     let mut messages = normalize_messages_with(&req.messages, s.accepts_images()).map_err(ApiError::bad_request)?;
     let tools: Vec<Json> = req.tools.clone().unwrap_or_default();
@@ -927,9 +927,9 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
     } else {
         s.tok.encode(&prompt).map_err(|e| ApiError::internal(e.to_string()))?
     };
-    #[cfg(feature = "ink")]
+    #[cfg(any(feature = "ink", feature = "inks"))]
     let (prompt_ids, images) = if pictures.is_empty() { (prompt_ids, Vec::new()) } else { place_pictures(prompt_ids, pictures)? };
-    #[cfg(not(feature = "ink"))]
+    #[cfg(not(any(feature = "ink", feature = "inks")))]
     let images: Vec<ImageInput> = Vec::new();
     if !images.is_empty() {
         let sizes: Vec<String> = images.iter().map(|i| format!("{} x {}", i.width, i.height)).collect();
@@ -1774,7 +1774,7 @@ async fn run(state: Arc<AppState>, prepared: Result<Prepared, ApiError>, t_start
 mod tests {
     use super::*;
 
-    #[cfg(feature = "ink")]
+    #[cfg(any(feature = "ink", feature = "inks"))]
     #[test]
     fn pictures_take_the_place_of_the_placeholders() {
         use fe_ink::images::{IMG_ID_BASE, Picture};
@@ -1799,7 +1799,7 @@ mod tests {
     }
 
     /// An image part with a grey PNG of w x h pixels (stored, not compressed); `shade` tells the pictures apart.
-    #[cfg(feature = "ink")]
+    #[cfg(any(feature = "ink", feature = "inks"))]
     fn png_part(w: u32, h: u32, shade: u8) -> Json {
         fn crc(d: &[u8]) -> u32 {
             let mut c = !0u32;
@@ -1854,7 +1854,7 @@ mod tests {
         json!({"type": "image_url", "image_url": {"url": s}})
     }
 
-    #[cfg(feature = "ink")]
+    #[cfg(any(feature = "ink", feature = "inks"))]
     #[test]
     fn the_oldest_pictures_of_a_request_beyond_the_limits_are_left_out() {
         // a conversation of n turns, one 80 x 40 picture (2 image tokens) a turn, the first one in a tool message

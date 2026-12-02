@@ -1,0 +1,15 @@
+[package]
+name = "fe-moe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeepSeek-V4.1 MoE on EXL3 experts: packed expert weights, decode-window launches, checks"
+
+[dependencies]
+fe-cuda.workspace = true
+fe-exl3 = { path = "../fe-exl3" }
+anyhow.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+fe-kbuild.workspace = true

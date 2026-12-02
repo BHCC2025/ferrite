@@ -1,0 +1,59 @@
+{
+  "name": "deepseek-coder-cards",
+  "model": "deepseek-v4.1-flash-coder",
+  "hardware": "three or four cards, tools/serve-dsc.sh defaults",
+  "tested": false,
+  "untested_note": "written from tools/serve-dsc.sh and docs/deepseek-coder.md; never run. The launcher defaults to 1 slot: the lanes scenarios run with variant slots4. No drafting or cache switch is confirmed; the speed cell's draft-off arm is left out. No planted-fault switch exists in this engine yet.",
+  "refs": "",
+  "port": 8031,
+  "paths": {"model_dir": "{model_dir}"},
+  "binaries": ["{build}/target/release/fe-server", "{build}/target/release/dsc-run"],
+  "launch": {
+    "cmd": ["{root}/tools/serve-dsc.sh"],
+    "unset": ["CUDA_VISIBLE_DEVICES", "FERRITE_SLOTS", "FERRITE_CACHE", "FERRITE_DRAFT", "FERRITE_PARK_GB"],
+    "env": {"FERRITE_BIN": "{build}/target/release/fe-server", "FERRITE_MODELS": "{model_dir}", "FERRITE_HOST": "127.0.0.1", "FERRITE_PORT": "{port}", "FERRITE_LOCK_WAIT": "0"},
+    "ready_timeout_s": 2400,
+    "stop_signal": "TERM",
+    "stop_timeout_s": 90,
+    "settle_s": 5,
+    "startup_log": ["slots?[^\\n]{0,80}", "prompt cache[^\\n]{0,80}"],
+    "min_mem_available_gb": 40
+  },
+  "request": {
+    "exact": {"chat_template_kwargs": {"enable_thinking": false}},
+    "thinking_off": {"chat_template_kwargs": {"enable_thinking": false}},
+    "thinking_low": {"chat_template_kwargs": {"enable_thinking": true}},
+    "thinking_none": {"chat_template_kwargs": {"enable_thinking": false}}
+  },
+  "variants": {
+    "default": {"FERRITE_SLOTS": "4"},
+    "slots1": {"FERRITE_SLOTS": "1"},
+    "nocache": {},
+    "cold": {},
+    "ref_sampled": {"FERRITE_SLOTS": "1"}
+  },
+  "refs_make": {"greedy": "slots1", "sampled": "ref_sampled"},
+  "engine": {
+    "tool": "{build}/target/release",
+    "env": {},
+    "checks": [
+      {"name": "ulea-scan", "tier": "quick", "cmd": ["python3", "{suite}/engine/uleascan.py", "glob:{build}/target/release/build/*/out/*.cubin"], "pass": "^total 0$", "show": ["^scanning \\d+ cubins", "^total \\d+"]}
+    ]
+  },
+  "cells": [
+    {"name": "exact-greedy-quick", "check": "exact", "tier": "quick", "variant": "default", "mode": "greedy", "scenarios": ["diff4", "stagger", "drop", "park8"]},
+    {"name": "streams-short-code-quick", "check": "streams", "tier": "quick", "variant": "default", "cell": "short", "kind": "code", "conc": [1, 4], "runs": 1},
+    {"name": "exact-greedy", "check": "exact", "variant": "default", "mode": "greedy"},
+    {"name": "exact-sampled", "check": "exact", "variant": "default", "mode": "sampled", "expect": "info", "note": "seeded sampling with drafting on is not known to be draft-length independent in this engine"},
+    {"name": "seeded-drafting", "check": "seeded", "variant": "default", "conc": [1, 4], "expect": "info"},
+    {"name": "streams-short-code", "check": "streams", "variant": "default", "cell": "short", "kind": "code", "conc": [1, 2, 4], "runs": 3},
+    {"name": "streams-short-prose", "check": "streams", "variant": "default", "cell": "short", "kind": "prose", "conc": [1, 2, 4], "runs": 3, "tier": "release"},
+    {"name": "streams-8k-code", "check": "streams", "variant": "default", "cell": "8k", "kind": "code", "conc": [1, 2, 4], "runs": 3},
+    {"name": "longmid", "check": "longmid", "variant": "default"},
+    {"name": "chat88k-cache-on", "check": "pcache_chat", "variant": "default", "depth": 88000, "turns": 5, "save_as": "chat-on", "expect_cached": true, "tier": "release"},
+    {"name": "alt8-10k", "check": "alternating", "variant": "default", "conversations": 8, "tokens": 10000, "rounds": 2, "save_as": "alt10-on", "tier": "release"},
+    {"name": "streams-short-code-one-slot", "check": "streams", "variant": "slots1", "cell": "short", "kind": "code", "conc": [4], "runs": 3},
+    {"name": "speed-cold", "check": "speed", "arms": {"A": {"build": "ref", "variant": "cold"}, "B": {"build": "test", "variant": "cold"}}, "drafts": {"on": {}}, "contexts": ["short", "8k", "32k"], "kinds": ["code", "prose"], "runs": 3, "tokens": 256}
+  ],
+  "context": 131072
+}

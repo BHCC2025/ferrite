@@ -37,7 +37,7 @@ fn main() {
         if b.starts_with("model.visual") || !b.contains(&filter) {
             continue;
         }
-        let bits = ck.info(&format!("{b}.trellis")).unwrap().shape[2] as u32 / 16;
+        let bits = fe_exl3::format::code_from_tile_i16(ck.info(&format!("{b}.trellis")).unwrap().shape[2]).unwrap_or(0);
         let kind: String = b.split('.').filter(|p| p.parse::<u32>().is_err()).collect::<Vec<_>>().join(".");
         picked.entry((kind, bits)).or_insert(b);
     }
@@ -46,14 +46,11 @@ fn main() {
         // FE_ROWCHECK_TP2=1: a TP2 rank's slice (FE_ROWCHECK_RANK, default 0), built as the engine builds it, with
         // the tuned TP2 plans
         let lin = if std::env::var("FE_ROWCHECK_TP2").is_ok_and(|v| v == "1") {
-            use fe_exl3::tp::{qwen35_split, Split};
             let rank: usize = std::env::var("FE_ROWCHECK_RANK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             let t = Exl3Tensor::load(&ck, &base).unwrap();
-            let t = match qwen35_split(&base, t.k, t.n, rank, 2) {
-                Split::Cols(r) => t.slice_cols(&r).unwrap(),
-                Split::Rows(a, b) => t.slice_rows(a, b).unwrap(),
-                Split::Replicate => t,
-            };
+            // DeepSeek-V4.1's wo_a groups of the other rank: not kept here
+            let Some(split) = fe_exl3::tp::split_for(&ck, &base, t.k, t.n, rank, 2) else { continue };
+            let t = t.split(&split).unwrap();
             Linear::new(&kern, DeviceExl3::upload_strips(&t).unwrap(), blocks).unwrap()
         } else {
             Linear::load(&kern, &ck, &base, blocks).unwrap()

@@ -23,6 +23,11 @@ def get(key):
 picked = {}
 for b in bases:
     tr_shape = handles.setdefault(idx[b + ".trellis"], safe_open(f"{MODEL}/{idx[b + '.trellis']}", "pt", device="cpu")).get_slice(b + ".trellis").get_shape()
+    # half-integer widths (16 K = 24 / 40 / 56 int16 a tile) are not handled here: tools/exl3-ref (exllamav3's device
+    # decode, no torch) makes their references
+    if tr_shape[2] % 16 != 0:
+        print("skipping %s: %d int16 a tile is a half-integer width (use tools/exl3-ref)" % (b, tr_shape[2]), flush=True)
+        continue
     key = (kind(b), tr_shape[2] // 16)
     if key not in picked: picked[key] = b
 

@@ -1,7 +1,7 @@
 //! Tensor-parallel slices vs the whole tensor on one GPU: column slices (two ranks' halves, and the GDN
 //! q/k/v section split) must reproduce the full output's columns, row slices' partials must sum to it
 //! (f32 outputs, fp32-accumulation tolerance: the slices run their own plans).
-//! usage: exl3-tpcheck <model dir> [layer index]
+//! usage: exl3-tpcheck <model dir> [layer index]  (Qwen3.5 or DeepSeek-V4.1: `head.trellis` picks the DS cases)
 
 use fe_cuda::{Context, DeviceBuffer, Stream};
 use fe_exl3::gpu::{DeviceExl3, Kernels};
@@ -20,8 +20,20 @@ fn main() {
     let s = Stream::new().unwrap();
     let rows = 8usize;
     let p = |l: usize, m: &str| format!("model.language_model.layers.{l}.{m}");
+    let d = |l: usize, m: &str| format!("layers.{l}.{m}");
     // (tensor, split): "cols" = halves of n, "gdn" = GDN in_proj_qkv q/k/v sections, "rows" = halves of k
-    let cases = [
+    let ds = [
+        (d(layer, "attn.wq_b"), "cols"),
+        (d(layer, "attn.wo_b"), "rows"),
+        (d(layer, "ffn.experts.0.w1"), "cols"),
+        (d(layer, "ffn.experts.0.w3"), "cols"),
+        (d(layer, "ffn.experts.0.w2"), "rows"),
+        (d(layer, "ffn.shared_experts.w1"), "cols"),
+        (d(layer, "ffn.shared_experts.w2"), "rows"),
+        (d(1, "engram.wkv"), "rows"),
+        ("head".to_string(), "cols"),
+    ];
+    let qwen = [
         (p(layer, "self_attn.q_proj"), "cols"),
         (p(layer, "self_attn.k_proj"), "cols"),
         (p(layer, "self_attn.o_proj"), "rows"),
@@ -32,6 +44,7 @@ fn main() {
         (p(layer - 1, "linear_attn.out_proj"), "rows"),
         ("lm_head".to_string(), "cols"),
     ];
+    let cases: Vec<(String, &str)> = if ck.has("head.trellis") { ds.to_vec() } else { qwen.to_vec() };
     let mut fails = 0;
     for (base, split) in cases {
         let t = Exl3Tensor::load(&ck, &base).unwrap();

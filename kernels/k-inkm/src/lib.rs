@@ -12,6 +12,10 @@ pub mod attn_dec2;
 pub mod conv;
 pub mod gemm;
 pub mod gate;
+pub mod inks;
+pub mod inksdec;
+pub mod inks_tc;
+pub mod inks_ew;
 pub mod norm;
 
 use kcommon::math;
