@@ -1,5 +1,5 @@
-//! Reader of the oracle's tap files (`<dir>/taps.json` + `taps.bin`, the format of /data2/inks/ref/scripts/tapio.py):
-//! named tensors, bf16 / f16 / f32 / i32, row-major at 64-byte aligned offsets.
+//! Reader of reference tap files (`<dir>/taps.json` + `taps.bin`): named tensors, bf16 / f16 / f32 / i32,
+//! row-major at 64-byte aligned offsets.
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs::File;
