@@ -431,26 +431,27 @@ dependencies = [
 
 [[package]]
 name = "fe-cli"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
  "fe-dflash",
  "fe-model",
+ "fe-q4",
  "tokenizers",
 ]
 
 [[package]]
 name = "fe-copy"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "fe-cuda"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "fe-dflash"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -465,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "fe-dsc"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -479,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "fe-exl3"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -489,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "fe-fabric"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -501,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "fe-fnext"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -517,7 +518,7 @@ dependencies = [
 
 [[package]]
 name = "fe-fp4"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -528,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "fe-gdn"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -539,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "fe-ggq"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -550,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "fe-gguf"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -558,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "fe-glm"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -571,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "fe-glmt"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -580,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "fe-ink"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -594,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "fe-inkk"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -606,7 +607,7 @@ dependencies = [
 
 [[package]]
 name = "fe-inks"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -621,15 +622,15 @@ dependencies = [
 
 [[package]]
 name = "fe-kbuild"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "fe-kbuild-xe"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "fe-kx-tests"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-kbuild-xe",
@@ -640,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "fe-kxcore"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-kbuild-xe",
@@ -649,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "fe-model"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-copy",
@@ -667,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "fe-moe"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-cuda",
@@ -677,12 +678,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "fe-q4"
+version = "0.12.0"
+dependencies = [
+ "anyhow",
+ "fe-cuda",
+ "fe-fp4",
+ "fe-kbuild",
+ "fe-q4cpu",
+ "fe-q4f",
+ "libc",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
+name = "fe-q4cpu"
+version = "0.12.0"
+dependencies = [
+ "anyhow",
+ "fe-cuda",
+ "fe-q4f",
+ "libc",
+ "memmap2",
+ "serde_json",
+]
+
+[[package]]
+name = "fe-q4f"
+version = "0.12.0"
+dependencies = [
+ "anyhow",
+ "fe-cuda",
+ "fe-kbuild",
+]
+
+[[package]]
 name = "fe-server"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "fancy-regex",
  "fe-copy",
  "fe-cuda",
  "fe-dflash",
@@ -693,6 +731,7 @@ dependencies = [
  "fe-ink",
  "fe-inks",
  "fe-model",
+ "fe-q4",
  "fe-site",
  "fe-xdf",
  "fe-xe",
@@ -711,11 +750,11 @@ dependencies = [
 
 [[package]]
 name = "fe-site"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "fe-tq"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -724,7 +763,7 @@ dependencies = [
 
 [[package]]
 name = "fe-xdf"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-kbuild-xe",
@@ -736,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "fe-xe"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "fe-kbuild-xe",
@@ -749,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "fe-xq"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "memmap2",
@@ -758,7 +797,7 @@ dependencies = [
 
 [[package]]
 name = "fe-ze"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "flate2"

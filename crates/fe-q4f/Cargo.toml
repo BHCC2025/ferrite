@@ -1,0 +1,13 @@
+[package]
+name = "fe-q4f"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Qwen4-35B-A3B decode kernels (kernels/k-q4f): bf16 GEMV with epilogues, hyper-connections, NVFP4 MoE; CPU references and q4f-check"
+
+[dependencies]
+fe-cuda.workspace = true
+anyhow.workspace = true
+
+[build-dependencies]
+fe-kbuild.workspace = true

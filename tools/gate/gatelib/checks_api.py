@@ -77,7 +77,9 @@ def exact(ctx, cell, srv):
     def chk(scen, k, got, want_key=None):
         w = ref[want_key or k]
         ok = got["text"] == w["text"] and got["finish"] == w["finish"]
-        checks.append({"scen": scen, "key": k, "ok": ok, "deltas": got["deltas"], "want": w["deltas"], "ttft": got["ttft"], "cached": got["cached"]})
+        t = got.get("timings") or {}
+        checks.append({"scen": scen, "key": k, "ok": ok, "deltas": got["deltas"], "want": w["deltas"], "ttft": got["ttft"], "cached": got["cached"],
+                       "drafts": [t.get("draft_n"), t.get("draft_n_accepted")]})
         if not ok:
             ctx.log(f"    {scen} {k}: DIFF ({got['deltas']} / {w['deltas']} deltas, finish {got['finish']} / {w['finish']})")
     scen = cell.get("scenarios", SCENARIOS)
@@ -121,7 +123,21 @@ def exact(ctx, cell, srv):
     s = f"{len(checks) - len(bad)} of {len(checks)} streams equal their reference" + (f"; park8 later turns resumed {resumed} of 16" if "park8" in scen else "")
     if bad:
         s += "; differ: " + ", ".join(bad[:12]) + (" ..." if len(bad) > 12 else "")
-    return not bad, s, {"checks": checks}
+    ok = not bad
+    # drafts_save_as / drafts_compare_to: each one-at-a-time request's drafting (drafted, accepted; evict and park8, where
+    # nothing else runs beside it) against another cell's, e.g. a drafter-state change that must draft exactly as before
+    dr = {f"{x['scen']}/{x['key']}": x["drafts"] for x in checks if x["scen"] in ("evict", "park8")}
+    if cell.get("drafts_save_as"):
+        ctx.store[cell["drafts_save_as"]] = dr
+    if cell.get("drafts_compare_to"):
+        other = ctx.store.get(cell["drafts_compare_to"])
+        diff = [k for k in dr if other is None or other.get(k) != dr[k]]
+        same = other is not None and bool(dr) and not diff
+        acc = sum((v[1] or 0) for v in dr.values())
+        s += f"; drafting equal to {cell['drafts_compare_to']}: " + (f"all {len(dr)} ({acc} drafts accepted)" if same else
+             "NO " + ("(not run)" if other is None else f"{len(diff)} of {len(dr)}: " + ", ".join(f"{k} {dr[k]} vs {other.get(k)}" for k in diff[:6])))
+        ok = ok and same
+    return ok, s, {"checks": checks}
 
 
 # ------------------------------------------------------------------ seeded sampling: same tokens whatever the drafting
@@ -267,6 +283,21 @@ def pcache_chat(ctx, cell, srv):
         ok = (ok is not False) and not later
         if later:
             s += f"; turns without cached tokens: {[t['turn'] for t in later]}"
+    if cell.get("expect_cached_prev"):
+        # every later turn resumes the whole previous prompt (all but its last token, rounded down to the engine's
+        # snapshot grid `cached_grid`): a resume that falls back to an earlier cut is a cache fault even when the replies
+        # stay equal
+        g = cell.get("cached_grid", 1)
+        short = [t["turn"] for p, t in zip(turns, turns[1:]) if t["cached"] < (p["prompt"] - 1) // g * g]
+        ok = (ok is not False) and not short
+        if short:
+            s += f"; turns that did not resume the previous prompt: {short}"
+    if cell.get("expect_log"):
+        # a server log line the cell must have caused (e.g. a shared K / V pool giving pages back)
+        import re
+        n = len(re.findall(cell["expect_log"], open(srv.logpath, errors="replace").read()))
+        ok = (ok is not False) and n > 0
+        s += f"; server log /{cell['expect_log']}/: {n} line(s) so far"
     s += "; a tool call was made" if any(t["tool_call"] for t in turns) else "; the model made no tool call"
     return ok, s, {"turns": turns}
 
@@ -341,7 +372,12 @@ def speed_leg(ctx, cell, srv):
     for ctxk in cell.get("contexts", ["short", "8k", "32k"]):
         for kind in cell.get("kinds", ["code", "prose"]):
             if ctxk == "short":
-                body, path = dict(ctx.prof.req("thinking_off"), messages=PR.user(PR.BENCH_SHORT[kind][0]), max_tokens=ntok, temperature=0), CHAT
+                # "<kind>+think": the same prompt with thinking (low effort); kind "tool" offers the suite's read_file tool
+                base = kind.split("+")[0]
+                rq = "thinking_low" if kind.endswith("+think") else "thinking_off"
+                body, path = dict(ctx.prof.req(rq), messages=PR.user(PR.BENCH_SHORT[base][0]), max_tokens=ntok, temperature=0), CHAT
+                if base == "tool":
+                    body["tools"] = TOOLS
             else:
                 body, path = {"prompt": PR.bench_context(int(ctxk.rstrip("k")) * 1024, kind, 0), "max_tokens": ntok, "temperature": 0}, COMP
             ids, keys = [], set()

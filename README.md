@@ -6,7 +6,7 @@
 **What it is.** Ferrite is a local LLM server written in Rust, from the HTTP server down to the GPU kernels. You run it
 on your own machine and it serves a model behind an OpenAI-compatible API on port 8000.
 
-**What it does.** It runs **four specific models on specific hardware** (the table below), each tuned for that
+**What it does.** It runs **a few specific models on specific hardware** (the table below), each tuned for that
 hardware: 128K-token contexts, streaming, reasoning ("thinking"), tool calls, and speculative decoding that makes
 replies faster without changing a single token of them.
 
@@ -46,11 +46,16 @@ and each guide has the full tables, the long-context figures and how they were m
 | **DeepSeek-V4.1-Flash Coder** | Three 24 GB cards, optionally a fourth of 16 GB | 103 (three cards), 114 (four) | 1, up to 4 | [docs/deepseek-coder.md](docs/deepseek-coder.md) |
 | **Inkling-2-Mini** | One RTX PRO 4000 Blackwell (24 GB), one RTX 5060 Ti (16 GB) or one DGX Spark | 138 (24 GB), 110 (16 GB), 72 (DGX Spark) | 4 (24 GB, DGX Spark), 1 (16 GB) | [docs/inkling-2-mini.md](docs/inkling-2-mini.md) |
 | **Inkling-2-Small** | Two NVIDIA DGX Spark | 31 (59 on long code and 79 on edits with drafting); 58 in total with 4 requests | 4 | [docs/inkling-2-small.md](docs/inkling-2-small.md) |
+| **Qwen4-35B-A3B** | One NVIDIA DGX Spark | 121; 197 in total with 4 requests | 4 | [docs/qwen4.md](docs/qwen4.md) |
+| Qwen4-35B-A3B | Three RTX PRO 4000 Blackwell (24 GB) | 280 | 4 | [docs/qwen4.md](docs/qwen4.md) |
+| Qwen4-35B-A3B | One RTX 5060 Ti (16 GB) and the CPU, x86_64 with AVX2 and 34 GB or more of host memory | 149 | 1, or 2 / 4 at 64K / 32K | [docs/qwen4.md](docs/qwen4.md) |
 
 - **The Intel Arc Pro B70 row is no longer maintained.** The test card is gone, so that engine is not built or tested
   on later versions; the last one run on the card is 0.7.1. Its code, guide and model stay available
   ([docs/arc-b70.md](docs/arc-b70.md)).
 - Every row serves a context of up to 128K tokens (131,072).
+- **Qwen4-35B-A3B drafts fastest with the DFlash2 drafter, whose licence is unstated.** It is a separate download that
+  Ferrite does not ship; without it Ferrite drafts with the MTP block inside the model (Apache-2.0). Its guide has both.
 - **Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash Coder are run from quants made for code.** They are for coding work and
   are weak at general chat; their guides say what was seen.
 - "1, up to 4" means one request at a time by default and up to four when you ask for more slots; further requests
@@ -98,6 +103,7 @@ Each guide has the commands for its row, with the folder to set and the disk spa
 | Qwen3.8-Flash-Next | `FE_KARCH=sm_120a cargo build --release -p fe-server --features ferrite,fnext` | `scripts/fetch-flashnext.sh` | `tools/serve-fnext.sh` |
 | DeepSeek-V4.1-Flash Coder | `cargo build --release -p fe-server --features dsc -p fe-dsc` | `scripts/fetch-deepseek.sh` | `tools/serve-dsc.sh` |
 | Inkling-2-Mini | `FE_KARCH=sm_120a cargo build --release -p fe-server --features ink -p fe-ink` (on a DGX Spark without `FE_KARCH`) | `scripts/fetch-inkling.sh` | `tools/serve-ink.sh` |
+| Qwen4-35B-A3B | `cargo build --release -p fe-server --features q4` (RTX cards: with `FE_KARCH=sm_120a`) | the `hf download` commands in [docs/qwen4.md](docs/qwen4.md#getting-the-model) | `tools/serve-q4.sh` (DGX Spark), `tools/serve-q4-3x-rtxpro4000.sh` (several RTX cards), `tools/serve-q4-16gb-ram.sh` (one 16 GB card + CPU) |
 | GLM-5.3 (model not published) | `cargo build --release -p fe-server --features glm -p fe-glm` | none: no published model folder | `fe-server --engine glm` with the settings in [docs/glm.md](docs/glm.md#start) |
 
 - `FE_KARCH` names the card the GPU kernels are built for. It is needed only when the build machine does not hold
@@ -106,7 +112,7 @@ Each guide has the commands for its row, with the folder to set and the disk spa
   what a clean machine needs is under [Building from source](#building-from-source).
 - `scripts/` holds what you run to install, download and serve the main model (`install.sh`, `fetch-*.sh`,
   `serve.sh`, and `ferritectl.sh`, which runs a server in the background, with `status`, `log` and `stop`; it covers
-  every setup except DeepSeek Coder and Inkling-2-Mini, whose launchers run in the foreground). `tools/` holds the launchers of the other engines and
+  every setup except DeepSeek Coder, Inkling-2-Mini and Qwen4-35B-A3B, whose launchers run in the foreground). `tools/` holds the launchers of the other engines and
   presets, the benchmark clients (`tools/bench`) and the API checks (`tools/conformance`). `tools/serve.sh` is
   `scripts/serve.sh` with short setting names.
 - Every launcher takes `--help`, runs in the foreground (Ctrl-C stops it) and serves on port 8000.
@@ -130,6 +136,7 @@ Point any OpenAI-compatible client at `http://<your machine>:8000/v1`.
 | DeepSeek-V4.1-Flash Coder on three 24 GB cards, plus an optional fourth of 16 GB (experimental) | Linux; tested on Ubuntu 24.04 | x86_64 | tested on RTX PRO 4000 Blackwell (+ RTX 5060 Ti), NVIDIA driver 580 or later, CUDA 13 `ptxas`; tested with 128 GB of memory, ~191 GB of SSD for the files | From source: [docs/deepseek-coder.md](docs/deepseek-coder.md) |
 | Inkling-2-Mini on one RTX PRO 4000 Blackwell 24 GB, one RTX 5060 Ti 16 GB or one DGX Spark (experimental; text only) | Linux; tested on Ubuntu 24.04 and DGX OS | x86_64, or aarch64 on a DGX Spark | 16 GB or 24 GB card or a GB10, NVIDIA driver 580 or later (tested 595.99, 580.178 on a DGX Spark), CUDA 13 `ptxas`; 32 GB of host memory on the 16 GB card | From source: [docs/inkling-2-mini.md](docs/inkling-2-mini.md) |
 | Inkling-2-Small on two DGX Sparks (experimental) | DGX OS (Ubuntu 24.04) | aarch64 | two GB10 nodes with their direct RoCE link, 110 GB available on each, NVIDIA driver 580+, CUDA 13 `ptxas` | From source: [docs/inkling-2-small.md](docs/inkling-2-small.md) |
+| Qwen4-35B-A3B on one DGX Spark, several Blackwell RTX cards, or one RTX 5060 Ti 16 GB with CPU experts (experimental; text only) | DGX OS, or Linux (tested on Ubuntu 24.04) | aarch64 on a DGX Spark, x86_64 (with AVX2 for CPU experts) | GB10, or sm_120 cards (tested: three RTX PRO 4000 Blackwell; one RTX 5060 Ti), NVIDIA driver 580 or later, CUDA 13 `ptxas`; 80 GB free on a DGX Spark, about 30 GB of host memory with several cards, 34-135 GB with CPU experts | From source: [docs/qwen4.md](docs/qwen4.md) |
 | Intel Arc Pro B70 (no longer maintained, last tested with 0.7.1) | Linux with the `xe` kernel driver; tested on Arch Linux | x86_64 | 32 GB, Level Zero loader 1.32+ | From source: [docs/arc-b70.md](docs/arc-b70.md) |
 
 ## Results
@@ -200,7 +207,7 @@ again (finished steps are skipped):
 curl -fsSL https://raw.githubusercontent.com/BHCC2025/ferrite/main/scripts/install.sh | bash
 ```
 
-It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.11.0` pins one; a few minutes
+It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.12.0` pins one; a few minutes
 the first time: rustup, the pinned toolchains, `cargo build`) and puts the models into
 `/var/tmp/models` (`FERRITE_MODELS`). It starts the server in the background (log `~/ferrite/logs/server-8000.log`;
 stop it with `~/ferrite/scripts/ferritectl.sh stop`) and sends it a test request. `--no-serve` stops after the

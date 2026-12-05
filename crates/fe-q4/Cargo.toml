@@ -1,0 +1,19 @@
+[package]
+name = "fe-q4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Qwen4-35B-A3B (NVFP4 ModelOpt checkpoint) on one DGX Spark: weights, forward, slots, taps"
+
+[dependencies]
+fe-cuda.workspace = true
+fe-fp4 = { path = "../fe-fp4" }
+fe-q4f = { path = "../fe-q4f" }
+fe-q4cpu = { path = "../fe-q4cpu" }
+anyhow.workspace = true
+serde_json.workspace = true
+rayon = "1"
+libc = "0.2"
+
+[build-dependencies]
+fe-kbuild.workspace = true

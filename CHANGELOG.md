@@ -4,6 +4,57 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-05
+
+### Added
+
+- **Qwen4-35B-A3B** (experimental): the 40-layer mixture-of-experts model (256 routed experts, 8 a token, Gated
+  DeltaNet layers with sparse full-attention layers, four hyper-connection streams, a per-layer n-gram table and an
+  MTP block), served from the NVFP4 checkpoint RadixArk/Qwen4-35B-A3B-NVFP4 as shipped (Apache-2.0; nothing is
+  re-quantised). `fe-server --features q4`, `--engine q4`; crates `fe-q4` (model, scheduler glue, drafters, prompt
+  cache), `fe-q4f` (the fast kernels' host side), `fe-q4cpu` (CPU experts) and the Rust GPU kernels `k-q4s`, `k-q4f`,
+  `k-q4df`. Text only. Guide: [docs/qwen4.md](docs/qwen4.md).
+  - **One DGX Spark** (`tools/serve-q4.sh`): 4 requests x 128K tokens. One request 120.7 tok/s on code and 50.7 on
+    prose with DFlash2 drafting, 36.2 without drafting; 4 requests 196.7 / 118.5 tok/s in total. Prompts are read at
+    about 3,690 tokens/s at 8K and 3,480 at 100K.
+  - **Several Blackwell RTX cards** (`tools/serve-q4-3x-rtxpro4000.sh`; tested on three RTX PRO 4000 Blackwell 24 GB): the
+    layers split over the cards, the n-gram table, embedding and prompt-cache snapshots in host memory; 4 requests x
+    128K tokens. One request 280 tok/s on code with DFlash2, about 87 without drafting; 4 requests about 420 tok/s
+    in total on code; prompts at 6,200-6,600 tokens/s at 8K.
+  - **One RTX 5060 Ti 16 GB and the CPU** (`tools/serve-q4-16gb-ram.sh`, x86_64 with AVX2): the card holds the trunk,
+    the drafter, the K/V and the most-used routed experts; the rest are computed on the CPU with the card kernels'
+    exact arithmetic (the tokens equal running every expert on a card), and long prompts copy them to the card in
+    pieces (prompt staging). 1 x 128K, 2 x 64K or 4 x 32K tokens (`Q4_MODE`). One request 149.2 tok/s on code and
+    64.8 on prose with DFlash2, 54.2 / 53.6 without; prompts at about 1,400 tokens/s; 4 x 32K serves 207 tok/s in
+    total on code.
+  - **Drafting:** the DFlash2 block drafter RadixArk/Qwen4-35B-A3B-Dflash2 (tested at commit cb9d9b2) when its folder
+    is beside the checkpoint, else the checkpoint's own MTP block (`Q4_DRAFT`). **DFlash2's licence is unstated**: it
+    is a separate download that Ferrite does not ship. Both are lossless; adaptive draft lengths, copy drafts for
+    repeated text.
+  - **Prompt cache** with snapshots at the end of the system prompt and at every reply start, and a park pool for
+    conversations a lane gave up. A 100K-token conversation on a DGX Spark: first token after 28.7 s cold, 0.23-0.24 s
+    on later turns. Replies with the cache equal replies without it.
+  - **Accuracy:** during development the engine was checked layer by layer against a PyTorch implementation of the
+    model; every release-tier output check compares against fixed reference outputs.
+  - Every launcher starts the engine with the settings its setup was measured with; newer engine paths not yet
+    measured on a setup are off in its launcher and can be turned on from the environment.
+- **Gate suite:** profiles `qwen4-gb10`, `qwen4-rtxpro4000x3` (several cards) and `qwen4-5060ti`; host-level local files
+  (`~/.config/ferrite-gate/NAME.local.json`); an opt-in engine GPU lock (`engine_lock`, `self_locks`); exact cells can
+  require that drafting is unchanged (`drafts_compare_to`).
+- `ferrite q4-dump` (fe-cli), and the engine tools `q4-run`, `q4f-check` and `q4cpu-bench`.
+- `tools/q4-place-experts.py` and `tools/q4-placements/`: which routed experts the 16 GB card keeps.
+
+### Changed
+
+- **fe-cuda:** a kernel launch with a zero grid dimension is skipped (and counted) instead of failing in the driver;
+  allocations are counted (`FE_MEM_LOG` logs them); helpers for PCI bus ids, the stack limit and copies between any
+  two pointers.
+- **fe-server:** `fe-copy` is always compiled; the Qwen4 chat encoder runs only for a model folder whose tokenizer
+  config names Qwen4's tokenizer; `<think>`, `</think>`, `<tool_call>` and `</tool_call>` are kept in streamed text
+  (none of them is a special token in any other supported model's tokenizer).
+- **k-dflash:** the kernel bodies moved to `kernels.rs` so the Qwen4 drafter kernels can reuse them.
+- Version 0.12.0.
+
 ## [0.11.0] - 2026-12-02
 
 ### Added

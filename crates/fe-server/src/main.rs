@@ -16,7 +16,7 @@ use fe_server::tokenizer::Tok;
 /// `fe-server --version`: the release and the engines this binary was built with
 static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let mut e = vec!["mock"];
-    for (on, name) in [(cfg!(feature = "ferrite"), "ferrite"), (cfg!(feature = "fnext"), "fnext"), (cfg!(feature = "dsc"), "dsc"), (cfg!(feature = "ink"), "ink"), (cfg!(feature = "inks"), "inks"), (cfg!(feature = "glm"), "glm"), (cfg!(feature = "xe"), "xe")] {
+    for (on, name) in [(cfg!(feature = "ferrite"), "ferrite"), (cfg!(feature = "fnext"), "fnext"), (cfg!(feature = "dsc"), "dsc"), (cfg!(feature = "ink"), "ink"), (cfg!(feature = "inks"), "inks"), (cfg!(feature = "glm"), "glm"), (cfg!(feature = "q4"), "q4"), (cfg!(feature = "xe"), "xe")] {
         if on {
             e.push(name);
         }
@@ -138,7 +138,7 @@ async fn serve(args: Args) -> Result<()> {
             },
         ))
     } else {
-        if args.engine == "fake" { fake_engine(&args, &tok)? } else if args.engine == "fnext" { fnext_engine(&args)? } else if args.engine == "dsc" { dsc_engine(&args)? } else if args.engine == "ink" { ink_engine(&args)? } else if args.engine == "inks" { inks_engine(&args)? } else if args.engine == "glm" { glm_engine(&args)? } else if args.engine == "xe" || args.engine == "xe-batch" { xe_engine(&args)? } else { real_engine(&args)? }
+        if args.engine == "fake" { fake_engine(&args, &tok)? } else if args.engine == "fnext" { fnext_engine(&args)? } else if args.engine == "dsc" { dsc_engine(&args)? } else if args.engine == "ink" { ink_engine(&args)? } else if args.engine == "inks" { inks_engine(&args)? } else if args.engine == "glm" { glm_engine(&args)? } else if args.engine == "q4" { q4_engine(&args)? } else if args.engine == "q4-mock" { q4_mock_engine(&args)? } else if args.engine == "xe" || args.engine == "xe-batch" { xe_engine(&args)? } else { real_engine(&args)? }
     };
     let info = engine.info();
     let cfg = ServerConfig {
@@ -199,6 +199,8 @@ fn check_gpu_arch(engine: &str) -> Result<()> {
     let r: std::result::Result<(), String> = match engine {
         #[cfg(feature = "fnext")]
         "fnext" => fe_fnext::check_arch(),
+        #[cfg(feature = "q4")]
+        "q4" => fe_q4::check_arch(),
         #[cfg(feature = "ferrite")]
         "ferrite" | "ferrite-batch" => fe_model::check_arch(),
         _ => Ok(()),
@@ -318,6 +320,27 @@ fn inks_engine(args: &Args) -> Result<Arc<dyn Engine>> {
 #[cfg(not(feature = "inks"))]
 fn inks_engine(_: &Args) -> Result<Arc<dyn Engine>> {
     bail!("this fe-server was built without the Inkling-2-Small engine: build with --features inks")
+}
+
+/// `--engine q4`: Qwen4-35B-A3B (NVFP4 checkpoint in --weights-dir or --model-dir) on one DGX Spark (Q4_* settings,
+/// crates/fe-server/src/q4.rs).
+#[cfg(feature = "q4")]
+fn q4_engine(args: &Args) -> Result<Arc<dyn Engine>> {
+    let dir = args.weights_dir.clone().unwrap_or_else(|| args.model_dir.clone());
+    Ok(Arc::new(fe_server::q4fe::start(dir, args.max_model_len)?))
+}
+
+/// `--engine q4-mock`: the q4 scheduler (lanes, drafts, prompt cache, park pool) over the CPU mock model (50 tokens, no
+/// meaning): the server path of Qwen4 requests without the model.
+fn q4_mock_engine(args: &Args) -> Result<Arc<dyn Engine>> {
+    let ctx = args.max_model_len;
+    let slots = std::env::var("Q4_LANES").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize);
+    Ok(Arc::new(fe_server::q4::Q4Engine::start("q4-mock", fe_server::q4::Cfg::from_env(), move || Ok(fe_server::q4mock::MockQ4::new(slots, ctx)))?))
+}
+
+#[cfg(not(feature = "q4"))]
+fn q4_engine(_: &Args) -> Result<Arc<dyn Engine>> {
+    bail!("this fe-server was built without the Qwen4 engine: build with --features q4")
 }
 
 /// A model folder without generation_config.json and without an eos_token in tokenizer_config.json (the Inkling-2-Small

@@ -23,8 +23,14 @@ struct ByteTable {
 }
 
 impl Tok {
+    /// `tokenizer.json` of the folder, else `tokenizer-compat/tokenizer.json` (Qwen4: the model's own tokenizer is
+    /// tiktoken, crate::qwen4; the compat file serves streaming detokenization).
     pub fn from_dir(dir: &Path) -> Result<Self> {
-        Self::from_file(&dir.join("tokenizer.json"))
+        let p = dir.join("tokenizer.json");
+        if !p.exists() && dir.join("tokenizer-compat/tokenizer.json").exists() {
+            return Self::from_file(&dir.join("tokenizer-compat/tokenizer.json"));
+        }
+        Self::from_file(&p)
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
@@ -88,6 +94,9 @@ impl Tok {
     }
 }
 
+/// Special tokens streaming never skips (the reply parser's markers).
+const KEEP: [&str; 4] = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
+
 /// GPT-2's byte <-> printable-char mapping, inverted: the char a ByteLevel vocab uses → the byte.
 fn byte_decoder() -> HashMap<char, u8> {
     let mut bs: Vec<u32> = (b'!' as u32..=b'~' as u32).chain(0xA1..=0xAC).chain(0xAE..=0xFF).collect();
@@ -126,7 +135,9 @@ fn byte_table(t: &tokenizers::Tokenizer, vocab_size: usize) -> Option<ByteTable>
         bytes.push(b.into_boxed_slice());
     }
     for (id, tok) in &added {
-        special[*id as usize] = tok.special;
+        // the reasoning / tool-call markers stay in the text the parser reads even when the vocabulary calls them special
+        // (Qwen4 does; Qwen3.x does not): skipping them would hide where reasoning ends and a call starts
+        special[*id as usize] = tok.special && !KEEP.contains(&tok.content.as_str());
     }
     Some(ByteTable { bytes, special })
 }

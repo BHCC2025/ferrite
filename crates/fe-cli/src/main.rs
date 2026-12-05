@@ -937,6 +937,10 @@ fn main() -> Result<()> {
         println!("selftest: all OK");
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("q4-dump") {
+        // Qwen4-35B-A3B engine dump in the reference layout (crates/fe-q4/src/dump.rs)
+        return fe_q4::dump::cli(&args[2..]);
+    }
     if args.get(1).map(String::as_str) == Some("gemm-bench") {
         return cmd_gemm_bench();
     }

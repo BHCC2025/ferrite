@@ -16,6 +16,7 @@ other setup has its own page:
 | Three or four cards (24 GB each, an optional 16 GB) | DeepSeek-V4.1-Flash Coder | [deepseek-coder.md](deepseek-coder.md) |
 | One RTX PRO 4000 Blackwell, RTX 5060 Ti or DGX Spark | Inkling-2-Mini | [inkling-2-mini.md](inkling-2-mini.md) |
 | Two DGX Sparks | Inkling-2-Small | [inkling-2-small.md](inkling-2-small.md) |
+| One DGX Spark, several RTX cards, or one RTX 5060 Ti + CPU | Qwen4-35B-A3B | [qwen4.md](qwen4.md) |
 
 Terms such as slot, prompt processing, drafting and K/V cache are explained in the README's
 [Words used in these docs](../README.md#words-used-in-these-docs).
@@ -57,7 +58,7 @@ curl -fsSL https://raw.githubusercontent.com/BHCC2025/ferrite/main/scripts/insta
 1. checks the machine: aarch64, a GB10 GPU (compute capability 12.1) with the NVIDIA driver, at least 95 GB of
    available memory (`FERRITE_MIN_FREE_GB`), and that the port is free or already serves Ferrite;
 2. gets Ferrite into `~/ferrite` (`FERRITE_HOME`): the latest published release, which it asks the GitHub API for
-   (`FERRITE_VERSION=0.11.0` or `--version 0.11.0` pins one), built from source: a clone of the release's tag,
+   (`FERRITE_VERSION=0.12.0` or `--version 0.12.0` pins one), built from source: a clone of the release's tag,
    rustup, the pinned toolchains and `cargo build` (a few minutes the first time). Run inside a checkout, it uses
    that folder instead. Ferrite ships no prebuilt binaries;
 3. installs the Hugging Face CLI into `~/.venvs/hf`;
@@ -304,6 +305,8 @@ none. Set it to build for a card that is not in the build machine. The build com
 | RTX PRO 4000 Blackwell or RTX 5060 Ti (Inkling-2-Mini) | `sm_120a` | `FE_KARCH=sm_120a cargo build --release -p fe-server --features ink -p fe-ink` ([inkling-2-mini.md](inkling-2-mini.md)) |
 | DGX Spark (Inkling-2-Mini) | `sm_121a` (the default on aarch64) | `cargo build --release -p fe-server --features ink -p fe-ink` ([inkling-2-mini.md](inkling-2-mini.md)) |
 | Two DGX Sparks (Inkling-2-Small) | `sm_121a` (the default on aarch64) | `cargo build --release -p fe-server --features fe-server/inks -p fe-inks --bins` ([inkling-2-small.md](inkling-2-small.md)) |
+| DGX Spark (Qwen4-35B-A3B) | `sm_121a` (the default on aarch64) | `cargo build --release -p fe-server --features q4` ([qwen4.md](qwen4.md)) |
+| RTX cards (Qwen4-35B-A3B) | `sm_120a` | `FE_KARCH=sm_120a cargo build --release -p fe-server --features q4` ([qwen4.md](qwen4.md)) |
 | Intel Arc Pro B70 | none (SPIR-V) | `cargo build --release --features xe -p fe-server` ([arc-b70.md](arc-b70.md)) |
 
 `target/release/fe-server` is one file: building it with other features replaces the previous build. The Flash-Next

@@ -30,6 +30,11 @@ pub mod loopdet;
 pub mod mock;
 pub mod parser;
 pub mod pyjson;
+pub mod q4;
+#[cfg(feature = "q4")]
+pub mod q4fe;
+pub mod q4mock;
+pub mod qwen4;
 pub mod sampler;
 pub mod server;
 pub mod snapshots;

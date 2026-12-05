@@ -80,6 +80,7 @@ unsafe extern "C" {
     pub fn cuDeviceGet(d: *mut CUdevice, ordinal: c_int) -> CUresult;
     pub fn cuDeviceGetCount(n: *mut c_int) -> CUresult;
     pub fn cuDeviceGetName(name: *mut c_char, len: c_int, d: CUdevice) -> CUresult;
+    pub fn cuDeviceGetPCIBusId(id: *mut c_char, len: c_int, d: CUdevice) -> CUresult;
     pub fn cuDeviceGetAttribute(v: *mut c_int, attr: c_int, d: CUdevice) -> CUresult;
     pub fn cuDevicePrimaryCtxRetain(ctx: *mut CUcontext, d: CUdevice) -> CUresult;
     pub fn cuDevicePrimaryCtxRelease_v2(d: CUdevice) -> CUresult;
@@ -88,6 +89,7 @@ unsafe extern "C" {
     pub fn cuCtxSynchronize() -> CUresult;
 
     pub fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
+    pub fn cuCtxGetLimit(v: *mut usize, limit: c_uint) -> CUresult;
     pub fn cuMemAlloc_v2(p: *mut CUdeviceptr, bytes: usize) -> CUresult;
     pub fn cuMemFree_v2(p: CUdeviceptr) -> CUresult;
     pub fn cuMemAllocHost_v2(p: *mut *mut c_void, bytes: usize) -> CUresult;
@@ -103,6 +105,7 @@ unsafe extern "C" {
     pub fn cuMemcpyHtoDAsync_v2(dst: CUdeviceptr, src: *const c_void, bytes: usize, s: CUstream) -> CUresult;
     pub fn cuMemcpyDtoHAsync_v2(dst: *mut c_void, src: CUdeviceptr, bytes: usize, s: CUstream) -> CUresult;
     pub fn cuMemcpyDtoDAsync_v2(dst: CUdeviceptr, src: CUdeviceptr, bytes: usize, s: CUstream) -> CUresult;
+    pub fn cuMemcpyAsync(dst: CUdeviceptr, src: CUdeviceptr, bytes: usize, s: CUstream) -> CUresult;
     pub fn cuMemsetD8Async(dst: CUdeviceptr, v: u8, n: usize, s: CUstream) -> CUresult;
     pub fn cuMemsetD32Async(dst: CUdeviceptr, v: c_uint, n: usize, s: CUstream) -> CUresult;
 

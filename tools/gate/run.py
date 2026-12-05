@@ -136,6 +136,7 @@ def run_speed(ctx, cell, servers):
     if "A" in arms and arms["A"].get("build") == "ref" and not ctx.ref_build:
         ctx.log("    speed: no --ref-build, so arm A is left out (B twice)")
         order = [x for x in order if x != "A"]
+    order = [x for x in order if x in arms]  # a cell with arm B only runs B (its drafts are the comparison)
     rows = []
     for dname, denv in cell.get("drafts", {"on": {}}).items():
         for leg, arm in enumerate(order):
@@ -172,6 +173,11 @@ def run_speed(ctx, cell, servers):
     return None, s, {"rows": rows, "table": tab, "arms": arms, "order": order}
 
 
+def refs_note(ctx, r):
+    """The reference release an exactness cell compared with, for the report row."""
+    return f" (refs {ctx.refs.tag or '-'})" if r["kind"] in ("exact", "seeded") else ""
+
+
 def write_report(ctx, a, info, t_start):
     R = ctx.results
     bad = [r for r in R if r["result"] in ("FAIL", "NOT-RED", "ERROR")]
@@ -185,7 +191,7 @@ def write_report(ctx, a, info, t_start):
          f"- Wall time: {(time.time() - t_start) / 60:.1f} min ({time.strftime('%Y-%m-%d %H:%M', time.gmtime(t_start))} UTC start), {ctx.nstart} server starts", "",
          "| # | kind | cell | variant | expect | result | detail | s |", "|---|---|---|---|---|---|---|---|"]
     for i, r in enumerate(R, 1):
-        L.append(f"| {i} | {r['kind']} | {r['name']} | {r.get('variant', '-')} | {r.get('expect', 'pass')} | {r['result']} | {r['summary'].replace('|', '/')} | {r['seconds']:.0f} |")
+        L.append(f"| {i} | {r['kind']} | {r['name']} | {r.get('variant', '-')} | {r.get('expect', 'pass')} | {r['result']} | {r['summary'].replace('|', '/')}{refs_note(ctx, r)} | {r['seconds']:.0f} |")
     for r in R:
         if r["kind"] == "speed" and r.get("data", {}).get("table"):
             d = r["data"]

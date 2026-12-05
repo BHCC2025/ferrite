@@ -10,8 +10,14 @@ More keys (all optional):
   byte-identical there), rank 0 here; `{rank}` in the command and env is 0 / 1. The check passes only when both ranks exit
   0 and rank 0's output passes. Both GPUs must be idle at the start (no locks are taken: the tools do not lock, and a
   profile never wraps a tool in flock). `timeout_s` (default 1800) bounds each rank.
-Strings may use {out} (this run's output folder) besides the profile's variables."""
-import os, re, glob, shlex, subprocess, time, hashlib
+Strings may use {out} (this run's output folder) besides the profile's variables.
+
+Engine lock (opt-in): with `"engine_lock": true` in the profile's `engine` block, every local (non-tp2) engine command
+runs holding the node's GPU lock (FERRITE_GPU_LOCK, default /var/tmp/ferrite-gpu.lock) exclusively, so nothing else
+model-sized starts beside it. It waits for the lock (`engine_lock_wait_s`, default 3600; then the check fails). A tool
+that takes the lock itself (kl.sh, tp2.sh, the serve scripts) must be marked `"self_locks": true` on its check: it is
+never wrapped, because holding the lock around a tool that locks again deadlocks (the 0.9.8 round hung on it)."""
+import os, re, glob, shlex, subprocess, time, hashlib, fcntl
 
 
 def _subst(ctx, s, rank=None):
@@ -65,6 +71,29 @@ def _sha(path, host=None):
         return None
 
 
+def _gpu_lock(E, chk, f):
+    """The node's GPU lock held exclusively for one engine command (profile engine_lock, not for self_locks tools);
+    returns the open lock file (closing it releases the lock) or None when not wanted; raises on a wait timeout."""
+    if not E.get("engine_lock") or chk.get("self_locks"):
+        return None
+    path = os.environ.get("FERRITE_GPU_LOCK", "/var/tmp/ferrite-gpu.lock")
+    lf = open(path, "a")
+    t0, said = time.time(), False
+    while True:
+        try:
+            fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lf
+        except BlockingIOError:
+            if not said:
+                f.write(f"gate: waiting for the GPU lock {path}\n")
+                f.flush()
+                said = True
+            if time.time() - t0 > E.get("engine_lock_wait_s", 3600):
+                lf.close()
+                raise TimeoutError(f"GPU lock {path} not free after {E.get('engine_lock_wait_s', 3600)} s")
+            time.sleep(5)
+
+
 def run_cmd(ctx, chk, logpath):
     E = ctx.prof["engine"]
     unset = E.get("unset", [])
@@ -75,7 +104,17 @@ def run_cmd(ctx, chk, logpath):
         for k in unset:
             env.pop(k, None)
         env.update(extra)
-        p = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd="/tmp")
+        try:
+            lk = _gpu_lock(E, chk, f)
+        except TimeoutError as e:
+            f.write(f"gate: {e}\n")
+            f.close()
+            return 1, open(logpath, errors="replace").read(), time.time() - t0
+        try:
+            p = subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, cwd="/tmp")
+        finally:
+            if lk:
+                lk.close()
     return p.returncode, open(logpath, errors="replace").read(), time.time() - t0
 
 

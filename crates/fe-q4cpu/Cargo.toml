@@ -1,0 +1,14 @@
+[package]
+name = "fe-q4cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Qwen4-35B-A3B NVFP4 experts on the CPU (Zen 3 AVX2): W4A4 with the GPU kernels' arithmetic, node-local weights"
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+memmap2.workspace = true
+libc = "0.2"
+fe-q4f = { path = "../fe-q4f" }
+fe-cuda.workspace = true

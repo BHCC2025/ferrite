@@ -12,5 +12,6 @@ path = "src/main.rs"
 fe-cuda.workspace = true
 fe-model.workspace = true
 fe-dflash = { path = "../fe-dflash" }
+fe-q4 = { path = "../fe-q4" }
 anyhow.workspace = true
 tokenizers.workspace = true

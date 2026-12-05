@@ -1,0 +1,1604 @@
+{
+  "name": "qwen4-gb10",
+  "model": "qwen4-35b-a3b",
+  "hardware": "one DGX Spark (GB10), tools/serve-q4.sh defaults",
+  "tested": true,
+  "refs": "q4-base",
+  "port": 8032,
+  "context": 131072,
+  "paths": {
+    "ref_dir": "{ref_dir}",
+    "model_dir": "{model_dir}"
+  },
+  "binaries": [
+    "{build}/target/release/fe-server"
+  ],
+  "launch": {
+    "cmd": [
+      "{root}/tools/serve-q4.sh"
+    ],
+    "prefix": [
+      "choom",
+      "-n",
+      "500",
+      "--"
+    ],
+    "unset": [
+      "Q4_LANES",
+      "Q4_DRAFT",
+      "Q4_DRAFTS",
+      "Q4_CACHE",
+      "Q4_CACHE_RESTORE",
+      "Q4_PIECE",
+      "Q4_PIECE_BUSY",
+      "Q4_SNAPS_PER_LANE",
+      "Q4_FAULT",
+      "Q4_LOG_STEPS",
+      "CUDA_VISIBLE_DEVICES",
+      "Q4_PARK_GB",
+      "Q4_PARK_RESERVE_GB",
+      "Q4_COPY",
+      "Q4_COPY_MIN",
+      "Q4_DFLASH_DIR",
+      "Q4_DRAFT_ADAPT",
+      "Q4_VERIFY_ROWS",
+      "Q4_DRAFT_VOCAB",
+      "Q4F_TC_MIN_N",
+      "Q4_GDN_CHUNK",
+      "Q4_AUTO_DOWN",
+      "Q4_AUTO_UP",
+      "Q4_AUTO_DWELL",
+      "Q4_AUTO_FLIP",
+      "Q4_DRAFTS_MTP",
+      "Q4_COMMIT_MANY",
+      "Q4_DFLASH_VOCAB"
+    ],
+    "env": {
+      "FERRITE_BIN": "{build}/target/release/fe-server",
+      "Q4_DIR": "{model_dir}",
+      "FERRITE_HOST": "127.0.0.1",
+      "FERRITE_PORT": "{port}",
+      "FERRITE_LOCK_WAIT": "0"
+    },
+    "ready_timeout_s": 900,
+    "stop_signal": "TERM",
+    "stop_timeout_s": 60,
+    "settle_s": 3,
+    "min_mem_available_gb": 90,
+    "startup_log": [
+      "serve-q4: Qwen4.*prompt cache \\w+",
+      "\\d+ lanes x \\d+ positions; prompt pieces of \\d+ rows",
+      "drafting \\w+ \\(\\d+ drafts a step\\)",
+      "MemAvailable after load [\\d.]+ GiB",
+      "PLANTED FAULT [^\\n]*",
+      "park pool [\\d.]+ GiB"
+    ]
+  },
+  "request": {
+    "exact": {
+      "reasoning_effort": "low"
+    },
+    "thinking_off": {
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    "thinking_low": {
+      "reasoning_effort": "low"
+    },
+    "thinking_none": {
+      "reasoning_effort": "none"
+    }
+  },
+  "variants": {
+    "default": {},
+    "ref": {
+      "Q4_LANES": "1",
+      "Q4_DRAFT": "off",
+      "Q4_CACHE_RESTORE": "0"
+    },
+    "lanes1": {
+      "Q4_LANES": "1"
+    },
+    "nodraft": {
+      "Q4_DRAFT": "off"
+    },
+    "drafts1": {
+      "Q4_DRAFTS": "1"
+    },
+    "drafts5": {
+      "Q4_DRAFTS": "5"
+    },
+    "noresume": {
+      "Q4_CACHE_RESTORE": "0"
+    },
+    "cold": {
+      "Q4_CACHE": "0",
+      "Q4_DRAFT": "mtp"
+    },
+    "plant_cache_cut": {
+      "Q4_FAULT": "cache-cut"
+    },
+    "plant_cache_pos": {
+      "Q4_FAULT": "cache-pos"
+    },
+    "plant_draft_commit": {
+      "Q4_FAULT": "draft-commit"
+    },
+    "plant_draft_accept": {
+      "Q4_FAULT": "draft-accept"
+    },
+    "pooloff": {
+      "Q4_PARK_GB": "0"
+    },
+    "plant_park_cells": {
+      "Q4_FAULT": "park-cells"
+    },
+    "nocopy": {
+      "Q4_COPY": "0"
+    },
+    "dflash": {
+      "Q4_DRAFT": "dflash"
+    },
+    "dflash_cold": {
+      "Q4_CACHE": "0",
+      "Q4_DRAFT": "dflash",
+      "Q4_DRAFT_ADAPT": "0",
+      "Q4_VERIFY_ROWS": "0"
+    },
+    "mtp": {
+      "Q4_DRAFT": "mtp"
+    },
+    "dflash_adapt_cold": {
+      "Q4_CACHE": "0",
+      "Q4_DRAFT": "dflash",
+      "Q4_DRAFT_ADAPT": "1",
+      "Q4_VERIFY_ROWS": "0"
+    },
+    "vr24": {
+      "Q4_VERIFY_ROWS": "24"
+    },
+    "fixed": {
+      "Q4_DRAFT_ADAPT": "0"
+    },
+    "nocap": {
+      "Q4_VERIFY_ROWS": "0"
+    },
+    "cold_default": {
+      "Q4_CACHE": "0"
+    },
+    "cold_fma": {
+      "Q4_CACHE": "0",
+      "Q4F_TC_MIN_N": "18446744073709551615"
+    },
+    "fma": {
+      "Q4F_TC_MIN_N": "18446744073709551615"
+    },
+    "piece4k": {
+      "Q4_PIECE": "4096"
+    },
+    "cold_piece4k": {
+      "Q4_CACHE": "0",
+      "Q4_PIECE": "4096"
+    },
+    "both": {
+      "Q4_DRAFT": "both"
+    },
+    "both_flip": {
+      "Q4_DRAFT": "both",
+      "Q4_AUTO_FLIP": "4"
+    },
+    "both_cold": {
+      "Q4_CACHE": "0",
+      "Q4_DRAFT": "both"
+    },
+    "dfv32": {
+      "Q4_DFLASH_VOCAB": "32768"
+    },
+    "cold_dfv32": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_VOCAB": "32768"
+    },
+    "cold_piece2k": {
+      "Q4_CACHE": "0",
+      "Q4_PIECE": "2048"
+    },
+    "f8": {
+      "Q4_DFLASH_F8": "1"
+    },
+    "cold_f8": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_F8": "1"
+    },
+    "bf16head": {
+      "Q4_DFLASH_F8": "0"
+    },
+    "cold_bf16head": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_F8": "0"
+    },
+    "f8l": {
+      "Q4_DFLASH_F8L": "1"
+    },
+    "cold_f8l": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_F8L": "1"
+    },
+    "nof8l": {
+      "Q4_DFLASH_F8L": "0"
+    },
+    "cold_nof8l": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_F8L": "0"
+    },
+    "cb": {
+      "Q4F_MOE_TAIL": "1",
+      "Q4F_GDN_FUSED": "1",
+      "Q4F_MOE_TAIL_ROWS": "8"
+    },
+    "cold_cb": {
+      "Q4_CACHE": "0",
+      "Q4F_MOE_TAIL": "1",
+      "Q4F_GDN_FUSED": "1",
+      "Q4F_MOE_TAIL_ROWS": "8"
+    },
+    "mtp_cb": {
+      "Q4_DRAFT": "mtp",
+      "Q4F_MOE_TAIL": "1",
+      "Q4F_GDN_FUSED": "1",
+      "Q4F_MOE_TAIL_ROWS": "8"
+    },
+    "nodraft_cb": {
+      "Q4_DRAFT": "off",
+      "Q4F_MOE_TAIL": "1",
+      "Q4F_GDN_FUSED": "1",
+      "Q4F_MOE_TAIL_ROWS": "8"
+    },
+    "tail4": {
+      "Q4F_MOE_TAIL": "1",
+      "Q4F_MOE_TAIL_ROWS": "4"
+    },
+    "cold_tail4": {
+      "Q4_CACHE": "0",
+      "Q4F_MOE_TAIL": "1",
+      "Q4F_MOE_TAIL_ROWS": "4"
+    }
+  },
+  "refs_make": {
+    "greedy": "ref",
+    "sampled": "ref"
+  },
+  "engine": {
+    "engine_lock": true,
+    "tool": "{build}/target/release/q4-run",
+    "prefix": [
+      "choom",
+      "-n",
+      "500",
+      "--"
+    ],
+    "unset": [
+      "Q4_LANES",
+      "Q4_FAULT",
+      "CUDA_VISIBLE_DEVICES"
+    ],
+    "env": {
+      "Q4_MODEL": "{model_dir}"
+    },
+    "checks": [
+      {
+        "name": "ulea-scan",
+        "tier": "quick",
+        "cmd": [
+          "python3",
+          "{suite}/engine/uleascan.py",
+          "glob:{build}/target/release/build/fe-q4-*/out/*.cubin"
+        ],
+        "pass": "^total 0$",
+        "show": [
+          "^scanning \\d+ cubins",
+          "^total \\d+"
+        ],
+        "est_s": 10
+      },
+      {
+        "name": "acc-oracle",
+        "tier": "quick",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{ref_dir}/code_short/logits.safetensors",
+          "{suite}/../q4ref/gate-bar.json"
+        ],
+        "cmd": [
+          "python3",
+          "{suite}/../q4ref/gate_acc.py",
+          "--ref",
+          "{ref_dir}",
+          "--bar",
+          "{suite}/../q4ref/gate-bar.json",
+          "--eng",
+          "{out}/acc-oracle",
+          "--dump-tool",
+          "{tool}",
+          "--json",
+          "{out}/acc-oracle.json"
+        ],
+        "pass": "^GATE ACC PASS$",
+        "fail": "FAIL",
+        "show": [
+          "^acc code_short .*",
+          "^acc long_16k .*indexer.*",
+          "^GATE ACC \\w+"
+        ],
+        "timeout_s": 1500,
+        "est_s": 420
+      },
+      {
+        "name": "acc-oracle-fault-no-ple",
+        "tier": "quick",
+        "expect": "red",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{ref_dir}/code_short/logits.safetensors",
+          "{suite}/../q4ref/gate-bar.json"
+        ],
+        "env": {
+          "Q4_NO_PLE": "1"
+        },
+        "cmd": [
+          "python3",
+          "{suite}/../q4ref/gate_acc.py",
+          "--ref",
+          "{ref_dir}",
+          "--bar",
+          "{suite}/../q4ref/gate-bar.json",
+          "--eng",
+          "{out}/acc-fault",
+          "--dump-tool",
+          "{tool}",
+          "--only",
+          "code_short"
+        ],
+        "pass": "^GATE ACC PASS$",
+        "fail": "FAIL",
+        "show": [
+          "^acc code_short .*",
+          "^GATE ACC \\w+"
+        ],
+        "timeout_s": 600,
+        "est_s": 90
+      }
+    ]
+  },
+  "cells": [
+    {
+      "name": "exact-greedy-quick",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "default",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "seeded-quick",
+      "check": "seeded",
+      "tier": "quick",
+      "variant": "default",
+      "conc": [
+        4
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "streams-short-code-quick",
+      "check": "streams",
+      "tier": "quick",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 1,
+      "est_s": 60
+    },
+    {
+      "name": "chat16k-quick",
+      "check": "pcache_chat",
+      "tier": "quick",
+      "variant": "default",
+      "depth": 16000,
+      "turns": 4,
+      "expect_cached": true,
+      "save_as": "chat16-on",
+      "est_s": 40,
+      "expect_cached_prev": true,
+      "cached_grid": 32
+    },
+    {
+      "name": "plant-draft-commit",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "plant_draft_commit",
+      "mode": "greedy",
+      "expect": "red",
+      "scenarios": [
+        "diff4"
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "plant-draft-accept",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "plant_draft_accept",
+      "mode": "greedy",
+      "expect": "red",
+      "scenarios": [
+        "diff4"
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "chat16k-noresume-quick",
+      "check": "pcache_chat",
+      "tier": "quick",
+      "variant": "noresume",
+      "depth": 16000,
+      "turns": 4,
+      "compare_to": "chat16-on",
+      "est_s": 60
+    },
+    {
+      "name": "plant-cache-cut",
+      "check": "pcache_chat",
+      "tier": "quick",
+      "variant": "plant_cache_cut",
+      "depth": 16000,
+      "turns": 4,
+      "compare_to": "chat16-on",
+      "expect": "red",
+      "est_s": 40,
+      "expect_cached_prev": true,
+      "cached_grid": 32
+    },
+    {
+      "name": "plant-cache-pos",
+      "check": "pcache_chat",
+      "tier": "quick",
+      "variant": "plant_cache_pos",
+      "depth": 16000,
+      "turns": 4,
+      "compare_to": "chat16-on",
+      "expect": "red",
+      "est_s": 40
+    },
+    {
+      "name": "plant-park-cells",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "plant_park_cells",
+      "mode": "greedy",
+      "expect": "red",
+      "scenarios": [
+        "park8"
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "exact-greedy-dflash-quick",
+      "check": "exact",
+      "variant": "dflash",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "tier": "quick",
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-dfv32-quick",
+      "check": "exact",
+      "variant": "dfv32",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "tier": "full",
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-both-flip-quick",
+      "check": "exact",
+      "variant": "both_flip",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "tier": "quick",
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-both-quick",
+      "check": "exact",
+      "variant": "both",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "tier": "quick",
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-mtp-quick",
+      "check": "exact",
+      "variant": "mtp",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "tier": "quick",
+      "est_s": 120
+    },
+    {
+      "name": "exact-sampled-rel",
+      "check": "exact",
+      "tier": [
+        "release"
+      ],
+      "variant": "default",
+      "mode": "sampled",
+      "scenarios": [
+        "diff4",
+        "drop",
+        "evict"
+      ],
+      "est_s": 90
+    },
+    {
+      "name": "exact-sampled-both-flip",
+      "check": "exact",
+      "tier": "release",
+      "variant": "both_flip",
+      "mode": "sampled",
+      "scenarios": [
+        "diff4",
+        "drop",
+        "evict"
+      ],
+      "est_s": 90
+    },
+    {
+      "name": "exact-greedy",
+      "check": "exact",
+      "variant": "default",
+      "mode": "greedy",
+      "est_s": 200
+    },
+    {
+      "name": "exact-sampled",
+      "check": "exact",
+      "variant": "default",
+      "mode": "sampled",
+      "est_s": 200
+    },
+    {
+      "name": "streams-short-prose",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        2,
+        4
+      ],
+      "runs": 3,
+      "est_s": 180
+    },
+    {
+      "name": "streams-8k-code",
+      "check": "streams",
+      "variant": "default",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        1,
+        2,
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "longmid-default",
+      "check": "longmid",
+      "variant": "default",
+      "est_s": 100
+    },
+    {
+      "name": "chat120k-cache-on",
+      "check": "pcache_chat",
+      "variant": "default",
+      "depth": 120000,
+      "turns": 5,
+      "save_as": "chat-on",
+      "expect_cached": true,
+      "tier": "release",
+      "est_s": 450
+    },
+    {
+      "name": "alt8-10k",
+      "check": "alternating",
+      "variant": "default",
+      "conversations": 8,
+      "tokens": 10000,
+      "rounds": 2,
+      "tier": "release",
+      "est_s": 90,
+      "save_as": "alt10-on"
+    },
+    {
+      "name": "exact-greedy-nodraft",
+      "check": "exact",
+      "variant": "nodraft",
+      "mode": "greedy",
+      "est_s": 200
+    },
+    {
+      "name": "exact-sampled-nodraft",
+      "check": "exact",
+      "variant": "nodraft",
+      "mode": "sampled",
+      "est_s": 200
+    },
+    {
+      "name": "exact-greedy-nocopy",
+      "check": "exact",
+      "variant": "nocopy",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "evict"
+      ],
+      "est_s": 90
+    },
+    {
+      "name": "exact-greedy-drafts1",
+      "check": "exact",
+      "variant": "drafts1",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "evict"
+      ],
+      "est_s": 90
+    },
+    {
+      "name": "exact-greedy-drafts5",
+      "check": "exact",
+      "variant": "drafts5",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "evict"
+      ],
+      "est_s": 90
+    },
+    {
+      "name": "exact-sampled-mtp",
+      "check": "exact",
+      "variant": "mtp",
+      "mode": "sampled",
+      "est_s": 150,
+      "scenarios": [
+        "diff4",
+        "drop",
+        "evict"
+      ]
+    },
+    {
+      "name": "exact-greedy-mtp",
+      "check": "exact",
+      "variant": "mtp",
+      "mode": "greedy",
+      "est_s": 200
+    },
+    {
+      "name": "exact-greedy-dflash",
+      "check": "exact",
+      "variant": "dflash",
+      "mode": "greedy",
+      "est_s": 200
+    },
+    {
+      "name": "exact-sampled-dflash",
+      "check": "exact",
+      "variant": "dflash",
+      "mode": "sampled",
+      "scenarios": [
+        "diff4",
+        "drop",
+        "evict"
+      ],
+      "est_s": 150
+    },
+    {
+      "name": "chat120k-noresume",
+      "check": "pcache_chat",
+      "variant": "noresume",
+      "depth": 120000,
+      "turns": 5,
+      "compare_to": "chat-on",
+      "tier": "release",
+      "est_s": 1600
+    },
+    {
+      "name": "alt8-10k-pool-off",
+      "check": "alternating",
+      "variant": "pooloff",
+      "conversations": 8,
+      "tokens": 10000,
+      "rounds": 2,
+      "compare_to": "alt10-on",
+      "tier": "release",
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-pooloff",
+      "check": "exact",
+      "variant": "pooloff",
+      "mode": "greedy",
+      "scenarios": [
+        "evict",
+        "park8"
+      ],
+      "est_s": 100
+    },
+    {
+      "name": "exact-greedy-lanes1",
+      "check": "exact",
+      "variant": "lanes1",
+      "mode": "greedy",
+      "est_s": 200
+    },
+    {
+      "name": "speed-cold",
+      "check": "speed",
+      "arms": {
+        "B": {
+          "build": "test",
+          "variant": "cold"
+        }
+      },
+      "drafts": {
+        "on": {},
+        "mtp": {
+          "Q4_DRAFT": "mtp"
+        },
+        "off": {
+          "Q4_DRAFT": "off"
+        }
+      },
+      "contexts": [
+        "short",
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1500
+    },
+    {
+      "name": "speed-cold-rel",
+      "check": "speed",
+      "arms": {
+        "B": {
+          "build": "test",
+          "variant": "cold"
+        }
+      },
+      "drafts": {
+        "on": {},
+        "mtp": {
+          "Q4_DRAFT": "mtp"
+        },
+        "off": {
+          "Q4_DRAFT": "off"
+        }
+      },
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "tier": [
+        "release"
+      ],
+      "est_s": 700
+    },
+    {
+      "name": "speed-drafter-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold"
+        },
+        "B": {
+          "build": "test",
+          "variant": "dflash_cold"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 900,
+      "tier": "release"
+    },
+    {
+      "name": "speed-default-drafter-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "C": {
+          "build": "test",
+          "variant": "both_cold"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "C",
+        "C",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "tier": "release",
+      "est_s": 1350,
+      "note": "the drafters as served: A MTP, B DFlash2, C both (each request picks by its acceptance); adaptive drafting and the 16-row verify cap in all"
+    },
+    {
+      "name": "speed-dfvocab-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_dfv32"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 600,
+      "note": "DFlash2 candidates from the first 32768 tokens of the lm_head (a GEMV) vs the whole vocabulary"
+    },
+    {
+      "name": "speed-piece-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_piece2k"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_piece4k"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 64,
+      "est_s": 600,
+      "note": "prompt pieces of 2048 (A) vs 4096 rows (B, the default)"
+    },
+    {
+      "name": "speed-adapt-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "dflash_cold"
+        },
+        "B": {
+          "build": "test",
+          "variant": "dflash_adapt_cold"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose",
+        "prose+think",
+        "tool+think"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 600
+    },
+    {
+      "name": "speed-adapt8k-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "dflash_cold"
+        },
+        "B": {
+          "build": "test",
+          "variant": "dflash_adapt_cold"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "tier": "release",
+      "est_s": 500
+    },
+    {
+      "name": "speed-tc-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_fma"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 400
+    },
+    {
+      "name": "streams-tc4-code",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 100
+    },
+    {
+      "name": "streams-fma4-code",
+      "check": "streams",
+      "variant": "fma",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 100
+    },
+    {
+      "name": "streams-tc4-prose",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 120
+    },
+    {
+      "name": "streams-fma4-prose",
+      "check": "streams",
+      "variant": "fma",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 120
+    },
+    {
+      "name": "speed-think-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold"
+        },
+        "B": {
+          "build": "test",
+          "variant": "dflash_cold"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "prose+think",
+        "tool+think"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 400
+    },
+    {
+      "name": "streams-code-lanes",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2,
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams-code-lanes-vr24",
+      "check": "streams",
+      "variant": "vr24",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2,
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams-code-lanes-nocap",
+      "check": "streams",
+      "variant": "nocap",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2,
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "exact-greedy-fixed-drafts",
+      "check": "exact",
+      "variant": "fixed",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-nocap",
+      "check": "exact",
+      "variant": "nocap",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "speed-kern-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "ref",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_default"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {},
+        "off": {
+          "Q4_DRAFT": "off"
+        }
+      },
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 900,
+      "note": "kernel round: the reference build against the test build, the default drafter and no drafting"
+    },
+    {
+      "name": "speed-f8-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_bf16head"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 700,
+      "note": "the DFlash2 candidate head in bf16 (Q4_DFLASH_F8=0) against the e4m3 default; the verify keeps the bf16 head"
+    },
+    {
+      "name": "streams4-code",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-prose",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "exact-greedy-bf16head-quick",
+      "check": "exact",
+      "variant": "bf16head",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "speed-f8l-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_f8l"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 700,
+      "note": "the DFlash2 draft layers in e4m3 (Q4_DFLASH_F8L=1) against bf16; drafts only"
+    },
+    {
+      "name": "exact-greedy-f8l-quick",
+      "check": "exact",
+      "variant": "f8l",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "streams4-code-f8l",
+      "check": "streams",
+      "variant": "f8l",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-prose-f8l",
+      "check": "streams",
+      "variant": "f8l",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "speed-f8lm-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_nof8l"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_default"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 700,
+      "note": "e4m3 draft layers above 16 draft rows (the default, Q4_DFLASH_F8L=multi) against bf16 (0): 1 stream must be unchanged"
+    },
+    {
+      "name": "streams4-code-nof8l",
+      "check": "streams",
+      "variant": "nof8l",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-prose-nof8l",
+      "check": "streams",
+      "variant": "nof8l",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "exact-greedy-cb-quick",
+      "check": "exact",
+      "variant": "cb",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 120,
+      "note": "kernel merges C + B on (Q4F_MOE_TAIL=1 Q4F_GDN_FUSED=1), DFlash2 default"
+    },
+    {
+      "name": "exact-greedy-mtp-cb-quick",
+      "check": "exact",
+      "variant": "mtp_cb",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-nodraft-cb-quick",
+      "check": "exact",
+      "variant": "nodraft_cb",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "seeded-cb-quick",
+      "check": "seeded",
+      "variant": "cb",
+      "conc": [
+        4
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "speed-cb-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_cb"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {},
+        "off": {
+          "Q4_DRAFT": "off"
+        }
+      },
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 900,
+      "note": "kernel merges C (MoE tail) + B (one-launch decode GDN) on, against off, same build; the default drafter and no drafting"
+    },
+    {
+      "name": "streams4-code-cb",
+      "check": "streams",
+      "variant": "cb",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-prose-cb",
+      "check": "streams",
+      "variant": "cb",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "speed-tail4-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_tail4"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {},
+        "off": {
+          "Q4_DRAFT": "off"
+        }
+      },
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 900,
+      "note": "the MoE tail (Q4F_MOE_TAIL=1) at up to 4 rows a launch against off, same build; the default drafter and no drafting"
+    },
+    {
+      "name": "streams4-code-tail4",
+      "check": "streams",
+      "variant": "tail4",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-prose-tail4",
+      "check": "streams",
+      "variant": "tail4",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    }
+  ]
+}

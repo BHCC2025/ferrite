@@ -39,7 +39,7 @@ Through the OpenAI API (`gatelib/checks_api.py`), for any engine:
 
 | check | what | passes when |
 |---|---|---|
-| `exact` | the scenarios below on a multi-request server, greedy or seeded sampling | every stream's text and finish equal the same request alone on the reference release |
+| `exact` | the scenarios below on a multi-request server, greedy or seeded sampling | every stream's text and finish equal the same request alone on the reference release; with `drafts_compare_to`, every one-at-a-time request (evict, park8) also drafted and accepted exactly as in the cell saved with `drafts_save_as` (a drafter-state change that must not change drafting) |
 | `seeded` | 16 seeded sampled requests (top-p, top-k, min-p, penalties), alone and 4 at once | the text of each equals the reference |
 | `streams` | 1, 2, 4, 6 or 8 requests started together; total and per-stream tok/s, time to first token | every stream's text equals the same prompt alone |
 | `pcache_chat` | a 5-turn chat at a deep context (88K) with thinking and a tool; tokens cached and first-token time each turn | later turns are cached (`expect_cached`); every reply equals the same chat on a server with the cache off (`compare_to`) |
@@ -86,9 +86,10 @@ checks its digest; a changed generator stops the suite until `MANIFEST` and the 
 
 ## Profiles
 
-One JSON file per engine and hardware in `profiles/`. A git-ignored `profiles/NAME.local.json` is merged over it for what
-belongs to one machine (the model folder, a reference-logits folder, the port); `GATE_MODEL_DIR` and `GATE_PORT` also
-work. Keys:
+One JSON file per engine and hardware in `profiles/`. What belongs to one machine (the model folder, a reference-logits
+folder, the port) is merged over it from `~/.config/ferrite-gate/NAME.local.json` (one copy per machine, so every new
+worktree finds it; `GATE_LOCAL_DIR` names another folder), then from a git-ignored `profiles/NAME.local.json` in the
+checkout (it wins). `GATE_MODEL_DIR` and `GATE_PORT` also work. Keys:
 
 - `launch`: the launcher command (`{root}` is this checkout, `{build}` the tested build, `{port}`, `{model_dir}`), a
   `prefix` (e.g. `choom -n 500 --` on unified memory), `env`, variables to `unset` so the launcher's defaults are what is
@@ -98,6 +99,10 @@ work. Keys:
 - `refs`, `refs_make`: the default reference release and the variants the references are made with.
 - `engine`: the self-test tool, its environment and `checks` (tier, cmd, env, pass / fail / show patterns, compare,
   `expect`).
+  `"engine_lock": true` (opt-in) runs every local engine command holding the node's GPU lock (`FERRITE_GPU_LOCK`,
+  default `/var/tmp/ferrite-gpu.lock`) exclusively, waiting up to `engine_lock_wait_s` (default 3600) for it. Mark a
+  check whose tool takes the lock itself (kl.sh, tp2.sh, the serve scripts) `"self_locks": true`: it is never wrapped,
+  since locking around a tool that locks again deadlocks (the 0.9.8 round hung on it). tp2 checks are not wrapped.
 - `cells`: the API cells in run order (consecutive cells with the same variant share one server start), each with its
   `tier` and `est_s` (see Tiers).
 - `context`: the context limit in tokens; a cell that needs more is reported as `SKIP`.
@@ -107,7 +112,7 @@ work. Keys:
 
 1. Copy the nearest profile to `profiles/NAME.json`; set `name`, `model`, `hardware`, `context`, `launch` (the normal
    launcher, the variables to `unset`, the listen address and port variables) and `"tested": false`.
-2. Put the machine's folders in `profiles/NAME.local.json` (`{"paths": {"model_dir": "..."}}`).
+2. Put the machine's folders in `~/.config/ferrite-gate/NAME.local.json` (`{"paths": {"model_dir": "..."}}`).
 3. Fill `request` (how this model switches thinking) and `variants` (one environment per server setting to test:
    one request at a time, cache off, drafting off, pool off, each planted fault).
 4. List the engine's own self-tests under `engine.checks`, and every planted-fault switch as a check or cell with

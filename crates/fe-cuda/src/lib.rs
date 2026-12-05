@@ -54,6 +54,16 @@ pub fn karch_for(cap: (i32, i32)) -> String {
     format!("sm_{}{}a", cap.0, cap.1)
 }
 
+/// The PCI bus id of a visible device ("0000:01:00.0", lower case), for its NUMA node in sysfs.
+pub fn pci_bus_id(ordinal: i32) -> Result<String> {
+    cu!(cuInit(0))?;
+    let mut dev = 0;
+    cu!(cuDeviceGet(&mut dev, ordinal))?;
+    let mut buf = [0 as std::ffi::c_char; 64];
+    cu!(cuDeviceGetPCIBusId(buf.as_mut_ptr(), 64, dev))?;
+    Ok(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().to_lowercase())
+}
+
 /// Every visible device: (ordinal, name, compute capability). Initialises the driver; creates no context.
 pub fn devices() -> Result<Vec<(i32, String, (i32, i32))>> {
     cu!(cuInit(0))?;
@@ -217,6 +227,37 @@ pub fn set_current_ctx_raw(c: CUcontext) {
     unsafe { cuCtxSetCurrent(c) };
 }
 
+/// Device allocation log (Q4_MEM_T=3 or FE_MEM_LOG=1): every cuMemAlloc / cuMemCreate of at least FE_MEM_LOG_MIN
+/// bytes (default 1 MiB) and its free, with the caller, the live total this process allocated and the card's free.
+pub mod memlog {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    fn cfg() -> (bool, usize) {
+        static C: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
+        *C.get_or_init(|| {
+            let on = std::env::var("FE_MEM_LOG").is_ok_and(|v| v == "1")
+                || std::env::var("Q4_MEM_T").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 3);
+            (on, std::env::var("FE_MEM_LOG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20))
+        })
+    }
+    pub fn alloc(bytes: usize, what: &str, at: &std::panic::Location) {
+        let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        let (on, min) = cfg();
+        if on && bytes >= min {
+            let f = crate::mem_info().map_or(0, |x| x.0);
+            eprintln!("fe-cuda mem: {what} {:.1} MiB at {}:{} (live {:.1} MiB, card free {} MiB)", bytes as f64 / 1048576.0,
+                at.file(), at.line(), live as f64 / 1048576.0, f >> 20);
+        }
+    }
+    pub fn free(bytes: usize, what: &str) {
+        let live = LIVE.fetch_sub(bytes, Ordering::Relaxed) - bytes;
+        let (on, min) = cfg();
+        if on && bytes >= min {
+            eprintln!("fe-cuda mem: {what} freed {:.1} MiB (live {:.1} MiB)", bytes as f64 / 1048576.0, live as f64 / 1048576.0);
+        }
+    }
+}
+
 /// Owned device allocation of `len` elements of `T`.
 pub struct DeviceBuffer<T> {
     ptr: DevPtr,
@@ -229,7 +270,9 @@ unsafe impl<T> Send for DeviceBuffer<T> {}
 unsafe impl<T> Sync for DeviceBuffer<T> {}
 
 impl<T: Copy> DeviceBuffer<T> {
+    #[track_caller]
     pub fn alloc(len: usize) -> Result<Self> {
+        let at = std::panic::Location::caller();
         let bytes = len * std::mem::size_of::<T>();
         let mut p = 0;
         if bytes > 0 {
@@ -243,6 +286,7 @@ impl<T: Copy> DeviceBuffer<T> {
                 cu!(cuMemsetD8Async(p, 0, bytes, std::ptr::null_mut()))?;
                 cu!(cuCtxSynchronize())?;
             }
+            memlog::alloc(bytes, "cuMemAlloc", at);
         }
         Ok(DeviceBuffer { ptr: DevPtr(p), len, owned: true, _t: PhantomData })
     }
@@ -254,6 +298,7 @@ impl<T: Copy> DeviceBuffer<T> {
         DeviceBuffer { ptr, len, owned: false, _t: PhantomData }
     }
     /// Allocate and zero (synchronous).
+    #[track_caller]
     pub fn zeroed(len: usize) -> Result<Self> {
         let b = Self::alloc(len)?;
         if b.bytes() > 0 {
@@ -262,6 +307,7 @@ impl<T: Copy> DeviceBuffer<T> {
         }
         Ok(b)
     }
+    #[track_caller]
     pub fn from_slice(src: &[T]) -> Result<Self> {
         let mut b = Self::alloc(src.len())?;
         b.copy_from(src)?;
@@ -311,6 +357,7 @@ impl<T> Drop for DeviceBuffer<T> {
         if self.ptr.0 != 0 && self.owned {
             canary::disarm(self.ptr.0);
             unsafe { cuMemFree_v2(self.ptr.0) };
+            memlog::free(self.len * std::mem::size_of::<T>(), "cuMemFree");
         }
     }
 }
@@ -389,6 +436,14 @@ pub fn memcpy_dtod(dst: DevPtr, src: DevPtr, bytes: usize) -> Result<()> {
     cu!(cuCtxSynchronize())
 }
 
+/// The current context's per-thread stack size (CU_LIMIT_STACK_SIZE): grows when a kernel needing more local memory
+/// launches, and the driver reserves it for every resident thread of the card.
+pub fn stack_limit() -> Result<usize> {
+    let mut v = 0usize;
+    cu!(cuCtxGetLimit(&mut v, 0))?;
+    Ok(v)
+}
+
 /// (free, total) device memory of the current context's device.
 pub fn mem_info() -> Result<(usize, usize)> {
     let (mut f, mut t) = (0usize, 0usize);
@@ -441,6 +496,7 @@ impl VmBuffer {
         self.reserved
     }
     /// Commit (zeroed) memory so that at least `bytes` from the base are backed. Returns the bytes newly mapped.
+    #[track_caller]
     pub fn grow(&mut self, bytes: usize) -> Result<usize> {
         let want = bytes.min(self.reserved).next_multiple_of(self.gran);
         if want <= self.mapped {
@@ -450,6 +506,7 @@ impl VmBuffer {
         let prop = Self::prop(self.dev);
         let mut h = 0u64;
         cu!(cuMemCreate(&mut h, n, &prop, 0))?;
+        memlog::alloc(n, "cuMemCreate", std::panic::Location::caller());
         let at = self.base + self.mapped as u64;
         if let Err(e) = cu!(cuMemMap(at, n, 0, h, 0)) {
             unsafe { cuMemRelease(h) };
@@ -647,6 +704,18 @@ impl Module {
     }
 }
 
+static ZERO_GRID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ZERO_GRID_FIRST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+fn note_zero_grid(name: &str) {
+    ZERO_GRID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = ZERO_GRID_FIRST.set(name.to_string());
+}
+/// Launches skipped because a grid dimension was 0 (Stream::launch / launch_pdl return Ok for them), process-wide,
+/// and the kernel of the first one. Expected 0 outside known empty cases; printed by Q4_PROF.
+pub fn zero_grid_launches() -> (u64, Option<&'static str>) {
+    (ZERO_GRID.load(std::sync::atomic::Ordering::Relaxed), ZERO_GRID_FIRST.get().map(|s| s.as_str()))
+}
+
 #[derive(Clone)]
 pub struct Function {
     f: CUfunction,
@@ -751,6 +820,18 @@ impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N
 impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N 13, O 14, P 15, Q 16, R 17);
 impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N 13, O 14, P 15, Q 16, R 17, S 18);
 impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N 13, O 14, P 15, Q 16, R 17, S 18, T 19);
+impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N 13, O 14, P 15, Q 16, R 17, S 18, T 19, U 20);
+impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N 13, O 14, P 15, Q 16, R 17, S 18, T 19, U 20, V 21);
+impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N 13, O 14, P 15, Q 16, R 17, S 18, T 19, U 20, V 21, W 22);
+impl_args!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11, M 12, N 13, O 14, P 15, Q 16, R 17, S 18, T 19, U 20, V 21, W 22, X 23);
+impl_args!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7, T8 8, T9 9, T10 10, T11 11, T12 12, T13 13, T14 14, T15 15, T16 16, T17 17, T18 18, T19 19, T20 20, T21 21, T22 22, T23 23, T24 24);
+impl_args!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7, T8 8, T9 9, T10 10, T11 11, T12 12, T13 13, T14 14, T15 15, T16 16, T17 17, T18 18, T19 19, T20 20, T21 21, T22 22, T23 23, T24 24, T25 25);
+impl_args!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7, T8 8, T9 9, T10 10, T11 11, T12 12, T13 13, T14 14, T15 15, T16 16, T17 17, T18 18, T19 19, T20 20, T21 21, T22 22, T23 23, T24 24, T25 25, T26 26);
+impl_args!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7, T8 8, T9 9, T10 10, T11 11, T12 12, T13 13, T14 14, T15 15, T16 16, T17 17, T18 18, T19 19, T20 20, T21 21, T22 22, T23 23, T24 24, T25 25, T26 26, T27 27);
+impl_args!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7, T8 8, T9 9, T10 10, T11 11, T12 12, T13 13, T14 14, T15 15, T16 16, T17 17, T18 18, T19 19, T20 20, T21 21, T22 22, T23 23, T24 24, T25 25, T26 26, T27 27, T28 28);
+impl_args!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7, T8 8, T9 9, T10 10, T11 11, T12 12, T13 13, T14 14, T15 15, T16 16, T17 17, T18 18, T19 19, T20 20, T21 21, T22 22, T23 23, T24 24, T25 25, T26 26, T27 27, T28 28, T29 29);
+impl_args!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7, T8 8, T9 9, T10 10, T11 11, T12 12, T13 13, T14 14, T15 15, T16 16, T17 17, T18 18, T19 19, T20 20, T21 21, T22 22, T23 23, T24 24, T25 25, T26 26, T27 27, T28 28, T29 29, T30 30);
+impl_args!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7, T8 8, T9 9, T10 10, T11 11, T12 12, T13 13, T14 14, T15 15, T16 16, T17 17, T18 18, T19 19, T20 20, T21 21, T22 22, T23 23, T24 24, T25 25, T26 26, T27 27, T28 28, T29 29, T30 30, T31 31);
 
 // ---- streams, events, graphs ------------------------------------------------------------------
 
@@ -815,6 +896,11 @@ impl Stream {
     pub unsafe fn launch<A: KernelArgs>(&self, f: &Function, grid: impl Into<Dim3>, block: impl Into<Dim3>, smem: u32,
         args: A) -> Result<()> {
         let (g, b) = (grid.into(), block.into());
+        if g.x == 0 || g.y == 0 || g.z == 0 {
+            // no blocks: nothing to run; the driver would refuse the launch. Counted, so a surprise shows (Q4_PROF)
+            note_zero_grid(&f.name);
+            return Ok(());
+        }
         let r = args.with_ptrs(|p| unsafe {
             cuLaunchKernel(f.f, g.x, g.y, g.z, b.x, b.y, b.z, smem, self.s, p, std::ptr::null_mut())
         });
@@ -835,6 +921,11 @@ impl Stream {
     }
     pub fn memcpy_dtod(&self, dst: DevPtr, src: DevPtr, bytes: usize) -> Result<()> {
         cu!(cuMemcpyDtoDAsync_v2(dst.0, src.0, bytes, self.s))
+    }
+    /// Copy between any two unified addresses (device memory of any card, mapped pinned host memory), ordered on
+    /// this stream; the driver picks the direction.
+    pub fn memcpy_any(&self, dst: DevPtr, src: DevPtr, bytes: usize) -> Result<()> {
+        cu!(cuMemcpyAsync(dst.0, src.0, bytes, self.s))
     }
     pub fn memset_d8(&self, dst: DevPtr, v: u8, n: usize) -> Result<()> {
         cu!(cuMemsetD8Async(dst.0, v, n, self.s))

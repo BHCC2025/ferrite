@@ -6,6 +6,8 @@ instead of working around it.
 
 These steps are for a DGX Spark only. On any other hardware (RTX 5080, RTX 5060 Ti, RTX PRO 4000 Blackwell, Intel
 Arc Pro B70), stop and follow that hardware's guide from the table in [README.md](README.md#what-runs-where).
+These steps install Qwen3.8-27B; to serve Qwen4-35B-A3B on a DGX Spark instead, stop and follow
+[docs/qwen4.md](docs/qwen4.md) with the human (it needs a separate model download and a decision about its drafter).
 This file is what an agent follows on its own; its figures (memory, disk, port) are those of
 [docs/quickstart.md](docs/quickstart.md#requirements).
 

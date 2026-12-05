@@ -22,19 +22,32 @@ pub struct ChatTemplate {
     /// The template writes GLM tool calls (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`) and always opens a
     /// reasoning block (`<|assistant|><think>`)
     pub glm: bool,
+    /// Qwen4's own chat protocol (crate::qwen4): chat prompts are rendered and tokenized by the native encoder, not by
+    /// this template (which then only serves raw-completion callers that ask for it)
+    pub qwen4: Option<std::sync::Arc<crate::qwen4::Q4Chat>>,
     env: Environment<'static>,
     /// Special-token variables HF passes to every render (`bos_token`, `eos_token`, ...).
     special_tokens: Map<String, Json>,
 }
 
 impl ChatTemplate {
-    /// `chat_template.jinja` from the model dir, else `chat_template` in `tokenizer_config.json`.
+    /// `chat_template.jinja` from the model dir, else `chat_template` in `tokenizer_config.json`, else
+    /// `tokenizer-compat/chat_template.jinja` (Qwen4, whose prompts the native encoder renders: [`ChatTemplate::qwen4`]).
     pub fn from_dir(dir: &Path) -> Result<Self> {
         let config: Json = std::fs::read_to_string(dir.join("tokenizer_config.json"))
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(Json::Null);
-        let source = match std::fs::read_to_string(dir.join("chat_template.jinja")) {
+        let qwen4 = crate::qwen4::Q4Chat::from_dir(dir)?.map(std::sync::Arc::new);
+        if qwen4.is_some() {
+            tracing::info!("Qwen4 chat protocol: prompts rendered by the native encoder (crate::qwen4, FE_Q4_JINJA=1: the compat template)");
+        }
+        let jinja = if dir.join("chat_template.jinja").exists() || config.get("chat_template").is_some() {
+            dir.join("chat_template.jinja")
+        } else {
+            dir.join("tokenizer-compat/chat_template.jinja")
+        };
+        let source = match std::fs::read_to_string(&jinja) {
             Ok(s) => s,
             Err(_) => match config.get("chat_template") {
                 Some(Json::String(s)) => s.clone(),
@@ -50,7 +63,9 @@ impl ChatTemplate {
             };
             special_tokens.insert(key.to_string(), v);
         }
-        Self::from_source(source, special_tokens)
+        let mut t = Self::from_source(source, special_tokens)?;
+        t.qwen4 = qwen4;
+        Ok(t)
     }
 
     pub fn from_source(source: String, special_tokens: Map<String, Json>) -> Result<Self> {
@@ -73,7 +88,7 @@ impl ChatTemplate {
         let inkling = source.contains("<|content_thinking|>") && source.contains("<|content_invoke_tool_json|>");
         let glm = source.contains("<arg_key>") && source.contains("<|assistant|>");
         env.add_template_owned(TEMPLATE_NAME, source).context("compiling chat template")?;
-        Ok(Self { dsml, inkling, glm, env, special_tokens })
+        Ok(Self { dsml, inkling, glm, qwen4: None, env, special_tokens })
     }
 
     /// Render a conversation. `messages` / `tools` are OpenAI-format JSON, already normalized

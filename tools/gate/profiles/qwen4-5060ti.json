@@ -1,0 +1,1762 @@
+{
+  "name": "qwen4-5060ti",
+  "model": "qwen4-35b-a3b",
+  "hardware": "ONE RTX 5060 Ti 16 GB (sm_120) + host RAM (routed experts not on the card computed on the CPU, node-local; PLE, embedding, snapshots, park pool), tools/serve-q4-16gb-ram.sh defaults (Q4_MODE 1x128k)",
+  "tested": true,
+  "refs": "q4e-5060ti",
+  "port": 8034,
+  "context": 131072,
+  "paths": {
+    "ref_dir": "{ref_dir}",
+    "place_c2339": "{place_c2339}",
+    "cards": "0",
+    "model_dir": "{model_dir}"
+  },
+  "binaries": [
+    "{build}/target/release/fe-server"
+  ],
+  "launch": {
+    "cmd": [
+      "{root}/tools/serve-q4-16gb-ram.sh"
+    ],
+    "prefix": [
+      "choom",
+      "-n",
+      "500",
+      "--"
+    ],
+    "unset": [
+      "Q4_LANES",
+      "Q4_DRAFT",
+      "Q4_DRAFTS",
+      "Q4_CACHE",
+      "Q4_CACHE_RESTORE",
+      "Q4_PIECE",
+      "Q4_PIECE_BUSY",
+      "Q4_SNAPS_PER_LANE",
+      "Q4_FAULT",
+      "Q4_LOG_STEPS",
+      "CUDA_VISIBLE_DEVICES",
+      "Q4_PARK_GB",
+      "Q4_PARK_RESERVE_GB",
+      "Q4_COPY",
+      "Q4_COPY_MIN",
+      "Q4_DFLASH_DIR",
+      "Q4_DRAFT_ADAPT",
+      "Q4_VERIFY_ROWS",
+      "Q4_DRAFT_VOCAB",
+      "Q4F_TC_MIN_N",
+      "Q4_GDN_CHUNK",
+      "Q4_AUTO_DOWN",
+      "Q4_AUTO_UP",
+      "Q4_AUTO_DWELL",
+      "Q4_AUTO_FLIP",
+      "Q4_DRAFTS_MTP",
+      "Q4_COMMIT_MANY",
+      "Q4_DFLASH_VOCAB",
+      "Q4_CARDS",
+      "Q4_SPLIT",
+      "Q4_GPUS",
+      "Q4_PLE_HOST",
+      "Q4_EMBED_HOST",
+      "Q4_SNAP_HOST",
+      "Q4_MODE",
+      "Q4_CPU_EXPERTS",
+      "Q4_CARD",
+      "Q4_CPU_SKIP",
+      "Q4_CPU_CORES",
+      "Q4_STAGE_MIN_ROWS",
+      "Q4_RESIDENT",
+      "FERRITE_CTX",
+      "Q4_STAGE",
+      "Q4_STAGE_SPLIT",
+      "Q4_STAGE_ORDER",
+      "Q4_STAGE_CPU_US",
+      "Q4_STAGE_COPY_US",
+      "Q4_STAGE_RING",
+      "Q4_STAGE_T",
+      "Q4_CPU_REPLICAS",
+      "Q4_NUMA",
+      "Q4_STAGE_NODES",
+      "Q4_ENGINE_CPUS",
+      "Q4_STAGE_ADAPT",
+      "Q4_ARGMAX2",
+      "Q4_DFLASH_GRAPH",
+      "Q4_DFLASH_QKV",
+      "Q4_DFLASH_F8L",
+      "Q4_DFLASH_F8",
+      "Q4_DFLASH_HEAD",
+      "Q4_DFLASH_TOPK_PARTS",
+      "Q4_GDN_PRE",
+      "Q4_GDN_OVL",
+      "Q4F_HC_FRONT",
+      "Q4F_ATTN_SEL1",
+      "Q4_RES_BF16",
+      "Q4_GRAPH",
+      "Q4_STAGE_MIN_FREE_MB"
+    ],
+    "env": {
+      "FERRITE_BIN": "{build}/target/release/fe-server",
+      "Q4_DIR": "{model_dir}",
+      "FERRITE_HOST": "127.0.0.1",
+      "FERRITE_PORT": "{port}",
+      "FERRITE_LOCK_WAIT": "0",
+      "Q4_CARD": "{cards}"
+    },
+    "ready_timeout_s": 900,
+    "stop_signal": "TERM",
+    "stop_timeout_s": 60,
+    "settle_s": 3,
+    "min_mem_available_gb": 60,
+    "startup_log": [
+      "serve-q4-16gb-ram: Qwen4.*prompt cache \\w+",
+      "q4: card \\d+: [\\d.]+ GiB free of [\\d.]+ after the load",
+      "\\d+ lanes x \\d+ positions; prompt pieces of \\d+ rows",
+      "drafting \\w+ \\(\\d+ drafts a step\\)",
+      "MemAvailable after load [\\d.]+ GiB",
+      "PLANTED FAULT [^\\n]*",
+      "park pool [\\d.]+ GiB",
+      "[Cc]pu experts?[^\\n]*",
+      "[Ss]tag[^\\n]*"
+    ]
+  },
+  "request": {
+    "exact": {
+      "reasoning_effort": "low"
+    },
+    "thinking_off": {
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    },
+    "thinking_low": {
+      "reasoning_effort": "low"
+    },
+    "thinking_none": {
+      "reasoning_effort": "none"
+    }
+  },
+  "variants": {
+    "default": {},
+    "ref": {
+      "Q4_LANES": "1",
+      "Q4_DRAFT": "off",
+      "Q4_CACHE_RESTORE": "0"
+    },
+    "nodraft": {
+      "Q4_DRAFT": "off"
+    },
+    "noresume": {
+      "Q4_CACHE_RESTORE": "0"
+    },
+    "cold": {
+      "Q4_CACHE": "0",
+      "Q4_DRAFT": "mtp"
+    },
+    "plant_cache_cut": {
+      "Q4_FAULT": "cache-cut"
+    },
+    "plant_cache_pos": {
+      "Q4_FAULT": "cache-pos"
+    },
+    "plant_draft_commit": {
+      "Q4_FAULT": "draft-commit"
+    },
+    "plant_draft_accept": {
+      "Q4_FAULT": "draft-accept"
+    },
+    "pooloff": {
+      "Q4_PARK_GB": "0"
+    },
+    "plant_park_cells": {
+      "Q4_FAULT": "park-cells"
+    },
+    "nocopy": {
+      "Q4_COPY": "0"
+    },
+    "mtp": {
+      "Q4_DRAFT": "mtp"
+    },
+    "cold_default": {
+      "Q4_CACHE": "0"
+    },
+    "fma": {
+      "Q4F_TC_MIN_N": "18446744073709551615"
+    },
+    "cold_fma": {
+      "Q4_CACHE": "0",
+      "Q4F_TC_MIN_N": "18446744073709551615"
+    },
+    "m2x64": {
+      "Q4_MODE": "2x64k"
+    },
+    "m4x32": {
+      "Q4_MODE": "4x32k"
+    },
+    "cold_m2x64": {
+      "Q4_CACHE": "0",
+      "Q4_MODE": "2x64k"
+    },
+    "cold_m4x32": {
+      "Q4_CACHE": "0",
+      "Q4_MODE": "4x32k"
+    },
+    "plant_park_cells_m4": {
+      "Q4_FAULT": "park-cells",
+      "Q4_MODE": "4x32k"
+    },
+    "stage": {
+      "Q4_STAGE": "1"
+    },
+    "cold_stage": {
+      "Q4_CACHE": "0",
+      "Q4_STAGE": "1"
+    },
+    "cold_stage_p4k": {
+      "Q4_CACHE": "0",
+      "Q4_STAGE": "1",
+      "Q4_PIECE": "4096"
+    },
+    "cold_stage_p8k": {
+      "Q4_CACHE": "0",
+      "Q4_STAGE": "1",
+      "Q4_PIECE": "8192"
+    },
+    "cold_stage_nosplit": {
+      "Q4_CACHE": "0",
+      "Q4_STAGE": "1",
+      "Q4_STAGE_SPLIT": "0"
+    },
+    "cold_rep1": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "1"
+    },
+    "plain_rep1": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "1",
+      "Q4_DRAFT": "off"
+    },
+    "cold_rep4": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "4"
+    },
+    "plain_rep4": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "4",
+      "Q4_DRAFT": "off"
+    },
+    "cold_rep8": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "plain_rep8": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_DRAFT": "off"
+    },
+    "cold_r8_nopin": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_STAGE_NODES": "0-3"
+    },
+    "cold_r8_pin": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_STAGE_NODES": "0-3",
+      "Q4_ENGINE_CPUS": "12"
+    },
+    "plain_r8_nopin": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_STAGE_NODES": "0-3",
+      "Q4_DRAFT": "off"
+    },
+    "plain_r8_pin": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_STAGE_NODES": "0-3",
+      "Q4_DRAFT": "off",
+      "Q4_ENGINE_CPUS": "12"
+    },
+    "cold_r8_enoff": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_ENGINE_CPUS": "none"
+    },
+    "cold_r8_endef": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all"
+    },
+    "plain_r8_enoff": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_DRAFT": "off",
+      "Q4_ENGINE_CPUS": "none"
+    },
+    "plain_r8_endef": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_DRAFT": "off"
+    },
+    "lane_m1": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "lane_m2": {
+      "Q4_CACHE": "0",
+      "Q4_MODE": "2x64k",
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "lane_m4": {
+      "Q4_CACHE": "0",
+      "Q4_MODE": "4x32k",
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "pc_on": {
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "pc_cold": {
+      "Q4_CACHE_RESTORE": "0",
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "cold_c2789": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "cold_c2339": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_EXPERTS": "{place_c2339}",
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "plain_c2789": {
+      "Q4_CACHE": "0",
+      "Q4_DRAFT": "off",
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "plain_c2339": {
+      "Q4_CACHE": "0",
+      "Q4_DRAFT": "off",
+      "Q4_CPU_EXPERTS": "{place_c2339}",
+      "Q4_CPU_REPLICAS": "8"
+    },
+    "cold_r8_portoff": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_ARGMAX2": "0",
+      "Q4_DFLASH_GRAPH": "0",
+      "Q4_DFLASH_QKV": "0",
+      "Q4_DFLASH_F8L": "0",
+      "Q4_DFLASH_F8": "0",
+      "Q4_DFLASH_HEAD": "lin",
+      "Q4_DFLASH_TOPK_PARTS": "0",
+      "Q4_GDN_PRE": "0",
+      "Q4_GDN_OVL": "0",
+      "Q4F_HC_FRONT": "0",
+      "Q4F_ATTN_SEL1": "0",
+      "Q4_RES_BF16": "0",
+      "Q4_GRAPH": "0"
+    },
+    "plain_r8_portoff": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_DRAFT": "off",
+      "Q4_ARGMAX2": "0",
+      "Q4_DFLASH_GRAPH": "0",
+      "Q4_DFLASH_QKV": "0",
+      "Q4_DFLASH_F8L": "0",
+      "Q4_DFLASH_F8": "0",
+      "Q4_DFLASH_HEAD": "lin",
+      "Q4_DFLASH_TOPK_PARTS": "0",
+      "Q4_GDN_PRE": "0",
+      "Q4_GDN_OVL": "0",
+      "Q4F_HC_FRONT": "0",
+      "Q4F_ATTN_SEL1": "0",
+      "Q4_RES_BF16": "0",
+      "Q4_GRAPH": "0"
+    },
+    "cold_r8_f8c2339": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_CPU_EXPERTS": "{place_c2339}",
+      "Q4_DFLASH_F8": "1"
+    },
+    "cold_r8_f8fl256": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_DFLASH_F8": "1",
+      "Q4_STAGE_MIN_FREE_MB": "256"
+    },
+    "cold_r8_dv131k": {
+      "Q4_CACHE": "0",
+      "Q4_CPU_REPLICAS": "8",
+      "Q4_NUMA": "all",
+      "Q4_DFLASH_VOCAB": "131072"
+    }
+  },
+  "refs_make": {
+    "greedy": "ref",
+    "sampled": "ref"
+  },
+  "engine": {
+    "tool": "{build}/target/release/q4-run",
+    "prefix": [
+      "choom",
+      "-n",
+      "500",
+      "--"
+    ],
+    "unset": [
+      "Q4_LANES",
+      "Q4_FAULT",
+      "Q4_SPLIT",
+      "Q4_GPUS",
+      "Q4_RESIDENT",
+      "Q4_STAGE_MIN_ROWS",
+      "Q4_STAGE",
+      "Q4_STAGE_SPLIT",
+      "Q4_STAGE_ORDER",
+      "Q4_STAGE_CPU_US",
+      "Q4_STAGE_COPY_US",
+      "Q4_STAGE_RING",
+      "Q4_STAGE_T"
+    ],
+    "env": {
+      "Q4_MODEL": "{model_dir}",
+      "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+      "CUDA_VISIBLE_DEVICES": "{cards}",
+      "Q4_PLE_HOST": "1",
+      "Q4_EMBED_HOST": "1",
+      "Q4_MTP": "0",
+      "Q4_CPU_SKIP": "12",
+      "Q4_CPU_EXPERTS": "{root}/tools/q4-placements/5060ti-1x128k.json",
+      "Q4_STAGE_ORDER": "{root}/tools/q4-placements/5060ti-1x128k.order.json"
+    },
+    "checks": [
+      {
+        "name": "ulea-scan",
+        "tier": "quick",
+        "cmd": [
+          "python3",
+          "{suite}/engine/uleascan.py",
+          "glob:{build}/target/release/build/fe-q4-*/out/*.cubin"
+        ],
+        "pass": "^total 0$",
+        "show": [
+          "^scanning \\d+ cubins",
+          "^total \\d+"
+        ],
+        "est_s": 10
+      },
+      {
+        "name": "acc-oracle",
+        "tier": "quick",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{ref_dir}/code_short/logits.safetensors",
+          "{suite}/../q4ref/gate-bar.json"
+        ],
+        "cmd": [
+          "python3",
+          "{suite}/../q4ref/gate_acc.py",
+          "--ref",
+          "{ref_dir}",
+          "--bar",
+          "{suite}/../q4ref/gate-bar.json",
+          "--eng",
+          "{out}/acc-oracle",
+          "--dump-tool",
+          "{tool}",
+          "--json",
+          "{out}/acc-oracle.json",
+          "--dump-arg=--chunk",
+          "--dump-arg=2048"
+        ],
+        "pass": "^GATE ACC PASS$",
+        "fail": "FAIL",
+        "show": [
+          "^acc code_short .*",
+          "^acc long_16k .*indexer.*",
+          "^GATE ACC \\w+"
+        ],
+        "timeout_s": 1500,
+        "est_s": 420
+      },
+      {
+        "name": "acc-oracle-stage",
+        "tier": "quick",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{ref_dir}/code_short/logits.safetensors",
+          "{suite}/../q4ref/gate-bar.json"
+        ],
+        "cmd": [
+          "python3",
+          "{suite}/../q4ref/gate_acc.py",
+          "--ref",
+          "{ref_dir}",
+          "--bar",
+          "{suite}/../q4ref/gate-bar.json",
+          "--eng",
+          "{out}/acc-oracle-stage",
+          "--dump-tool",
+          "{tool}",
+          "--json",
+          "{out}/acc-oracle-stage.json",
+          "--dump-arg=--chunk",
+          "--dump-arg=2048"
+        ],
+        "pass": "^GATE ACC PASS$",
+        "fail": "FAIL",
+        "show": [
+          "^acc code_short .*",
+          "^acc long_16k .*indexer.*",
+          "^GATE ACC \\w+"
+        ],
+        "timeout_s": 1500,
+        "est_s": 420,
+        "env": {
+          "Q4_STAGE": "1"
+        }
+      },
+      {
+        "name": "acc-oracle-fault-no-ple",
+        "tier": "quick",
+        "expect": "red",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{ref_dir}/code_short/logits.safetensors",
+          "{suite}/../q4ref/gate-bar.json"
+        ],
+        "env": {
+          "Q4_NO_PLE": "1"
+        },
+        "cmd": [
+          "python3",
+          "{suite}/../q4ref/gate_acc.py",
+          "--ref",
+          "{ref_dir}",
+          "--bar",
+          "{suite}/../q4ref/gate-bar.json",
+          "--eng",
+          "{out}/acc-fault",
+          "--dump-tool",
+          "{tool}",
+          "--only",
+          "code_short"
+        ],
+        "pass": "^GATE ACC PASS$",
+        "fail": "FAIL",
+        "show": [
+          "^acc code_short .*",
+          "^GATE ACC \\w+"
+        ],
+        "timeout_s": 600,
+        "est_s": 90
+      },
+      {
+        "name": "q4run-invariance",
+        "tier": "quick",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{suite}/../q4ref/prompts/code_short.ids.txt"
+        ],
+        "cmd": [
+          "{tool}",
+          "--ids-file",
+          "{suite}/../q4ref/prompts/code_short.ids.txt",
+          "--gen",
+          "64",
+          "--chunk",
+          "512",
+          "--verify-check",
+          "--slots-check",
+          "--ctx",
+          "16384"
+        ],
+        "pass": "^slots-check: 4 slots batched decode EQUAL",
+        "fail": "DIFFER",
+        "show": [
+          "^verify-check: .*",
+          "^slots-check: .*",
+          "^decode .*"
+        ],
+        "timeout_s": 600,
+        "est_s": 120,
+        "note": "Recipe B loads no MTP block, so no --spec; verify-check and slots-check"
+      },
+      {
+        "name": "q4run-chunk",
+        "tier": "quick",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt"
+        ],
+        "cmd": [
+          "{tool}",
+          "--ids-file",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt",
+          "--gen",
+          "16",
+          "--chunk",
+          "2048",
+          "--chunk-check",
+          "1024",
+          "--ctx",
+          "8192"
+        ],
+        "pass": "^chunk-check: chunk 2048 vs 1024: BIT-EQUAL",
+        "fail": "DIFFER",
+        "show": [
+          "^chunk-check: .*",
+          "^prefill .*",
+          "^decode .*"
+        ],
+        "timeout_s": 600,
+        "est_s": 120
+      },
+      {
+        "name": "q4run-allcpu-1row",
+        "tier": "quick",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{suite}/../q4ref/prompts/code_short.ids.txt"
+        ],
+        "env": {
+          "Q4_CPU_EXPERTS": "{root}/tools/q4-placements/allcpu.json",
+          "Q4_PROF": "1"
+        },
+        "cmd": [
+          "{tool}",
+          "--ids-file",
+          "{suite}/../q4ref/prompts/code_short.ids.txt",
+          "--gen",
+          "16",
+          "--chunk",
+          "1",
+          "--ctx",
+          "4096"
+        ],
+        "pass": "^decode ",
+        "fail": "failed|error|panicked",
+        "show": [
+          "^prefill .*",
+          "^decode .*",
+          "^prof zero-grid.*",
+          ".*cuLaunchKernel failed.*"
+        ],
+        "timeout_s": 900,
+        "est_s": 180,
+        "note": "every routed expert on the CPU but one cold one a layer, prompt in 1-row pieces: most layers of most pieces have no grouped card rows (nd = 0) and must run (CUDA grid-0 launch, 2026-12-04; RED on b87547d). No sub-32 chunk-check: pieces off the 32-row GDN grid take another dense path, so 64 vs 1 differs even with every expert on cards"
+      },
+      {
+        "name": "q4run-chunk-stage-cross",
+        "tier": "quick",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt"
+        ],
+        "cmd": [
+          "{tool}",
+          "--ids-file",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt",
+          "--gen",
+          "16",
+          "--chunk",
+          "2048",
+          "--chunk-check",
+          "256",
+          "--ctx",
+          "8192"
+        ],
+        "pass": "^chunk-check: chunk 2048 vs 256: BIT-EQUAL",
+        "fail": "DIFFER",
+        "show": [
+          "^chunk-check: .*",
+          "^prefill .*",
+          "^decode .*"
+        ],
+        "timeout_s": 600,
+        "est_s": 120,
+        "note": "Q4_STAGE=1, threshold 1024: the 2048-row pieces stage their RAM experts to the card, the 256-row pieces use the CPU pool; the bits must not differ",
+        "env": {
+          "Q4_STAGE": "1",
+          "Q4_STAGE_MIN_ROWS": "1024"
+        }
+      },
+      {
+        "name": "q4run-chunk-stage-plant",
+        "tier": "quick",
+        "requires": [
+          "{build}/target/release/q4-run",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt"
+        ],
+        "cmd": [
+          "{tool}",
+          "--ids-file",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt",
+          "--gen",
+          "16",
+          "--chunk",
+          "2048",
+          "--chunk-check",
+          "256",
+          "--ctx",
+          "8192"
+        ],
+        "pass": "^chunk-check: chunk 2048 vs 256: BIT-EQUAL",
+        "fail": "DIFFER",
+        "show": [
+          "^chunk-check: .*",
+          "^prefill .*",
+          "^decode .*"
+        ],
+        "timeout_s": 600,
+        "est_s": 120,
+        "note": "planted stale staging buffer (Q4_FAULT=stage-stale) must turn the cross-threshold chunk-check RED",
+        "env": {
+          "Q4_STAGE": "1",
+          "Q4_STAGE_MIN_ROWS": "1024",
+          "Q4_FAULT": "stage-stale"
+        },
+        "expect": "red"
+      }
+    ]
+  },
+  "cells": [
+    {
+      "name": "exact-greedy-quick",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "default",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-m4x32-quick",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "m4x32",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "park8"
+      ],
+      "est_s": 150
+    },
+    {
+      "name": "seeded-quick",
+      "check": "seeded",
+      "tier": "quick",
+      "variant": "default",
+      "conc": [
+        4
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "streams-short-code-quick",
+      "check": "streams",
+      "tier": "quick",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1
+      ],
+      "runs": 1,
+      "est_s": 60
+    },
+    {
+      "name": "chat16k-quick",
+      "check": "pcache_chat",
+      "tier": "quick",
+      "variant": "default",
+      "depth": 16000,
+      "turns": 4,
+      "expect_cached": true,
+      "save_as": "chat16-on",
+      "est_s": 40,
+      "expect_cached_prev": true,
+      "cached_grid": 32
+    },
+    {
+      "name": "chat16k-noresume-quick",
+      "check": "pcache_chat",
+      "tier": "quick",
+      "variant": "noresume",
+      "depth": 16000,
+      "turns": 4,
+      "compare_to": "chat16-on",
+      "est_s": 60
+    },
+    {
+      "name": "plant-cache-cut",
+      "check": "pcache_chat",
+      "tier": "quick",
+      "variant": "plant_cache_cut",
+      "depth": 16000,
+      "turns": 4,
+      "compare_to": "chat16-on",
+      "expect": "red",
+      "est_s": 40,
+      "expect_cached_prev": true,
+      "cached_grid": 32
+    },
+    {
+      "name": "plant-cache-pos",
+      "check": "pcache_chat",
+      "tier": "quick",
+      "variant": "plant_cache_pos",
+      "depth": 16000,
+      "turns": 4,
+      "compare_to": "chat16-on",
+      "expect": "red",
+      "est_s": 40
+    },
+    {
+      "name": "plant-draft-commit",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "plant_draft_commit",
+      "mode": "greedy",
+      "expect": "red",
+      "scenarios": [
+        "diff4"
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "plant-draft-accept",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "plant_draft_accept",
+      "mode": "greedy",
+      "expect": "red",
+      "scenarios": [
+        "diff4"
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "plant-park-cells",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "plant_park_cells_m4",
+      "mode": "greedy",
+      "expect": "red",
+      "scenarios": [
+        "park8"
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "exact-greedy-mtp-quick",
+      "check": "exact",
+      "variant": "mtp",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "tier": "full",
+      "est_s": 120
+    },
+    {
+      "name": "exact-sampled-rel",
+      "check": "exact",
+      "tier": [
+        "release"
+      ],
+      "variant": "default",
+      "mode": "sampled",
+      "scenarios": [
+        "diff4",
+        "drop",
+        "evict"
+      ],
+      "est_s": 90
+    },
+    {
+      "name": "exact-greedy-nodraft",
+      "check": "exact",
+      "variant": "nodraft",
+      "mode": "greedy",
+      "est_s": 200
+    },
+    {
+      "name": "exact-greedy-nocopy",
+      "check": "exact",
+      "variant": "nocopy",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "evict"
+      ],
+      "est_s": 90
+    },
+    {
+      "name": "chat120k-cache-on",
+      "check": "pcache_chat",
+      "variant": "default",
+      "depth": 120000,
+      "turns": 5,
+      "save_as": "chat-on",
+      "expect_cached": true,
+      "tier": "release",
+      "est_s": 450
+    },
+    {
+      "name": "chat120k-noresume",
+      "check": "pcache_chat",
+      "variant": "noresume",
+      "depth": 120000,
+      "turns": 5,
+      "compare_to": "chat-on",
+      "tier": "release",
+      "est_s": 1600
+    },
+    {
+      "name": "longmid-default",
+      "check": "longmid",
+      "variant": "default",
+      "est_s": 100
+    },
+    {
+      "name": "speed-modes-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_m2x64"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {},
+        "off": {
+          "Q4_DRAFT": "off"
+        }
+      },
+      "contexts": [
+        "short",
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1800,
+      "note": "Recipe B modes: 1 lane x 128K (A, the default) vs 2 lanes x 64K (B)"
+    },
+    {
+      "name": "exact-greedy-stage-quick",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "stage",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 150
+    },
+    {
+      "name": "chat16k-stage-quick",
+      "check": "pcache_chat",
+      "tier": "quick",
+      "variant": "stage",
+      "depth": 16000,
+      "turns": 4,
+      "compare_to": "chat16-on",
+      "est_s": 60
+    },
+    {
+      "name": "speed-stage-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_stage_nosplit"
+        },
+        "C": {
+          "build": "test",
+          "variant": "cold_stage"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "C",
+        "C",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 3600,
+      "note": "Recipe B prompt reading, CPU side on the whole-piece pool job: A = RAM experts on the CPU pool for every piece (Q4_STAGE off), B = staged to the card from Q4_STAGE_MIN_ROWS rows, every RAM expert copied (Q4_STAGE_SPLIT=0), C = staged with the coldest tail groups on the CPU pool at the same time (split); cold, DFlash2 on"
+    },
+    {
+      "name": "speed-stage-piece-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_stage"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_stage_p4k"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 64,
+      "est_s": 900,
+      "note": "staged prompt reading with pieces of 2048 (A, the launcher default) vs 4096 rows (B): the copy per token halves; --param can point B at cold_stage_p8k"
+    },
+    {
+      "name": "speed-replicas-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_rep1"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_rep4"
+        },
+        "C": {
+          "build": "test",
+          "variant": "cold_rep8"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "C",
+        "C",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 2400,
+      "note": "Recipe B decode with RAM-expert replicas (Q4_CPU_REPLICAS): A = 1 copy, B = 4 copies, C = 8 copies (each decode step spreads its RAM experts over more NUMA nodes' memory channels; bit-equal); cold, DFlash2 on"
+    },
+    {
+      "name": "speed-replicas-plain-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "plain_rep1"
+        },
+        "B": {
+          "build": "test",
+          "variant": "plain_rep4"
+        },
+        "C": {
+          "build": "test",
+          "variant": "plain_rep8"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "C",
+        "C",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 2400,
+      "note": "Recipe B decode with RAM-expert replicas (Q4_CPU_REPLICAS): A = 1 copy, B = 4 copies, C = 8 copies (each decode step spreads its RAM experts over more NUMA nodes' memory channels; bit-equal); cold, no drafter (plain decode)"
+    },
+    {
+      "name": "speed-pin-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_r8_nopin"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_r8_pin"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1200,
+      "note": "Recipe B decode with the engine thread pinned (Q4_ENGINE_CPUS=12, the core the launcher keeps free of CPU workers): A = unpinned, B = pinned; R8, Q4_NUMA=all, Q4_STAGE_NODES=0-3, cold, DFlash2 on"
+    },
+    {
+      "name": "speed-pin-plain-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "plain_r8_nopin"
+        },
+        "B": {
+          "build": "test",
+          "variant": "plain_r8_pin"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1200,
+      "note": "Recipe B decode with the engine thread pinned (Q4_ENGINE_CPUS=12, the core the launcher keeps free of CPU workers): A = unpinned, B = pinned; R8, Q4_NUMA=all, Q4_STAGE_NODES=0-3, cold, no drafter (plain decode)"
+    },
+    {
+      "name": "speed-pindef-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_r8_enoff"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_r8_endef"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1200,
+      "note": "Recipe B decode, engine-thread pin as the engine default (builds with RAM-expert replicas): A = Q4_ENGINE_CPUS=none, B = default (the launcher's skip cpus + siblings); R8, Q4_NUMA=all, staging by the launcher default, cold, DFlash2 on"
+    },
+    {
+      "name": "speed-pindef-plain-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "plain_r8_enoff"
+        },
+        "B": {
+          "build": "test",
+          "variant": "plain_r8_endef"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1200,
+      "note": "Recipe B decode, engine-thread pin as the engine default (builds with RAM-expert replicas): A = Q4_ENGINE_CPUS=none, B = default (the launcher's skip cpus + siblings); R8, Q4_NUMA=all, staging by the launcher default, cold, no drafter (plain decode)"
+    },
+    {
+      "name": "streams-m1-code-a",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m1",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m1-prose-a",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m1",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m2-code-a",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m2",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m2-prose-a",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m2",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        2
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m4-code-a",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m4",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2,
+        4
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m4-prose-a",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m4",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        2,
+        4
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m4-code-b",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m4",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2,
+        4
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m4-prose-b",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m4",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        2,
+        4
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m2-code-b",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m2",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m2-prose-b",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m2",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        2
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m1-code-b",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m1",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "streams-m1-prose-b",
+      "check": "streams",
+      "tier": "full",
+      "variant": "lane_m1",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 150,
+      "note": "Recipe B lanes at the launcher defaults (8 copies, staging on, DFlash2), cold: total and per-stream tok/s; legs 1x128k / 2x64k / 4x32k then back (A B C C B A); Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)"
+    },
+    {
+      "name": "pcache-16k-t3-on-a",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "pc_on",
+      "depth": 16000,
+      "turns": 3,
+      "est_s": 120,
+      "note": "Recipe B prompt cache at the launcher defaults: a 3-turn chat, first token cached (on) against every turn read cold (Q4_CACHE_RESTORE=0); A B B A; Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)",
+      "expect_cached": true,
+      "save_as": "pc16k-on"
+    },
+    {
+      "name": "pcache-16k-t3-cold-a",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "pc_cold",
+      "depth": 16000,
+      "turns": 3,
+      "est_s": 120,
+      "note": "Recipe B prompt cache at the launcher defaults: a 3-turn chat, first token cached (on) against every turn read cold (Q4_CACHE_RESTORE=0); A B B A; Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)",
+      "compare_to": "pc16k-on"
+    },
+    {
+      "name": "pcache-16k-t3-cold-b",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "pc_cold",
+      "depth": 16000,
+      "turns": 3,
+      "est_s": 120,
+      "note": "Recipe B prompt cache at the launcher defaults: a 3-turn chat, first token cached (on) against every turn read cold (Q4_CACHE_RESTORE=0); A B B A; Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)",
+      "compare_to": "pc16k-on"
+    },
+    {
+      "name": "pcache-16k-t3-on-b",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "pc_on",
+      "depth": 16000,
+      "turns": 3,
+      "est_s": 120,
+      "note": "Recipe B prompt cache at the launcher defaults: a 3-turn chat, first token cached (on) against every turn read cold (Q4_CACHE_RESTORE=0); A B B A; Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)",
+      "expect_cached": true,
+      "compare_to": "pc16k-on"
+    },
+    {
+      "name": "pcache-100k-t3-on-a",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "pc_on",
+      "depth": 100000,
+      "turns": 3,
+      "est_s": 420,
+      "note": "Recipe B prompt cache at the launcher defaults: a 3-turn chat, first token cached (on) against every turn read cold (Q4_CACHE_RESTORE=0); A B B A; Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)",
+      "expect_cached": true,
+      "save_as": "pc100k-on"
+    },
+    {
+      "name": "pcache-100k-t3-cold-a",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "pc_cold",
+      "depth": 100000,
+      "turns": 3,
+      "est_s": 420,
+      "note": "Recipe B prompt cache at the launcher defaults: a 3-turn chat, first token cached (on) against every turn read cold (Q4_CACHE_RESTORE=0); A B B A; Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)",
+      "compare_to": "pc100k-on"
+    },
+    {
+      "name": "pcache-100k-t3-cold-b",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "pc_cold",
+      "depth": 100000,
+      "turns": 3,
+      "est_s": 420,
+      "note": "Recipe B prompt cache at the launcher defaults: a 3-turn chat, first token cached (on) against every turn read cold (Q4_CACHE_RESTORE=0); A B B A; Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)",
+      "compare_to": "pc100k-on"
+    },
+    {
+      "name": "pcache-100k-t3-on-b",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "pc_on",
+      "depth": 100000,
+      "turns": 3,
+      "est_s": 420,
+      "note": "Recipe B prompt cache at the launcher defaults: a 3-turn chat, first token cached (on) against every turn read cold (Q4_CACHE_RESTORE=0); A B B A; Q4_CPU_REPLICAS=8 set explicitly (the launcher refuses rather than taking fewer copies on a busy host)",
+      "expect_cached": true,
+      "compare_to": "pc100k-on"
+    },
+    {
+      "name": "speed-cardexp-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_c2789"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_c2339"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1800,
+      "note": "Recipe B card margin: A = the shipped 1x128k placement (2,789 card experts), B = 2,339 (450 fewer, ~0.8 GB more free card memory for the staging floor); launcher defaults, cold, DFlash2 on"
+    },
+    {
+      "name": "speed-cardexp-plain-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "plain_c2789"
+        },
+        "B": {
+          "build": "test",
+          "variant": "plain_c2339"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1800,
+      "note": "Recipe B card margin: A = the shipped 1x128k placement (2,789 card experts), B = 2,339 (450 fewer, ~0.8 GB more free card memory for the staging floor); launcher defaults, cold, no drafter (plain decode)"
+    },
+    {
+      "name": "speed-prompt-mem-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "ref",
+          "variant": "cold_r8_endef"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_r8_endef"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "8k",
+        "32k",
+        "100k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 32,
+      "est_s": 2400,
+      "note": "Recipe B cold prompt reading, the shared workspace arena build vs the one before it: A = --ref-build (5d600b6), B = --build (7fb8082, the served build); launcher defaults, R8 pinned, NUMA all, staging on, DFlash2 loaded"
+    },
+    {
+      "name": "speed-port-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_r8_portoff"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_r8_endef"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1800,
+      "note": "Recipe B, the Spark decode round (two-pass argmax, drafter graphs, one-launch drafter q / k / v, bf16 streams, hc front, GDN replay skip / overlap, tc32 head, two-pass top-16, attn_sel1): A = the Spark round switched off in the same binary (Q4_ARGMAX2=0, Q4_DFLASH_GRAPH=0, Q4_DFLASH_QKV=0, Q4_DFLASH_F8L=0, Q4_DFLASH_F8=0, Q4_DFLASH_HEAD=lin, Q4_DFLASH_TOPK_PARTS=0, Q4_GDN_PRE=0, Q4_GDN_OVL=0, Q4F_HC_FRONT=0, Q4F_ATTN_SEL1=0, Q4_RES_BF16=0, Q4_GRAPH=0), B = its defaults; R8, NUMA all, staging on, cold, DFlash2 on"
+    },
+    {
+      "name": "speed-port-plain-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "plain_r8_portoff"
+        },
+        "B": {
+          "build": "test",
+          "variant": "plain_r8_endef"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1800,
+      "note": "Recipe B, the Spark decode round: A = the Spark round switched off in the same binary (Q4_ARGMAX2=0, Q4_DFLASH_GRAPH=0, Q4_DFLASH_QKV=0, Q4_DFLASH_F8L=0, Q4_DFLASH_F8=0, Q4_DFLASH_HEAD=lin, Q4_DFLASH_TOPK_PARTS=0, Q4_GDN_PRE=0, Q4_GDN_OVL=0, Q4F_HC_FRONT=0, Q4F_ATTN_SEL1=0, Q4_RES_BF16=0, Q4_GRAPH=0), B = its defaults; R8, NUMA all, staging on, cold, no drafter (plain decode)"
+    },
+    {
+      "name": "speed-head-abcddcba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_r8_endef"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_r8_f8c2339"
+        },
+        "C": {
+          "build": "test",
+          "variant": "cold_r8_f8fl256"
+        },
+        "D": {
+          "build": "test",
+          "variant": "cold_r8_dv131k"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "D",
+        "C",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 3600,
+      "note": "Recipe B, the DFlash2 e4m3 candidate head (485 MiB): A = launcher default (head off, 2,789 card experts), B = head on with 2,339 card experts (796 MB freed), C = head on with 2,789 card experts and the staging floor at 256 MiB; R8, NUMA all, cold, DFlash2 on; D = no head copy, DFlash2 candidates from the first 131,072 tokens (Q4_DFLASH_VOCAB, bf16 rows: half the head bytes, no card memory; drafts only, the verify keeps all)"
+    }
+  ]
+}

@@ -25,6 +25,8 @@ BENCH_SHORT = {
               "Write a short essay about the history of paper.", "Write a short essay about the history of glass.",
               "Write a short essay about the history of maps.", "Write a short essay about the history of clocks.",
               "Write a short essay about the history of bridges.", "Write a short essay about the history of salt."],
+    # an agent turn: the answer is a read_file call (speed cells pass the suite's tool)
+    "tool": ["Open src/server/config.py with read_file and tell me which settings it reads from the environment."],
     # one long code answer (about 1,500 tokens), asked once on a fresh server: no prompt cache, a whole drafted request
     "codelong": ["Write a complete Python module for a small library-loan system: classes for books, members and loans, due-date "
                  "and fine calculation, search by title and author, saving to and loading from JSON, and a unittest suite with at least "

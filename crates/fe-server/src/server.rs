@@ -854,7 +854,9 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
     if forced.is_some() {
         kwargs.insert("enable_thinking".into(), Json::Bool(false));
     }
-    if let Some(effort) = req.reasoning_effort.as_ref().filter(|_| !ink) {
+    // Qwen4: the native encoder (crate::qwen4) renders and tokenizes the prompt; it maps the request's effort itself
+    let q4 = s.template.qwen4.clone();
+    if let Some(effort) = req.reasoning_effort.as_ref().filter(|_| !ink && q4.is_none()) {
         match effort.to_lowercase().as_str() {
             "none" => {
                 kwargs.entry("enable_thinking").or_insert(Json::Bool(false));
@@ -886,11 +888,30 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
             }
         }
     }
-    let mut prompt = s
-        .template
-        .render(&messages, template_tools.as_deref(), add_gen, &kwargs)
-        .map_err(|e| ApiError::bad_request(e.0))?;
-    if continue_final {
+    // Qwen4: (ids, snapshot points, effective effort) from the native encoder
+    let mut q4_out: Option<(Vec<u32>, Vec<usize>, String)> = None;
+    let mut prompt = match &q4 {
+        Some(q) => {
+            let default_effort = s.cfg.defaults.default_reasoning_effort.as_ref().and_then(Json::as_str);
+            let opts = crate::qwen4::request_opts(&kwargs, None, req.reasoning_effort.as_deref(), default_effort, add_gen)
+                .map_err(ApiError::bad_request)?;
+            let r = q.render(&messages, template_tools.as_deref(), &opts).map_err(ApiError::bad_request)?;
+            let mut text = r.text;
+            let mut ids = r.ids;
+            if continue_final {
+                // the last assistant turn stays open: drop its `<|im_end|>\n`
+                let end = q.proto_ids(&format!("{}\n", crate::qwen4::IM_END));
+                if ids.ends_with(&end) {
+                    ids.truncate(ids.len() - end.len());
+                    text.truncate(text.len() - crate::qwen4::IM_END.len() - 1);
+                }
+            }
+            q4_out = Some((ids, r.points, r.effort));
+            text
+        }
+        None => s.template.render(&messages, template_tools.as_deref(), add_gen, &kwargs).map_err(|e| ApiError::bad_request(e.0))?,
+    };
+    if continue_final && q4.is_none() {
         let trimmed = prompt.trim_end_matches('\n');
         if let Some(t) = trimmed.strip_suffix("<|im_end|>") {
             prompt = t.to_string();
@@ -911,13 +932,26 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
         forced = None;
     }
     if let Some(f) = &forced {
-        prompt.push_str(&f.opener_for(s.template.dsml));
+        let opener = f.opener_for(s.template.dsml);
+        if let (Some(q), Some((ids, _, _))) = (&q4, q4_out.as_mut()) {
+            // `<tool_call>\n` is scaffolding (a control token), the function markup after it is data (as the encoder writes calls)
+            let head = format!("{}\n", crate::qwen4::TOOL_CALL_O);
+            ids.extend(q.proto_ids(&head));
+            ids.extend(q.data_ids(opener.strip_prefix(&head).unwrap_or(&opener)));
+        }
+        prompt.push_str(&opener);
     }
     if tracing::enabled!(tracing::Level::DEBUG) {
         let tail: String = prompt.chars().rev().take(300).collect::<Vec<_>>().into_iter().rev().collect();
         tracing::debug!("rendered prompt ({} chars, thinking {thinking}), tail: {tail:?}", prompt.len());
     }
-    let prompt_ids = if ink && prompt.contains(crate::inkling::ESC) {
+    let (q4_ids, q4_points, q4_effort) = match q4_out {
+        Some((i, p, e)) => (Some(i), Some(p), Some(e)),
+        None => (None, None, None),
+    };
+    let prompt_ids = if let Some(ids) = q4_ids {
+        ids
+    } else if ink && prompt.contains(crate::inkling::ESC) {
         // pieces: the template's own control tokens are parsed, the disarmed spellings in message text are not
         let mut ids = Vec::new();
         for piece in prompt.split(crate::inkling::ESC) {
@@ -947,7 +981,10 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
         // the reply continues `<function=`: only an offered name may follow
         // (DSML: the reply continues `<｜DSML｜ invoke name="`)
         let close = if s.template.dsml { "\">\n" } else { ">\n" };
-        params.prefix_choices = offered.names().filter_map(|n| s.tok.encode(&format!("{n}{close}")).ok()).filter(|c| !c.is_empty()).collect();
+        params.prefix_choices = match &q4 {
+            Some(q) => offered.names().map(|n| q.data_ids(&format!("{n}{close}"))).filter(|c| !c.is_empty()).collect(),
+            None => offered.names().filter_map(|n| s.tok.encode(&format!("{n}{close}")).ok()).filter(|c| !c.is_empty()).collect(),
+        };
     }
     if thinking {
         if let Some(te) = ph.think_end {
@@ -970,6 +1007,9 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
     if ink {
         effective["reasoning_effort"] = kwargs.get("reasoning_effort").cloned().unwrap_or_else(|| json!("template default 0.9"));
     }
+    if let Some(e) = &q4_effort {
+        effective["reasoning_effort"] = json!(e);
+    }
     effective["greedy_floor"] = json!(ph.greedy_floor);
     effective["loop_breaker"] = json!(ph.loop_breaker);
     let parser = ParserConfig {
@@ -986,7 +1026,7 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
         kind: Kind::Chat,
         id: random_id("chatcmpl-", 24),
         created: unix_now(),
-        snapshots: s.marks.points(&prompt_ids),
+        snapshots: q4_points.unwrap_or_else(|| s.marks.points(&prompt_ids)),
         prompt_ids,
         images,
         images_omitted,
@@ -1982,6 +2022,66 @@ mod tests {
         let mut plain: Json = serde_json::from_str(&p.final_chunk("m", "stop", None)).unwrap();
         plain["timings"] = tj.clone();
         assert_eq!(c, plain);
+    }
+
+    /// Qwen4 (the tokenizer folder at Q4_TOK_DIR, default /var/tmp/models/Qwen4-35B-A3B-NVFP4; skipped without it): a chat request's prompt ids are the
+    /// native encoder's, snapshot points come from its segments, thinking off / efforts map, and a forced call appends
+    /// `<tool_call>\n` as a control token and the function markup as data.
+    #[test]
+    fn qwen4_chat_prompts_come_from_the_native_encoder() {
+        let dir = std::path::PathBuf::from(std::env::var("Q4_TOK_DIR").unwrap_or_else(|_| "/var/tmp/models/Qwen4-35B-A3B-NVFP4".into()));
+        if !dir.join("tiktoken.model").exists() {
+            return;
+        }
+        let tok = Arc::new(Tok::from_dir(&dir).unwrap());
+        let template = Arc::new(ChatTemplate::from_dir(&dir).unwrap());
+        let q = template.qwen4.clone().expect("Qwen4 encoder");
+        let defaults = GenDefaults::from_dir(&dir, &tok);
+        let engine = Arc::new(crate::mock::MockEngine::new(tok.clone(), crate::mock::MockConfig::default()));
+        let cfg = ServerConfig { model_id: "qwen4".into(), max_concurrent: 4, max_context: 131_072, defaults };
+        let s = AppState::new(engine, tok.clone(), template, cfg);
+        let tools = json!([{"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}}}}]);
+        let req = |extra: Json| -> ChatRequest {
+            let mut b = json!({"messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "List <think> files"}], "tools": tools});
+            for (k, v) in extra.as_object().unwrap() {
+                b[k] = v.clone();
+            }
+            serde_json::from_value(b).unwrap()
+        };
+        let msgs = vec![json!({"role": "system", "content": "Be brief."}), json!({"role": "user", "content": "List <think> files"})];
+        let t = tools.as_array().unwrap().clone();
+        // default: thinking at effort high; points = the effort + tools turn, the system prompt turn, the reply start
+        let p = prepare_chat(&s, req(json!({}))).unwrap();
+        let want = q.render(&msgs, Some(&t), &crate::qwen4::EncodeOpts { add_generation_prompt: true, ..Default::default() }).unwrap();
+        assert_eq!(p.prompt_ids, want.ids);
+        assert_eq!(p.snapshots, want.points);
+        assert_eq!(p.snapshots.len(), 3);
+        assert_eq!(*p.prompt_ids.last().unwrap(), q.tok.special_id("<think>").unwrap());
+        assert!(p.parser.as_ref().unwrap().thinking);
+        assert_eq!(p.effective["reasoning_effort"], "high");
+        // thinking off: `<think></think>` closes the generation prompt, the parser starts in content
+        let p = prepare_chat(&s, req(json!({"chat_template_kwargs": {"enable_thinking": false}}))).unwrap();
+        assert_eq!(p.prompt_ids[p.prompt_ids.len() - 2..], [q.tok.special_id("<think>").unwrap(), q.tok.special_id("</think>").unwrap()]);
+        assert!(!p.parser.as_ref().unwrap().thinking);
+        assert_eq!(p.effective["reasoning_effort"], "off");
+        // OpenAI effort names
+        let p = prepare_chat(&s, req(json!({"reasoning_effort": "medium"}))).unwrap();
+        assert_eq!(p.effective["reasoning_effort"], "high");
+        let p = prepare_chat(&s, req(json!({"reasoning_effort": "none"}))).unwrap();
+        assert_eq!(p.effective["reasoning_effort"], "off");
+        assert!(prepare_chat(&s, req(json!({"reasoning_effort": "bogus"}))).is_err());
+        // a named call: thinking off and the opener after `<think></think>`
+        let p = prepare_chat(&s, req(json!({"tool_choice": {"type": "function", "function": {"name": "bash"}}}))).unwrap();
+        let mut tail = q.proto_ids("<tool_call>\n");
+        tail.extend(q.data_ids("<function=bash>\n"));
+        assert!(p.prompt_ids.ends_with(&tail), "{:?}", &p.prompt_ids[p.prompt_ids.len() - 8..]);
+        assert_eq!(p.parser.as_ref().unwrap().forced, Some(ForcedCall::Named("bash".into())));
+        // streaming detokenization keeps the reasoning / call markers (special in Qwen4's vocabulary) for the parser
+        for m in ["<think>", "</think>", "<tool_call>", "</tool_call>"] {
+            let id = q.tok.special_id(m).unwrap();
+            assert_eq!(tok.token_bytes(id, true), Some(m.as_bytes()), "{m}");
+        }
+        assert_eq!(tok.token_bytes(q.tok.special_id("<|im_end|>").unwrap(), true), Some(&b""[..]));
     }
 
     #[test]
