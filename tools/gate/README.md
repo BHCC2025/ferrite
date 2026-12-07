@@ -84,6 +84,14 @@ no third-party text, nothing read from the repository, the same bytes on every m
 checks its digest; a changed generator stops the suite until `MANIFEST` and the references are renewed.
 `python3 gatelib/corpus.py --dump 8000 code KEY` prints a piece.
 
+The corpus is template text: a reply that simply continues it loops (one sentence over and over), and a drafter turns a
+looping reply into a speed several times the real one. So speed and streams cells never use a bare continuation: a
+long-prompt cell sends the document as background and then a real task (`prompts.bench_task`, the same tasks as the
+short cells), and its answer is written fresh. Every speed and streams cell also measures how much of each reply repeats
+itself (the share of its word 8-grams that repeat an earlier 8-gram of the same reply) and **fails** above 10%, whatever
+the cell expects: a speed on a looping reply is never reported. Real replies repeat 0-1%. The guard checks itself at
+every start.
+
 ## Profiles
 
 One JSON file per engine and hardware in `profiles/`. What belongs to one machine (the model folder, a reference-logits

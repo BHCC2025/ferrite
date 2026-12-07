@@ -173,6 +173,38 @@ def seeded(ctx, cell, srv):
     return all(not b for b in res.values()), s, {"differ": {str(c): b for c, b in res.items()}}
 
 
+# ------------------------------------------------------------------ degenerate replies
+
+# A speed measured on a reply that repeats itself is not a speed: drafting (copy drafts above all) accepts a repeating
+# reply almost whole. Every speed and streams cell measures the share of each reply's word 8-grams that repeat an
+# earlier 8-gram of the same reply, and fails above DEGEN_MAX whatever its expect says. Measured on Qwen4-35B (2026-12-07):
+# real replies to the speed prompts repeat 0-1% (short, 8K and 32K tasks, code and prose); the old bare-continuation
+# 8K / 32K prompts repeated 54-94% (prose) and up to 56% (code).
+DEGEN_MAX = 0.10
+
+
+def self_repeat(text, n=8):
+    ws = (text or "").split()
+    seen, rep = set(), 0
+    for i in range(len(ws) - n + 1):
+        g = tuple(ws[i:i + n])
+        rep += g in seen
+        seen.add(g)
+    return rep / max(1, len(ws) - n + 1)
+
+
+def degen_selfcheck():
+    """the guard itself, checked at every start: a looping reply trips it, an ordinary one does not"""
+    loop = "## The stone valley\n\n" + "The shepherd kept a list of every island that was lowered that winter. " * 20
+    fresh = ("Tea began in southwest China, where leaves were first chewed or boiled as medicine. Under the Tang "
+             "dynasty it became a daily drink, pressed into cakes and whisked into hot water; Lu Yu wrote the first "
+             "book about it. Monks carried it to Japan, Dutch and Portuguese ships brought it to Europe, and by the "
+             "eighteenth century it was taxed, smuggled and fought over across the British Empire.")
+    a, b = self_repeat(loop), self_repeat(fresh)
+    if not (a > DEGEN_MAX >= b):
+        raise SystemExit(f"degenerate-reply guard broken: looping text {a:.2f}, ordinary text {b:.2f}, limit {DEGEN_MAX}")
+
+
 # ------------------------------------------------------------------ streams: 1 / 2 / 4 / 8 at once
 
 def streams(ctx, cell, srv):
@@ -182,8 +214,8 @@ def streams(ctx, cell, srv):
         bodies = [(CHAT, dict(ctx.prof.req("thinking_off"), messages=PR.user(p), max_tokens=ntok, temperature=0)) for p in PR.BENCH_SHORT[kind]]
     else:
         n = int(cellk.rstrip("k")) * 1024
-        bodies = [(COMP, {"prompt": PR.bench_context(n, kind, i), "max_tokens": ntok, "temperature": 0}) for i in range(8)]
-    rows, single, mismatch = [], {}, 0
+        bodies = [(CHAT, dict(ctx.prof.req("thinking_off"), messages=PR.bench_task(n, kind, i), max_tokens=ntok, temperature=0)) for i in range(8)]
+    rows, single, mismatch, worst = [], {}, 0, 0.0
     # "warmup": false records the first request too (a fresh prompt: no warm-up run that would put it in the prompt cache)
     first = 1 if cell.get("warmup", True) else 0
     for conc in cell.get("conc", [1, 2, 4]):
@@ -197,6 +229,7 @@ def streams(ctx, cell, srv):
                 tok = sum(r["ct"] or 0 for r in rs)
                 for j, r in zip(g, rs):
                     k = key(r["text"])
+                    worst = max(worst, self_repeat(r["text"]))
                     if conc == 1 and run >= first:
                         single.setdefault(j, set()).add(k)
                     elif conc > 1 and j in single and k not in single[j]:
@@ -218,6 +251,11 @@ def streams(ctx, cell, srv):
     ok = mismatch == 0 and nondet == 0
     if not ok:
         s += f"; TEXT: {mismatch} streams differ from the same prompt alone, {nondet} prompts gave two texts alone"
+    s += f"; replies repeat at most {worst * 100:.0f}% of their 8-grams"
+    degenerate = worst > DEGEN_MAX
+    if degenerate:
+        s = f"DEGENERATE reply ({worst * 100:.0f}% of its 8-grams repeat, limit {DEGEN_MAX * 100:.0f}%): the speed is not valid; " + s
+        ok = False
     # save_as / compare_to: the replies alone (one text a prompt) against another cell's, e.g. drafting on against off
     texts = {j: sorted(v)[0] for j, v in single.items()}
     if cell.get("save_as"):
@@ -228,7 +266,7 @@ def streams(ctx, cell, srv):
         same = other is not None and not diff
         s += f"; replies equal to {cell['compare_to']}: {'all ' + str(len(texts)) if same else 'NO ' + ('(not run)' if other is None else str(diff))}"
         ok = ok and same
-    return ok, s, {"table": table, "rows": rows}
+    return ok, s, {"table": table, "rows": rows, "repeat_max": worst, "degenerate": degenerate}
 
 
 # ------------------------------------------------------------------ multi-turn chat at depth (prompt cache)
@@ -385,10 +423,12 @@ def speed_leg(ctx, cell, srv):
                 if base == "tool":
                     body["tools"] = TOOLS
             else:
-                body, path = {"prompt": PR.bench_context(int(ctxk.rstrip("k")) * 1024, kind, 0), "max_tokens": ntok, "temperature": 0}, COMP
-            ids, keys = [], set()
+                rq = "thinking_low" if kind.endswith("+think") else "thinking_off"
+                body, path = dict(ctx.prof.req(rq), messages=PR.bench_task(int(ctxk.rstrip("k")) * 1024, kind, 0), max_tokens=ntok, temperature=0), CHAT
+            ids, keys, worst = [], set(), 0.0
             for run in range(cell.get("runs", 3) + 1):
                 r = srv.client.stream(path, body)
+                worst = max(worst, self_repeat(r["text"]))
                 if run > 0:
                     ids.append((r["id"], r["dec"], r["pt"]))
                     keys.add(key(r["text"]))
@@ -397,5 +437,5 @@ def speed_leg(ctx, cell, srv):
                 d = done.get(i) or {}
                 pre = (d["prompt"] - d["cached"]) / d["first"] if d.get("first") else None
                 out.append({"ctx": ctxk, "kind": kind, "prompt": pt, "decode": d.get("tps"), "decode_client": dcl, "first": d.get("first"),
-                            "prefill": pre, "texts": len(keys)})
+                            "prefill": pre, "texts": len(keys), "repeat": worst})
     return out

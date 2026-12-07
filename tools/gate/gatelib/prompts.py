@@ -96,5 +96,16 @@ def pconv(i, turn, answers):
 
 
 def bench_context(tokens, kind, i):
-    """completion prompt of about `tokens` tokens that the answer continues; prompts i differ from their first token"""
+    """completion prompt of about `tokens` tokens that the answer continues; prompts i differ from their first token.
+    NOT for speed cells: the corpus is template text and its continuation repeats itself (90%+ of a reply's 8-grams on
+    the 8K prose prompt), which copy drafts turn into a meaningless speed. Speed cells use bench_task."""
     return context(tokens, kind, f"bench{tokens}-{i}")
+
+
+def bench_task(tokens, kind, i):
+    """chat messages for a long-prompt speed cell: a document of about `tokens` tokens (the text of
+    bench_context(tokens, kind, i)), then a real task whose answer is written fresh (BENCH_SHORT[kind][i % 8]); prompts
+    i differ from their first token"""
+    base = kind.split("+")[0]
+    return user("Background document (the task after it does not need it):\n\n" + context(tokens, base, f"bench{tokens}-{i}")
+                + "\n\nTask: " + BENCH_SHORT[base][i % len(BENCH_SHORT[base])])

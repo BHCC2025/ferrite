@@ -4,6 +4,29 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.2] - 2026-12-07
+
+### Fixed
+
+- **Withdrawn: the Qwen4-35B-A3B speeds on 8K prompts published with 0.12.0 and 0.12.1.** The test suite's long prompts
+  asked the model to continue generated text with no task, and the replies repeated one sentence over and over (up to
+  94% of a reply's 8-word sequences were repeats). Drafting accepts a repeating reply almost whole, so those figures
+  were not speeds: one request on an 8K prompt, 108.6 tok/s code / 141.7 prose; the MTP / DFlash2 / both 8K rows
+  (92.0 / 108.4 / 93.3 code, 143.2 / 141.4 / 131.9 prose); four requests on 8K prompts, 66.9 / 71.8 (0.12.0: 45.0 /
+  50.3). The first-token times and prompt-reading rates were not affected. Measured again on one DGX Spark with real
+  tasks after the document (`docs/qwen4.md`):
+  - one request, 8K prompt, DFlash2: 130.4 tok/s code, 51.7 prose (no drafting 36.6 / 36.5); MTP 71.0 / 46.8;
+  - four requests at once on 8K prompts, total with prompt reading: 72.0 tok/s code, 55.4 prose (0.12.0: 45.8 /
+    38.9), the last first token after 10.0 / 10.4 s (0.12.0: 19.6 / 19.0 s).
+- **Test suite (`tools/gate`):** the long-prompt speed and streams cells send the document followed by a real task
+  (`prompts.bench_task`, the same tasks as the short cells) instead of a bare continuation, and every speed and streams
+  cell fails when a reply repeats itself (more than 10% of its 8-word sequences repeat an earlier one), whatever the
+  cell expects. The check tests itself at every start.
+
+### Changed
+
+- Version 0.12.2.
+
 ## [0.12.1] - 2026-12-07
 
 ### Changed
@@ -11,7 +34,8 @@ available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1
 - **Qwen4-35B-A3B on one DGX Spark** (`tools/serve-q4.sh`), the same output tokens as 0.12.0:
   - A prompt that arrives while other requests are generating is read 1,024 rows a pass instead of 256
     (`Q4_PIECE_BUSY`). Four requests on 8K prompts: the last first token after about 10 s instead of 19 s, and 66.9
-    tok/s in total on code (was 45.0) and 71.8 on prose (was 50.3), prompt reading included. The requests already
+    tok/s in total on code (was 45.0) and 71.8 on prose (was 50.3), prompt reading included (these two speeds are
+    withdrawn: see 0.12.2). The requests already
     generating pause for about 0.4 s a pass while a long prompt is read (about 0.2 s before).
   - Decode kernels: programmatic dependent launch with an L2 weight prefetch (`Q4_PDL`, `Q4_PDL_PF`), the MoE tail
     in one launch for steps of up to 4 rows (`Q4F_MOE_TAIL`, `Q4F_MOE_TAIL_ROWS`) and DFlash2 draft candidates from

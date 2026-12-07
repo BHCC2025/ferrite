@@ -168,9 +168,16 @@ def run_speed(ctx, cell, servers):
                 tab.append(row)
     uns = sum(1 for t in tab if t.get("unsteady"))
     s = f"{len(tab)} cells x {len(set(order))} arm(s), {len(order)} legs a drafting mode"
+    worst = max([r.get("repeat", 0.0) for r in rows] or [0.0])
+    bad = sorted({f"{r['ctx']} {r['kind']}" for r in rows if r.get("repeat", 0.0) > A.DEGEN_MAX})
+    s += f"; replies repeat at most {worst * 100:.0f}% of their 8-grams"
     if uns:
         s += f"; in {uns} cells the two legs of one build differ by more than 10%: the machine was not steady, measure those again (--only, --param)"
-    return None, s, {"rows": rows, "table": tab, "arms": arms, "order": order}
+    if bad:
+        s = (f"DEGENERATE replies in {', '.join(bad)} (up to {worst * 100:.0f}% of 8-grams repeat, limit {A.DEGEN_MAX * 100:.0f}%): "
+             "these speeds are not valid; " + s)
+        return False, s, {"rows": rows, "table": tab, "arms": arms, "order": order, "repeat_max": worst, "degenerate": True}
+    return None, s, {"rows": rows, "table": tab, "arms": arms, "order": order, "repeat_max": worst, "degenerate": False}
 
 
 def refs_note(ctx, r):
@@ -248,6 +255,7 @@ def main():
     ok, dig = corpus.check()
     if not ok:
         sys.exit(f"the prompt corpus changed (digest {dig}): update corpus.MANIFEST and make new references")
+    A.degen_selfcheck()
     if a.list:
         tot, unknown, starts, last = 0, 0, 0, None
         est = lambda c: f"{c['est_s']:5d} s" if "est_s" in c else "      ?"
@@ -343,6 +351,8 @@ def main():
                     srv = servers.get(c["variant"])
                     ok, s, d = API[c["check"]](ctx, c, srv)
                 res = verdict(ok, exp)
+                if isinstance(d, dict) and d.get("degenerate"):
+                    res = "FAIL"  # a speed on a repeating reply is never a result, whatever the cell expects
             except Exception as e:
                 servers.stop()
                 ok, s, d, res = False, f"error: {type(e).__name__}: {e}"[:600], {}, "ERROR"
