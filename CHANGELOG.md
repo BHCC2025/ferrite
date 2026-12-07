@@ -4,6 +4,26 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-07
+
+### Added
+
+- **One-command install for Qwen4-35B-A3B** (`scripts/install-qwen4.sh`;
+  `curl -fsSL https://raw.githubusercontent.com/BHCC2025/ferrite/main/scripts/install-qwen4.sh | bash`): picks the
+  setup for the machine (one DGX Spark, two or more RTX PRO 4000 Blackwell cards, or one 16 GB RTX 50 card + CPU;
+  `--setup` overrides it), checks the GPU, memory, disk and port, builds only the Qwen4 engine from source (into
+  `target-q4/`, so a Qwen3.8-27B build in the same folder stays), downloads the checkpoint at its pinned revision,
+  starts the server (or a systemd user service with `--service`) and sends a test request. The DFlash2 drafter, whose
+  licence is unstated, is downloaded only when the user says yes or passes `--dflash2`. No `sudo`; a second run skips
+  finished steps. Tested end to end on one DGX Spark, three RTX PRO 4000 and one RTX 5060 Ti + CPU.
+- `scripts/ferritectl.sh`: Qwen4 targets `q4` (this machine's setup), `q4-spark`, `q4-cards`, `q4-16gb`.
+
+### Changed
+
+- `scripts/check-deps.sh --build --features LIST`: cuBLASLt is checked only when the 27B engine (`ferrite`) is built;
+  the Qwen4 engine (`q4`) does not link it.
+- Version 0.13.0.
+
 ## [0.12.3] - 2026-12-07
 
 ### Changed

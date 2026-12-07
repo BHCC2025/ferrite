@@ -4,7 +4,7 @@
 # an RDMA device.
 #
 #   scripts/check-deps.sh [--two-node] [--libs-only] [binary ...]
-#   scripts/check-deps.sh --build [--install]
+#   scripts/check-deps.sh --build [--install] [--features LIST]
 #
 # Binaries default to fe-server and ferrite in bin/ or target/release/ next to this script's folder. Exit status 1
 # when something required is missing; warnings do not fail. --libs-only checks the architecture and the linked
@@ -12,7 +12,8 @@
 # --build checks what building from source needs instead: rustup and a stable Rust (1.99 or newer) for the host
 # crates, the exact nightly the GPU kernels are built with (kernels/rust-toolchain.toml: its channel, components and
 # the nvptx64-nvidia-cuda target), a C linker (cc) and ptxas from the CUDA 13 toolkit. With --install it installs
-# the missing Rust toolchains through rustup.
+# the missing Rust toolchains through rustup. --features names the fe-server features to be built [ferrite]: the
+# 27B engine (ferrite) links cuBLASLt, so its library is checked only when the list has ferrite (q4: Qwen4 alone).
 # The kernel architecture is read from the binaries (sm_121a = GB10 / DGX Spark, sm_120a = RTX 50 cards); FE_KARCH
 # sets it for --build (default: sm_121a on aarch64, sm_120a on x86_64) and when no binary is there yet.
 # A clean machine needs a few system packages first (docs/quickstart.md, Clean machine); --build names the missing
@@ -28,9 +29,14 @@ two=0
 libs_only=0
 build=0
 install=0
+features=ferrite
 bins=()
+want_feat=0
 for a in "$@"; do
+  if [ $want_feat = 1 ]; then features=$a; want_feat=0; continue; fi
   case $a in
+    --features) want_feat=1 ;;
+    --features=*) features=${a#--features=} ;;
     --two-node) two=1 ;;
     --libs-only) libs_only=1 ;;
     --build) build=1 ;;
@@ -136,7 +142,9 @@ if [ $build = 1 ]; then
   fi
   # the CUDA engine (--features ferrite) links cuBLASLt (the measured GEMM baseline, NON-RUST.md); Flash-Next and
   # the Arc engine do not
-  if ls /usr/local/cuda/lib64/libcublasLt.so /usr/local/cuda/targets/*/lib/libcublasLt.so > /dev/null 2>&1 \
+  if ! printf ',%s,' "$features" | grep -q ',ferrite,'; then
+    ok "cuBLASLt not needed (features: $features)"
+  elif ls /usr/local/cuda/lib64/libcublasLt.so /usr/local/cuda/targets/*/lib/libcublasLt.so > /dev/null 2>&1 \
      || { ldconfig -p 2> /dev/null || true; } | grep 'libcublasLt\.so ' > /dev/null; then
     ok "libcublasLt (the 27B engine links it)"
   else

@@ -11,6 +11,30 @@ the routed experts stay NVFP4 (W4A4), everything else BF16, the PLE table FP8. N
 > 24 GB) and **one 16 GB card plus the CPU** (tested: an RTX 5060 Ti 16 GB with the routed experts that miss the card
 > computed on the CPU). Every setup serves a 128K-token context, has a prompt cache, and drafts losslessly.
 
+## Install with one command
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BHCC2025/ferrite/main/scripts/install-qwen4.sh | bash
+```
+
+From a fresh machine to a running server: it picks the setup for the machine (one DGX Spark; two or more RTX PRO 4000
+Blackwell cards; else one 16 GB RTX 50 card with an x86_64 CPU), checks the GPU, memory, disk and port, builds only the
+Qwen4 engine from the latest release (into `~/ferrite`, `FERRITE_HOME`; rustup and the pinned toolchains first; several
+minutes the first time; Ferrite ships no prebuilt binaries), downloads the checkpoint at its pinned revision into
+`/var/tmp/models` (`FERRITE_MODELS`, about 47 GB), starts the server on port 8000 and sends it a test request. It needs
+no `sudo` (a missing system package is named with its `apt` command) and can be run again: finished steps are skipped.
+
+- **The DFlash2 drafter** (below) is downloaded only if you say yes when it asks, or with `--dflash2`, because its
+  licence is unstated: read its model card first. Without it the DGX Spark and the cards draft with the model's MTP
+  block, and one 16 GB card serves without drafting (about half the speed).
+- `--setup spark|cards|16gb` picks another setup, `--mode 2x64k|4x32k` another layout on one 16 GB card,
+  `--service` runs it as a systemd user service (`ferrite-qwen4`) instead of in the background, `--no-serve` stops
+  after the download, `--version V` pins a release; `scripts/install-qwen4.sh --help` lists them all.
+- Stop it with `~/ferrite/scripts/ferritectl.sh stop`; the log is `~/ferrite/logs/server-8000.log`. It listens on every
+  interface with no API key (`FERRITE_HOST=127.0.0.1` keeps it on the machine).
+
+The sections below are the same steps by hand.
+
 ## Which setup
 
 | Setup | Launcher | Context and requests | Code / prose, 1 request (tok/s) | Measured on |

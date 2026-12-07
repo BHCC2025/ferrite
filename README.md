@@ -207,11 +207,15 @@ again (finished steps are skipped):
 curl -fsSL https://raw.githubusercontent.com/BHCC2025/ferrite/main/scripts/install.sh | bash
 ```
 
-It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.12.3` pins one; a few minutes
+It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.13.0` pins one; a few minutes
 the first time: rustup, the pinned toolchains, `cargo build`) and puts the models into
 `/var/tmp/models` (`FERRITE_MODELS`). It starts the server in the background (log `~/ferrite/logs/server-8000.log`;
 stop it with `~/ferrite/scripts/ferritectl.sh stop`) and sends it a test request. `--no-serve` stops after the
 models. Run again over an older release, the same command upgrades it. Ferrite ships no prebuilt binaries.
+
+**Qwen4-35B-A3B** has its own one-command installer for all three of its setups (one DGX Spark, several RTX PRO 4000
+cards, one 16 GB card + CPU): `curl -fsSL https://raw.githubusercontent.com/BHCC2025/ferrite/main/scripts/install-qwen4.sh | bash`
+([docs/qwen4.md](docs/qwen4.md#install-with-one-command)).
 
 > **Install with your AI agent.** Paste this into your coding agent on the Spark:
 >
