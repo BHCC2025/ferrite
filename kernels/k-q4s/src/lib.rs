@@ -82,6 +82,8 @@ pub unsafe extern "ptx-kernel" fn q4_gemv_h(y: *mut f32, x: *const f32, w: *cons
 /// Groups of d contiguous floats; grid = groups, block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4_rmsnorm(y: *mut f32, x: *const f32, w: *const f32, d: u32, ngw: u32, eps: f32, rb: u32) {
+    // PDL: the next kernel may start (it waits for this one in kcommon::pdl_wait)
+    kcommon::pdl_trigger();
     let red: Shared<f32> = kcommon::static_shared!(rn_red, f32, 128);
     let g = bid_x() as usize;
     let xb = g * d as usize;
@@ -209,6 +211,8 @@ pub unsafe extern "ptx-kernel" fn q4_res_f32(dst: *mut f32, src: *const f32, n: 
 /// In-place round to bf16 (values stay f32). grid = ceil(n/256), block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4_round_bf16(x: *mut f32, n: u32) {
+    // PDL: the next kernel may start (it waits for this one in kcommon::pdl_wait)
+    kcommon::pdl_trigger();
     let i = bid_x() * 256 + tid_x();
     if i < n {
         *x.add(i as usize) = bf16::round(*x.add(i as usize));
@@ -316,6 +320,8 @@ fn conv_act(y: f32, bf: u32) -> f32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4_gdn_conv(out: *mut f32, x: *const f32, ldx: u32, w: *const f32, state: *mut f32,
     rows: u32, ch: u32, ro: u32, bf: u32) {
+    // PDL: the next kernel may start (it waits for this one in kcommon::pdl_wait)
+    kcommon::pdl_trigger();
     let c = bid_x() * 256 + tid_x();
     if c >= ch {
         return;
@@ -395,6 +401,8 @@ pub unsafe extern "ptx-kernel" fn q4_gdn_conv_adv(state: *mut f32, x: *const f32
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4_gdn_rec(o: *mut f32, conv: *const f32, ab: *const f32, ldab: u32, dt_bias: *const f32,
     ssm_a: *const f32, state: *mut f32, rows: u32, nkh: u32, nvh: u32, eps: f32, ro: u32, bf: u32) {
+    // PDL: the next kernel may start (it waits for this one in kcommon::pdl_wait)
+    kcommon::pdl_trigger();
     let qs: Shared<f32> = kcommon::static_shared!(gr_q, f32, 512);
     let ks: Shared<f32> = kcommon::static_shared!(gr_k, f32, 512);
     let red: Shared<f32> = kcommon::static_shared!(gr_red, f32, 16);
@@ -475,6 +483,8 @@ pub unsafe extern "ptx-kernel" fn q4_gdn_rec(o: *mut f32, conv: *const f32, ab: 
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4_gdn_gnorm(y: *mut f32, o: *const f32, z: *const f32, ldz: u32, w: *const f32, nvh: u32,
     eps: f32, bf: u32) {
+    // PDL: the next kernel may start (it waits for this one in kcommon::pdl_wait)
+    kcommon::pdl_trigger();
     let r = bid_x();
     let h = bid_y() * 8 + warp_id();
     if h >= nvh {
@@ -520,6 +530,8 @@ pub unsafe fn page_cell(pt: *const u32, psh: u32, c: u32) -> u32 {
 pub unsafe extern "ptx-kernel" fn q4_attn_prep(qo: *mut f32, kc: *mut u16, vc: *mut u16, qf: *const f32, ldq: u32,
     qstride: u32, kx: *const f32, vx: *const f32, ldkv: u32, qnw: *const f32, knw: *const f32, cs: *const f32,
     sn: *const f32, nq: u32, nkv: u32, nrot: u32, pos0: u32, eps: f32, pt: *const u32, psh: u32, bf: u32) {
+    // PDL: the next kernel may start (it waits for this one in kcommon::pdl_wait)
+    kcommon::pdl_trigger();
     let red: Shared<f32> = kcommon::static_shared!(ap_red, f32, 128);
     // bf != 0: the reference points (projections already bf16): norm out bf16, cos / sin bf16, rope op by op in bf16
     let b = bf != 0;
@@ -793,6 +805,8 @@ pub unsafe extern "ptx-kernel" fn q4_ple_gather(out: *mut f32, table: *const u8,
 /// dst[r][0..cols] = src[r][0..cols] (row strides ldd / lds floats); grid = (ceil(cols / 256), rows), block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4_copy2d(dst: *mut f32, ldd: u32, src: *const f32, lds: u32, cols: u32) {
+    // PDL: the next kernel may start (it waits for this one in kcommon::pdl_wait)
+    kcommon::pdl_trigger();
     let r = bid_y();
     let c = bid_x() * 256 + tid_x();
     if c < cols {
@@ -992,6 +1006,8 @@ pub unsafe extern "ptx-kernel" fn q4_qsa_select(sel: *mut u32, seln: *mut u32, s
 /// Row argmax (first index among equal maxima, as the host scan): ids[r] = argmax_j x[r][j]. grid = rows, block 1024.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4_argmax(ids: *mut u32, x: *const f32, n: u32) {
+    // PDL: the next kernel may start (it waits for this one in kcommon::pdl_wait)
+    kcommon::pdl_trigger();
     let sv: Shared<f32> = kcommon::static_shared!(am_v, f32, 128);
     let si: Shared<u32> = kcommon::static_shared!(am_i, u32, 128);
     let r = bid_x();
@@ -1050,6 +1066,8 @@ pub unsafe extern "ptx-kernel" fn q4_argmax(ids: *mut u32, x: *const f32, n: u32
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4_idx_key_b(out: *mut u16, raw: *const f32, w: *const f32, cs: *const f32, sn: *const f32,
     b0: u32, kp: u32, nrot: u32, rs: u32, eps: f32, rg: u32, bf: u32) {
+    // PDL: the next kernel may start (it waits for this one in kcommon::pdl_wait)
+    kcommon::pdl_trigger();
     let red: Shared<f32> = kcommon::static_shared!(ik_red, f32, 128);
     let ys: Shared<f32> = kcommon::static_shared!(ik_y, f32, 1024);
     let j = bid_x();

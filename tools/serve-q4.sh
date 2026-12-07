@@ -27,12 +27,12 @@
 #   Q4_DRAFT_ADAPT    1 | 0: a request drafts its recent acceptance + 2 (up to Q4_DRAFTS) [1]
 #   Q4_VERIFY_ROWS    rows a step verifies over all lanes, 0 = no cap [16]
 #   Q4_DRAFT_VOCAB    MTP drafts score the first N tokens of the lm_head only (the verify keeps the full vocabulary) [32768]
-#   Q4_DFLASH_VOCAB   DFlash2 draft candidates from the first N tokens of the lm_head (the verify keeps all) [all]
+#   Q4_DFLASH_VOCAB   DFlash2 draft candidates from the first N tokens of the lm_head (the verify keeps all; 248320 = all) [131072]
 #   Q4_DFLASH_DIR     the DFlash2 drafter (RadixArk/Qwen4-35B-A3B-Dflash2) [the checkpoint folder's name with -Dflash2 for
 #                     -NVFP4, beside it]
 #   Q4_CACHE          1 | 0: prompt cache (snapshots at the end of the system prompt and at every reply start) [1]
 #   Q4_PIECE          prompt rows a pass while no lane decodes, at most 4096 [4096]
-#   Q4_PIECE_BUSY     prompt rows a pass beside decoding lanes [256]
+#   Q4_PIECE_BUSY     prompt rows a pass beside decoding lanes [1024]
 #   Q4_COPY           1 | 0: copy drafts (rows repeating an earlier stretch of prompt or reply) in place of MTP drafts when the match is
 #                     Q4_COPY_MIN tokens or longer [1, 12]
 #   Q4_PARK_GB        park pool: conversations a lane gives up keep their K/V here and resume on any lane [16; 0 = off;

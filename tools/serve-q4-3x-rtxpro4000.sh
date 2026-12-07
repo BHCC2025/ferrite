@@ -88,6 +88,11 @@ export Q4_ASYNC_UP=${Q4_ASYNC_UP:-0} Q4_SCORE_ROWS=${Q4_SCORE_ROWS:-65536}
 # 0.12.0 release settings: the drafter-step graph, the one-launch drafter q / k / v, the two-pass argmax and the e4m3
 # draft layers are not used on this machine yet (each can be turned on from the environment)
 export Q4_ARGMAX2=${Q4_ARGMAX2:-0} Q4_DFLASH_GRAPH=${Q4_DFLASH_GRAPH:-0} Q4_DFLASH_QKV=${Q4_DFLASH_QKV:-0} Q4_DFLASH_F8L=${Q4_DFLASH_F8L:-0}
+# 0.12.0 release settings: programmatic dependent launch, the one-launch MoE tail and the 131072-token DFlash2 draft vocabulary are not
+# used on this machine yet
+export Q4_PDL=${Q4_PDL:-0} Q4_DFLASH_VOCAB=${Q4_DFLASH_VOCAB:-248320} Q4F_MOE_TAIL=${Q4F_MOE_TAIL:-0}
+# 0.12.1: the 1024-row prompt piece beside decoding lanes is measured on the DGX Spark only; this machine keeps 256
+export Q4_PIECE_BUSY=${Q4_PIECE_BUSY:-256}
 case ${Q4_CACHE:-1} in 0|1) export Q4_CACHE=${Q4_CACHE:-1} ;; *) die "Q4_CACHE is 1 or 0, not '$Q4_CACHE'" ;; esac
 [ -z "${Q4_DRAFTS:-}" ] || fl_int Q4_DRAFTS "$Q4_DRAFTS" 1 7
 

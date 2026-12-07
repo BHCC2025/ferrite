@@ -115,6 +115,9 @@ fn match_any(mask: u32, v: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_qsa_topk(sel: *mut u32, nsel: *mut i32, score: *const f32, ld: u32, pos0: u32,
     kp: u32, top: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let hist: Shared<u32> = static_shared!(q4f_tk_hist, u32, 2048 * 4);
     let ctl: Shared<u32> = static_shared!(q4f_tk_ctl, u32, 4 * 4);
     let wsum: Shared<u32> = static_shared!(q4f_tk_wsum, u32, 32 * 4);
@@ -257,6 +260,9 @@ pub unsafe fn page_cell(pt: *const u32, psh: u32, c: u32) -> u32 {
 pub unsafe extern "ptx-kernel" fn q4f_attn(out: *mut f32, q: *const f32, kc: *const u16, vc: *const u16, gate: *const f32,
     ldg: u32, gstride: u32, nq: u32, nkv: u32, pos0: u32, scale: f32, sel: *const u32, nsel: *const i32, ldsel: u32,
     kp: u32, chunk: u32, part: *mut f32, pt: *const u32, psh: u32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let sm: Shared<f32> = static_shared!(q4f_at_m, f32, 64 * 4);
     let sl: Shared<f32> = static_shared!(q4f_at_l, f32, 64 * 4);
     let sacc: Shared<f32> = static_shared!(q4f_at_acc, f32, 8 * 4 * 256 * 4);
@@ -444,6 +450,9 @@ pub unsafe extern "ptx-kernel" fn q4f_attn(out: *mut f32, q: *const f32, kc: *co
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_attn_merge(out: *mut f32, gate: *const f32, ldg: u32, gstride: u32, nq: u32,
     nkv: u32, pos0: u32, nsel: *const i32, kp: u32, chunk: u32, zmax: u32, part: *const f32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let r = bid_x();
     let qh = bid_y();
     let t = tid_x();
@@ -499,6 +508,9 @@ pub const IDX_GPW: u32 = 4;
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_idx_score(score: *mut f32, q: *const f32, keys: *const u8, kbf: u32, nh: u32,
     pos0: u32, kp: u32, ld: u32, scale: f32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let r = bid_x();
     let l = lane();
     let b0 = (bid_y() * 8 + warp_id()) * IDX_GPW;
@@ -644,6 +656,9 @@ fn split3p(a: f32, b: f32) -> [u32; 3] {
 pub unsafe extern "ptx-kernel" fn q4f_attn_ptc(out: *mut f32, q: *const f32, kc: *const u16, vc: *const u16,
     gate: *const f32, ldg: u32, gstride: u32, nq: u32, nkv: u32, pos0: u32, rows: u32, scale: f32, sel: *const u32,
     nsel: *const i32, ldsel: u32, kp: u32, pt: *const u32, psh: u32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let sm: Shared<u8> = kcommon::smem::dyn_base();
     let bm: Shared<u32> = sm.byte_add(PT_BM).cast();
     let r0 = bid_x() * 8;
@@ -860,6 +875,9 @@ pub const ISR_ROWS: u32 = 16;
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_idx_score_rows(score: *mut f32, q: *const f32, keys: *const u16, nh: u32,
     pos0: u32, kp: u32, ld: u32, rows: u32, scale: f32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let qs: Shared<f32> = static_shared!(q4f_isr_q, f32, ISR_ROWS * 4 * 128 * 4);
     let t = tid_x();
     let b = bid_x() * 128 + t;
@@ -959,6 +977,9 @@ unsafe fn as_unit(u: u32, dense: bool, srow: *const u32, ns: u32, tail0: u32, p:
 pub unsafe extern "ptx-kernel" fn q4f_attn_sel(out: *mut f32, q: *const f32, kc: *const u16, vc: *const u16,
     gate: *const f32, ldg: u32, gstride: u32, nq: u32, nkv: u32, pos0: u32, _rows: u32, scale: f32, sel: *const u32,
     nsel: *const i32, ldsel: u32, _kp: u32, pt: *const u32, psh: u32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let sm: Shared<u8> = kcommon::smem::dyn_base();
     let sp: Shared<f32> = sm.byte_add(AS_SP).cast();
     let pw: Shared<f32> = sm.byte_add(AS_PW).cast();
@@ -1140,6 +1161,9 @@ pub const AS1_SMEM: u32 = AS1_AL + 16 * 4;
 pub unsafe extern "ptx-kernel" fn q4f_attn_sel1(out: *mut f32, q: *const f32, kc: *const u16, vc: *const u16,
     gate: *const f32, ldg: u32, gstride: u32, nq: u32, nkv: u32, pos0: u32, _rows: u32, scale: f32, sel: *const u32,
     nsel: *const i32, ldsel: u32, _kp: u32, pt: *const u32, psh: u32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let sm: Shared<u8> = kcommon::smem::dyn_base();
     let sp: Shared<f32> = sm.byte_add(AS1_SP).cast();
     let pw: Shared<f32> = sm.byte_add(AS1_PW).cast();

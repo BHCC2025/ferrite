@@ -12,6 +12,9 @@ use kcommon::*;
 /// Groups of d contiguous floats; grid = groups, block 256. Bit-identical to fe-q4's q4_rmsnorm.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_rmsnorm(y: *mut f32, x: *const f32, w: *const f32, d: u32, ngw: u32, eps: f32, rb: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let red: Shared<f32> = static_shared!(q4f_rn_red, f32, 128);
     let g = bid_x() as usize;
     let xr = x.add(g * d as usize);
@@ -81,6 +84,9 @@ pub fn reduce32(v: &mut [f32; 32]) -> f32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_upmix(mixed: *mut f32, ldm: u32, lo: *const f32, ldl: u32, wup: *const u16,
     xn: *const f32, d: u32, rows: u32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let i = bid_x() * 8 + warp_id();
     let l = lane();
     let r0 = bid_y() * 8;
@@ -173,15 +179,58 @@ unsafe fn ld_cg(p: *const f32) -> f32 {
 pub unsafe extern "ptx-kernel" fn q4f_hc_front(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj: u32, xn: *mut f32,
     res: *const f32, norm: *const f32, down: *const u16, inject: *const u16, ninj: u32, rows: u32, eps: f32, rb: u32,
     mode: u32, scale: f32, cb: u32, part: *mut f32, cnt: *mut u32, rpb: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     if rb & 1 != 0 {
-        hc_front::<true>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
+        hc_front::<true, false, false>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
     } else {
-        hc_front::<false>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
+        hc_front::<false, false, false>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
+    }
+}
+
+/// q4f_hc_front for PDL launches with the first column's weights read before the wait (Q4_PDL_HC): same bits.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_hc_front_e(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj: u32, xn: *mut f32,
+    res: *const f32, norm: *const f32, down: *const u16, inject: *const u16, ninj: u32, rows: u32, eps: f32, rb: u32,
+    mode: u32, scale: f32, cb: u32, part: *mut f32, cnt: *mut u32, rpb: u32) {
+    if rb & 1 != 0 {
+        hc_front::<true, true, false>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
+    } else {
+        hc_front::<false, true, false>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
+    }
+}
+
+/// q4f_hc_front with every weight column of a warp (cb <= 24: at most 3) read at the top, before the norm, instead
+/// of one column ahead (Q4F_HC_DEEP): same bits.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_hc_front_d(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj: u32, xn: *mut f32,
+    res: *const f32, norm: *const f32, down: *const u16, inject: *const u16, ninj: u32, rows: u32, eps: f32, rb: u32,
+    mode: u32, scale: f32, cb: u32, part: *mut f32, cnt: *mut u32, rpb: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
+    if rb & 1 != 0 {
+        hc_front::<true, false, true>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
+    } else {
+        hc_front::<false, false, true>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
+    }
+}
+
+/// q4f_hc_front_d for PDL launches: all of a warp's weight columns read before the wait (Q4F_HC_DEEP + Q4_PDL_HC).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_hc_front_de(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj: u32, xn: *mut f32,
+    res: *const f32, norm: *const f32, down: *const u16, inject: *const u16, ninj: u32, rows: u32, eps: f32, rb: u32,
+    mode: u32, scale: f32, cb: u32, part: *mut f32, cnt: *mut u32, rpb: u32) {
+    if rb & 1 != 0 {
+        hc_front::<true, true, true>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
+    } else {
+        hc_front::<false, true, true>(lo, ldlo, inj, ldinj, xn, res, norm, down, inject, ninj, rows, eps, rb, mode, scale, cb, part, cnt, rpb);
     }
 }
 
 #[inline(always)]
-unsafe fn hc_front<const BX: bool>(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj: u32, xn: *mut f32,
+unsafe fn hc_front<const BX: bool, const EARLY: bool, const DEEP: bool>(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj: u32, xn: *mut f32,
     res: *const f32, norm: *const f32, down: *const u16, inject: *const u16, ninj: u32, rows: u32, eps: f32, rb: u32,
     mode: u32, scale: f32, cb: u32, part: *mut f32, cnt: *mut u32, rpb: u32) {
     const D: u32 = 2048;
@@ -209,13 +258,20 @@ unsafe fn hc_front<const BX: bool>(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj
         let w = if col < NLR { down.add(col as usize * K as usize) } else { inject.add((col - NLR) as usize * K as usize) };
         w.add((p * 1024) as usize) as *const u32
     };
-    // the first column's weights in flight during the norm
-    let mut nw = [[0u32; 4]; 4];
-    if c0 + wid < c1 {
-        let w = wrow(c0 + wid);
-        kcommon::unroll!(j in 4 => {
-            nw[j] = ldg_stream_v4(w.add((l as usize + 32 * j) * 4));
-        });
+    // the first column's weights (DEEP: all of the warp's columns, cb <= 24) in flight during the norm
+    let mut nw = [[[0u32; 4]; 4]; 3];
+    kcommon::unroll!(ci in 3 => {
+        if (ci == 0 || DEEP) && c0 + wid + 8 * (ci as u32) < c1 {
+            let w = wrow(c0 + wid + 8 * (ci as u32));
+            kcommon::unroll!(j in 4 => {
+                nw[ci][j] = ldg_stream_v4(w.add((l as usize + 32 * j) * 4));
+            });
+        }
+    });
+    if EARLY {
+        // PDL: only the weight loads above (kcommon::pdl_wait)
+        kcommon::pdl_wait();
+        kcommon::pdl_trigger();
     }
     // 1. inv of (row, stream s): one warp a row, q4f_rmsnorm's sum order
     let mut r = wid;
@@ -271,18 +327,7 @@ unsafe fn hc_front<const BX: bool>(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj
     // 3. warp partials of the block columns
     let xs4: Shared<[u32; 4]> = xs.cast();
     let pb = part.add(((by * n) as usize) * 8 * 16);
-    let mut col = c0 + wid;
-    while col < c1 {
-        let mut wv = [[0.0f32; 8]; 4];
-        kcommon::unroll!(j in 4 => {
-            wv[j] = bf16::unpack8(nw[j]);
-        });
-        if col + 8 < c1 {
-            let w = wrow(col + 8);
-            kcommon::unroll!(j in 4 => {
-                nw[j] = ldg_stream_v4(w.add((l as usize + 32 * j) * 4));
-            });
-        }
+    let colwork = |col: u32, wv: &[[f32; 8]; 4]| {
         let mut acc = [0.0f32; 16];
         kcommon::unroll!(j in 4 => {
             let ch = l + 32 * j as u32;
@@ -317,7 +362,34 @@ unsafe fn hc_front<const BX: bool>(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj
                 }
             });
         }
-        col += 8;
+    };
+    if DEEP {
+        kcommon::unroll!(ci in 3 => {
+            let col = c0 + wid + 8 * (ci as u32);
+            if col < c1 {
+                let mut wv = [[0.0f32; 8]; 4];
+                kcommon::unroll!(j in 4 => {
+                    wv[j] = bf16::unpack8(nw[ci][j]);
+                });
+                colwork(col, &wv);
+            }
+        });
+    } else {
+        let mut col = c0 + wid;
+        while col < c1 {
+            let mut wv = [[0.0f32; 8]; 4];
+            kcommon::unroll!(j in 4 => {
+                wv[j] = bf16::unpack8(nw[0][j]);
+            });
+            if col + 8 < c1 {
+                let w = wrow(col + 8);
+                kcommon::unroll!(j in 4 => {
+                    nw[0][j] = ldg_stream_v4(w.add((l as usize + 32 * j) * 4));
+                });
+            }
+            colwork(col, &wv);
+            col += 8;
+        }
     }
     // 4. the last block of the column group: partials in part order + the epilogue
     core::arch::asm!("membar.gl;", options(nostack));
@@ -359,12 +431,34 @@ unsafe fn hc_front<const BX: bool>(lo: *mut f32, ldlo: u32, inj: *mut f32, ldinj
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_upmix16(mixed: *mut f32, ldm: u32, lo: *const f32, ldl: u32, wup: *const u16,
     xn: *const f32, d: u32, rows: u32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
+    upmix16_body(mixed, ldm, lo, ldl, wup, xn, d, rows, fl, false);
+}
+
+/// q4f_upmix16 for PDL launches with the weights read before the wait (Q4_PDL_HC): same bits.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_upmix16_e(mixed: *mut f32, ldm: u32, lo: *const f32, ldl: u32, wup: *const u16,
+    xn: *const f32, d: u32, rows: u32, fl: u32) {
+    upmix16_body(mixed, ldm, lo, ldl, wup, xn, d, rows, fl, true);
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn upmix16_body(mixed: *mut f32, ldm: u32, lo: *const f32, ldl: u32, wup: *const u16, xn: *const f32, d: u32, rows: u32,
+    fl: u32, early: bool) {
     let i = bid_x() * 8 + warp_id();
     let l = lane();
     let mut w = [[0.0f32; 8]; 4];
     kcommon::unroll!(s in 4 => {
         w[s] = bf16::unpack8(ldg_stream_v4(wup.add((s * d as usize + i as usize) * 256 + l as usize * 8) as *const u32));
     });
+    if early {
+        // PDL: only the weight loads above (kcommon::pdl_wait)
+        kcommon::pdl_wait();
+        kcommon::pdl_trigger();
+    }
     kcommon::unroll!(h in 2 => {
         let r0 = bid_y() * 16 + h as u32 * 8;
         if r0 < rows {

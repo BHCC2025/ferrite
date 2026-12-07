@@ -180,7 +180,7 @@ impl Experts {
         let h_gs_gu: Vec<f32> = ones.iter().flat_map(|o| [o.gs[0], o.gs[1]]).collect();
         let h_gs_dn: Vec<f32> = ones.iter().map(|o| o.gs[2]).collect();
         // gate and up share one activation quant: the larger input_scale (fe-fp4 / vLLM / SGLang w13 convention);
-        // Q4_EXPERT_INSCALE=gate|up|max picks (for oracle comparisons)
+        // Q4_EXPERT_INSCALE=gate|up|max picks (for reference comparisons)
         let mode = std::env::var("Q4_EXPERT_INSCALE").unwrap_or_else(|_| "max".into());
         let h_in_gu: Vec<f32> = ones.iter().map(|o| match mode.as_str() {
             "gate" => o.ins[0],
@@ -359,7 +359,7 @@ impl PleTable {
             ensure!(off == rows * dd, "PLE table size");
             (buf, None)
         };
-        // the reference (SGLang, the oracle) keeps it as a bf16 buffer: round the fp32 checkpoint value
+        // the reference implementation keeps it as a bf16 buffer: round the fp32 checkpoint value
         let scale = bf16_to_f32(fe_fp4::format::f32_to_bf16(ck.scalar(&format!("{pre}.weight_scale"))?));
         Ok(PleTable { buf, host, rows, dd, scale })
     }

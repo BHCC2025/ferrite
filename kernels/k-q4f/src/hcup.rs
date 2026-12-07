@@ -50,6 +50,9 @@ fn rbf(v: f32, on: bool) -> f32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_hc_upmix(mixed: *mut f32, ldm: u32, lo_b: *const u16, wup: *const u16, m: u32, k: u32,
     d: u32, res: *const f32, inv: *const f32, w: *const f32, flags: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let smem: Shared<u8> = dyn_base();
     let wid = warp_id();
     let l = lane();
@@ -186,6 +189,9 @@ unsafe fn load_rows(dst: Shared<u8>, src: *const u16, ld: u32, row0: u32, nrows:
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_hc_down(lo: *mut f32, ldlo: u32, inj: *mut f32, ldi: u32, ninj: u32, xb: *const u16,
     wdown: *const u16, winj: *const u16, m: u32, k: u32, scale: f32, flags: u32, lob: *mut u16, ldlob: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let smem: Shared<u8> = dyn_base();
     let cb = bid_x();
     if cb == 2 && winj.is_null() {

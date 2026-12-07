@@ -837,6 +837,12 @@ impl_args!(T0 0, T1 1, T2 2, T3 3, T4 4, T5 5, T6 6, T7 7, T8 8, T9 9, T10 10, T
 
 pub struct Stream {
     s: CUstream,
+    /// the last operation enqueued on this stream was a kernel launch: only then does launch_pdl use programmatic
+    /// dependent launch (after an event wait, a copy, a memset, a stream-memory op, a graph launch or a capture
+    /// start the previous work is not a same-stream kernel, so the launch is an ordinary one)
+    after_kernel: std::sync::atomic::AtomicBool,
+    /// launch_pdl calls that ran as ordinary launches for that reason
+    pdl_plain: std::sync::atomic::AtomicU64,
 }
 unsafe impl Send for Stream {}
 unsafe impl Sync for Stream {}
@@ -846,7 +852,7 @@ impl Stream {
     pub fn new() -> Result<Stream> {
         let mut s = std::ptr::null_mut();
         cu!(cuStreamCreate(&mut s, CU_STREAM_NON_BLOCKING))?;
-        Ok(Stream { s })
+        Ok(Stream { s, after_kernel: false.into(), pdl_plain: 0.into() })
     }
     /// A non-blocking stream with the context's highest priority (its blocks are scheduled ahead of other streams' waiting blocks).
     pub fn new_high() -> Result<Stream> {
@@ -854,9 +860,12 @@ impl Stream {
         cu!(cuCtxGetStreamPriorityRange(&mut least, &mut greatest))?;
         let mut s = std::ptr::null_mut();
         cu!(cuStreamCreateWithPriority(&mut s, CU_STREAM_NON_BLOCKING, greatest))?;
-        Ok(Stream { s })
+        Ok(Stream { s, after_kernel: false.into(), pdl_plain: 0.into() })
     }
+    /// The CUstream for code outside fe-cuda (cublasLt, NCCL, ...). Whatever it enqueues is unknown here, so the
+    /// next launch_pdl runs as an ordinary launch.
     pub fn raw(&self) -> CUstream {
+        self.kernel_mark(false);
         self.s
     }
     pub fn sync(&self) -> Result<()> {
@@ -904,56 +913,99 @@ impl Stream {
         let r = args.with_ptrs(|p| unsafe {
             cuLaunchKernel(f.f, g.x, g.y, g.z, b.x, b.y, b.z, smem, self.s, p, std::ptr::null_mut())
         });
+        self.kernel_mark(true);
         check(r, "cuLaunchKernel").map_err(|e| {
             eprintln!("fe-cuda: launch of `{}` grid {g:?} block {b:?} smem {smem} failed", f.name);
+            e
+        })
+    }
+    fn kernel_mark(&self, k: bool) {
+        self.after_kernel.store(k, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// launch_pdl calls that ran as ordinary launches (the previous operation on the stream was not a kernel)
+    pub fn pdl_plain(&self) -> u64 {
+        self.pdl_plain.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// As [`Stream::launch`], with programmatic dependent launch: the grid may start while the previous kernel in
+    /// the stream drains (once that kernel's blocks have all run `griddepcontrol.launch_dependents` or exited).
+    /// The kernel MUST run `griddepcontrol.wait` (kcommon::pdl_wait) before it reads anything the previous kernels
+    /// wrote or writes anything they read.
+    /// # Safety
+    /// As [`Stream::launch`], plus the rule above.
+    pub unsafe fn launch_pdl<A: KernelArgs>(&self, f: &Function, grid: impl Into<Dim3>, block: impl Into<Dim3>, smem: u32,
+        args: A) -> Result<()> {
+        if !self.after_kernel.load(std::sync::atomic::Ordering::Relaxed) {
+            self.pdl_plain.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return unsafe { self.launch(f, grid, block, smem, args) };
+        }
+        let (g, b) = (grid.into(), block.into());
+        let mut at = CUlaunchAttribute { id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION, pad: [0; 4], value: [0; 8] };
+        at.value[0] = 1;
+        let cfg = CUlaunchConfig { gx: g.x, gy: g.y, gz: g.z, bx: b.x, by: b.y, bz: b.z, smem, stream: self.s,
+            attrs: &mut at, n: 1 };
+        let r = args.with_ptrs(|p| unsafe { cuLaunchKernelEx(&cfg, f.f, p, std::ptr::null_mut()) });
+        self.kernel_mark(true);
+        check(r, "cuLaunchKernelEx").map_err(|e| {
+            eprintln!("fe-cuda: PDL launch of `{}` grid {g:?} block {b:?} smem {smem} failed", f.name);
             e
         })
     }
     /// # Safety
     /// `src` must stay alive and unmodified until the copy completes (use pinned memory for true async).
     pub unsafe fn memcpy_htod<T: Copy>(&self, dst: DevPtr, src: &[T]) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuMemcpyHtoDAsync_v2(dst.0, src.as_ptr() as *const c_void, std::mem::size_of_val(src), self.s))
     }
     /// # Safety
     /// `dst` must stay alive until the copy completes.
     pub unsafe fn memcpy_dtoh<T: Copy>(&self, dst: &mut [T], src: DevPtr) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuMemcpyDtoHAsync_v2(dst.as_mut_ptr() as *mut c_void, src.0, std::mem::size_of_val(dst), self.s))
     }
     pub fn memcpy_dtod(&self, dst: DevPtr, src: DevPtr, bytes: usize) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuMemcpyDtoDAsync_v2(dst.0, src.0, bytes, self.s))
     }
     /// Copy between any two unified addresses (device memory of any card, mapped pinned host memory), ordered on
     /// this stream; the driver picks the direction.
     pub fn memcpy_any(&self, dst: DevPtr, src: DevPtr, bytes: usize) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuMemcpyAsync(dst.0, src.0, bytes, self.s))
     }
     pub fn memset_d8(&self, dst: DevPtr, v: u8, n: usize) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuMemsetD8Async(dst.0, v, n, self.s))
     }
     pub fn memset_d32(&self, dst: DevPtr, v: u32, n: usize) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuMemsetD32Async(dst.0, v, n, self.s))
     }
     /// Block the stream until the 32-bit word at `addr` (device-visible: device memory or mapped pinned host
     /// memory) equals `value` (`eq`) or is >= it. Graph-capturable.
     pub fn wait_value32(&self, addr: DevPtr, value: u32, eq: bool) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuStreamWaitValue32_v2(self.s, addr.0, value, if eq { CU_STREAM_WAIT_VALUE_EQ } else { CU_STREAM_WAIT_VALUE_GEQ }))
     }
     /// Write `value` to the 32-bit word at `addr` once the preceding work of the stream is done. Graph-capturable.
     pub fn write_value32(&self, addr: DevPtr, value: u32) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuStreamWriteValue32_v2(self.s, addr.0, value, 0))
     }
     pub fn record(&self, e: &Event) -> Result<()> {
         cu!(cuEventRecord(e.e, self.s))
     }
     pub fn wait(&self, e: &Event) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuStreamWaitEvent(self.s, e.e, 0))
     }
     /// Start capturing launches into a graph (thread-local mode).
     pub fn begin_capture(&self) -> Result<()> {
+        self.kernel_mark(false);
         cu!(cuStreamBeginCapture_v2(self.s, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL))
     }
     /// Finish capture and instantiate.
     pub fn end_capture(&self) -> Result<Graph> {
+        self.kernel_mark(false);
         let mut g = std::ptr::null_mut();
         cu!(cuStreamEndCapture(self.s, &mut g))?;
         let mut e = std::ptr::null_mut();
@@ -1027,6 +1079,7 @@ unsafe impl Send for Graph {}
 unsafe impl Sync for Graph {}
 impl Graph {
     pub fn launch(&self, s: &Stream) -> Result<()> {
+        s.kernel_mark(false);
         cu!(cuGraphLaunch(self.e, s.s))
     }
     /// The executable graph handle (launches from another thread: `ffi::cuGraphLaunch` with the owning context current).

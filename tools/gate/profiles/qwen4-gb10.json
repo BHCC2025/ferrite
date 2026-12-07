@@ -51,7 +51,13 @@
       "Q4_AUTO_FLIP",
       "Q4_DRAFTS_MTP",
       "Q4_COMMIT_MANY",
-      "Q4_DFLASH_VOCAB"
+      "Q4_DFLASH_VOCAB",
+      "Q4_DFLASH_HEAD4",
+      "Q4_PDL",
+      "Q4_PDL_PF",
+      "Q4_PDL_HC",
+      "Q4F_HC_DEEP",
+      "Q4_DFLASH_X1"
     ],
     "env": {
       "FERRITE_BIN": "{build}/target/release/fe-server",
@@ -262,6 +268,108 @@
       "Q4_CACHE": "0",
       "Q4F_MOE_TAIL": "1",
       "Q4F_MOE_TAIL_ROWS": "4"
+    },
+    "cold_notail": {
+      "Q4_CACHE": "0",
+      "Q4F_MOE_TAIL": "0"
+    },
+    "notail": {
+      "Q4F_MOE_TAIL": "0"
+    },
+    "f4head": {
+      "Q4_DFLASH_HEAD4": "1"
+    },
+    "cold_f4head": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_HEAD4": "1"
+    },
+    "cold_dfv64": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_VOCAB": "65536"
+    },
+    "cold_dfv128": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_VOCAB": "131072"
+    },
+    "pdl": {
+      "Q4_PDL": "1",
+      "Q4_PDL_PF": "4"
+    },
+    "cold_pdl0": {
+      "Q4_CACHE": "0",
+      "Q4_PDL": "1",
+      "Q4_PDL_PF": "0",
+      "Q4_PDL_HC": "0"
+    },
+    "cold_pdl": {
+      "Q4_CACHE": "0",
+      "Q4_PDL": "1",
+      "Q4_PDL_PF": "4"
+    },
+    "mtp_pdl": {
+      "Q4_DRAFT": "mtp",
+      "Q4_PDL": "1",
+      "Q4_PDL_PF": "4"
+    },
+    "nodraft_pdl": {
+      "Q4_DRAFT": "off",
+      "Q4_PDL": "1",
+      "Q4_PDL_PF": "4"
+    },
+    "cold_pdl_nohc": {
+      "Q4_CACHE": "0",
+      "Q4_PDL": "1",
+      "Q4_PDL_PF": "4",
+      "Q4_PDL_HC": "0"
+    },
+    "pdl_nograph": {
+      "Q4_PDL": "1",
+      "Q4_PDL_PF": "4",
+      "Q4_GRAPH": "0"
+    },
+    "hcdeep": {
+      "Q4F_HC_DEEP": "1"
+    },
+    "hcdeep_pdl": {
+      "Q4F_HC_DEEP": "1",
+      "Q4_PDL": "1",
+      "Q4_PDL_PF": "4"
+    },
+    "cold_hcdeep": {
+      "Q4_CACHE": "0",
+      "Q4F_HC_DEEP": "1"
+    },
+    "cold_hcdeep_pdl": {
+      "Q4_CACHE": "0",
+      "Q4F_HC_DEEP": "1",
+      "Q4_PDL": "1",
+      "Q4_PDL_PF": "4"
+    },
+    "x1": {
+      "Q4_DFLASH_X1": "1"
+    },
+    "cold_x1": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_X1": "1"
+    },
+    "cold_f4x1": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_HEAD4": "1",
+      "Q4_DFLASH_X1": "1"
+    },
+    "nopdl": {
+      "Q4_PDL": "0"
+    },
+    "cold_nopdl": {
+      "Q4_CACHE": "0",
+      "Q4_PDL": "0"
+    },
+    "dfvfull": {
+      "Q4_DFLASH_VOCAB": "248320"
+    },
+    "cold_dfvfull": {
+      "Q4_CACHE": "0",
+      "Q4_DFLASH_VOCAB": "248320"
     }
   },
   "refs_make": {
@@ -1230,10 +1338,14 @@
         "on": {},
         "off": {
           "Q4_DRAFT": "off"
+        },
+        "mtp": {
+          "Q4_DRAFT": "mtp"
         }
       },
       "contexts": [
-        "short"
+        "short",
+        "8k"
       ],
       "kinds": [
         "code",
@@ -1241,8 +1353,8 @@
       ],
       "runs": 3,
       "tokens": 256,
-      "est_s": 900,
-      "note": "kernel round: the reference build against the test build, the default drafter and no drafting"
+      "est_s": 2400,
+      "note": "kernel round: the reference build against the test build at short and 8K prompts, the default drafter, MTP and no drafting"
     },
     {
       "name": "speed-f8-abba",
@@ -1545,16 +1657,547 @@
       "arms": {
         "A": {
           "build": "test",
-          "variant": "cold_default"
+          "variant": "cold_notail"
         },
         "B": {
           "build": "test",
-          "variant": "cold_tail4"
+          "variant": "cold_default"
         }
       },
       "order": [
         "A",
         "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {},
+        "off": {
+          "Q4_DRAFT": "off"
+        },
+        "mtp": {
+          "Q4_DRAFT": "mtp"
+        }
+      },
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1350,
+      "note": "MoE tail at up to 4 rows (the default) against Q4F_MOE_TAIL=0, same build; the default drafter, MTP (small verify steps) and no drafting"
+    },
+    {
+      "name": "streams4-code-notail",
+      "check": "streams",
+      "variant": "notail",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-prose-notail",
+      "check": "streams",
+      "variant": "notail",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "speed-mtp-dflash-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_default"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1100,
+      "note": "which drafter wins where: the built-in MTP drafter (A) against DFlash2 (B, the default), both adaptive, one stream, same build"
+    },
+    {
+      "name": "streams4-drafter-mtp-short-code",
+      "check": "streams",
+      "variant": "cold",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-drafter-mtp-short-prose",
+      "check": "streams",
+      "variant": "cold",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-drafter-mtp-8k-code",
+      "check": "streams",
+      "variant": "cold",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4-drafter-mtp-8k-prose",
+      "check": "streams",
+      "variant": "cold",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4-drafter-dfl-short-code",
+      "check": "streams",
+      "variant": "cold_default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-drafter-dfl-short-prose",
+      "check": "streams",
+      "variant": "cold_default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-drafter-dfl-8k-code",
+      "check": "streams",
+      "variant": "cold_default",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4-drafter-dfl-8k-prose",
+      "check": "streams",
+      "variant": "cold_default",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "exact-greedy-f4head-quick",
+      "check": "exact",
+      "variant": "f4head",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "speed-f4head-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_f4head"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 700,
+      "note": "DFlash2 candidate head over an NVFP4 copy of the lm_head rows (Q4_DFLASH_HEAD4=1) against the e4m3 default; the verify keeps the bf16 head"
+    },
+    {
+      "name": "speed-dfvocab2-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_dfv128"
+        },
+        "C": {
+          "build": "test",
+          "variant": "cold_dfv64"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "C",
+        "C",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1050,
+      "note": "DFlash2 candidates from the first 131072 (B) / 65536 (C) rows of the e4m3 head copy vs the whole vocabulary (A)"
+    },
+    {
+      "name": "streams4f-short-code-a1",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4f-short-code-b1",
+      "check": "streams",
+      "variant": "f4head",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4f-short-code-b2",
+      "check": "streams",
+      "variant": "f4head",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4f-short-code-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4f-short-prose-a1",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4f-short-prose-b1",
+      "check": "streams",
+      "variant": "f4head",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4f-short-prose-b2",
+      "check": "streams",
+      "variant": "f4head",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4f-short-prose-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4f-8k-code-a1",
+      "check": "streams",
+      "variant": "default",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4f-8k-code-b1",
+      "check": "streams",
+      "variant": "f4head",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4f-8k-code-b2",
+      "check": "streams",
+      "variant": "f4head",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4f-8k-code-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4f-8k-prose-a1",
+      "check": "streams",
+      "variant": "default",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4f-8k-prose-b1",
+      "check": "streams",
+      "variant": "f4head",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4f-8k-prose-b2",
+      "check": "streams",
+      "variant": "f4head",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "streams4f-8k-prose-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "exact-greedy-pdl-quick",
+      "check": "exact",
+      "variant": "pdl",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "same4",
+        "stagger"
+      ],
+      "est_s": 180
+    },
+    {
+      "name": "exact-greedy-mtp-pdl-quick",
+      "check": "exact",
+      "variant": "mtp_pdl",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-nodraft-pdl-quick",
+      "check": "exact",
+      "variant": "nodraft_pdl",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-pdl-nograph-quick",
+      "check": "exact",
+      "variant": "pdl_nograph",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "seeded-pdl-quick",
+      "check": "seeded",
+      "variant": "pdl",
+      "conc": [
+        4
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "speed-pdl-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_pdl"
+        },
+        "C": {
+          "build": "test",
+          "variant": "cold_pdl_nohc"
+        },
+        "D": {
+          "build": "test",
+          "variant": "cold_pdl0"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "D",
+        "C",
         "B",
         "A"
       ],
@@ -1573,13 +2216,13 @@
       ],
       "runs": 3,
       "tokens": 256,
-      "est_s": 900,
-      "note": "the MoE tail (Q4F_MOE_TAIL=1) at up to 4 rows a launch against off, same build; the default drafter and no drafting"
+      "est_s": 1800,
+      "note": "programmatic dependent launch against off (A), same build: B = PDL + 4-step L2 weight prefetch + hc front / upmix16 early weights, C = without the hc early weights, D = PDL alone; the default drafter and no drafting"
     },
     {
-      "name": "streams4-code-tail4",
+      "name": "streams4p-short-code-a1",
       "check": "streams",
-      "variant": "tail4",
+      "variant": "default",
       "cell": "short",
       "kind": "code",
       "conc": [
@@ -1589,9 +2232,45 @@
       "est_s": 90
     },
     {
-      "name": "streams4-prose-tail4",
+      "name": "streams4p-short-code-b1",
       "check": "streams",
-      "variant": "tail4",
+      "variant": "pdl",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4p-short-code-b2",
+      "check": "streams",
+      "variant": "pdl",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4p-short-code-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4p-short-prose-a1",
+      "check": "streams",
+      "variant": "default",
       "cell": "short",
       "kind": "prose",
       "conc": [
@@ -1599,6 +2278,391 @@
       ],
       "runs": 3,
       "est_s": 90
+    },
+    {
+      "name": "streams4p-short-prose-b1",
+      "check": "streams",
+      "variant": "pdl",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4p-short-prose-b2",
+      "check": "streams",
+      "variant": "pdl",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4p-short-prose-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "exact-greedy-hcdeep-quick",
+      "check": "exact",
+      "variant": "hcdeep",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "exact-greedy-hcdeep-pdl-quick",
+      "check": "exact",
+      "variant": "hcdeep_pdl",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "speed-hcdeep-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_hcdeep"
+        },
+        "C": {
+          "build": "test",
+          "variant": "cold_pdl"
+        },
+        "D": {
+          "build": "test",
+          "variant": "cold_hcdeep_pdl"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "C",
+        "D",
+        "D",
+        "C",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {},
+        "off": {
+          "Q4_DRAFT": "off"
+        }
+      },
+      "contexts": [
+        "short"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 1800,
+      "note": "hc front with all weight columns of a warp read at the top (Q4F_HC_DEEP): B against A without PDL, D against C with PDL (pf 4, early hc weights); the default drafter and no drafting"
+    },
+    {
+      "name": "exact-greedy-x1-quick",
+      "check": "exact",
+      "variant": "x1",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger"
+      ],
+      "est_s": 120
+    },
+    {
+      "name": "speed-headx1-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_default"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_x1"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 700,
+      "note": "DFlash2 e4m3 candidate head with x rounded once to bf16 (Q4_DFLASH_X1, B) against the default (A); NVFP4 stays off on the Spark"
+    },
+    {
+      "name": "streams4x-short-code-a1",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-short-code-b1",
+      "check": "streams",
+      "variant": "x1",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-short-code-b2",
+      "check": "streams",
+      "variant": "x1",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-short-code-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-short-prose-a1",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-short-prose-b1",
+      "check": "streams",
+      "variant": "x1",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-short-prose-b2",
+      "check": "streams",
+      "variant": "x1",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-short-prose-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-8k-code-a1",
+      "check": "streams",
+      "variant": "default",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-8k-code-b1",
+      "check": "streams",
+      "variant": "x1",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-8k-code-b2",
+      "check": "streams",
+      "variant": "x1",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-8k-code-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-8k-prose-a1",
+      "check": "streams",
+      "variant": "default",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-8k-prose-b1",
+      "check": "streams",
+      "variant": "x1",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-8k-prose-b2",
+      "check": "streams",
+      "variant": "x1",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4x-8k-prose-a2",
+      "check": "streams",
+      "variant": "default",
+      "cell": "8k",
+      "kind": "prose",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 90
+    },
+    {
+      "name": "streams4-8k-code",
+      "check": "streams",
+      "variant": "cold_default",
+      "cell": "8k",
+      "kind": "code",
+      "conc": [
+        4
+      ],
+      "runs": 3,
+      "est_s": 150
+    },
+    {
+      "name": "speed-pdl8k-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_nopdl"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_default"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "contexts": [
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 600,
+      "note": "PDL (the default, PF 4) against Q4_PDL=0 at 8K prompts, same build, default drafter"
     }
   ]
 }

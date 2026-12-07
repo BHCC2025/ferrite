@@ -394,6 +394,9 @@ pub unsafe extern "ptx-kernel" fn q4f_gdn_chunk(o: *mut f32, conv: *const f32, a
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_gdn_rec(o: *mut f32, conv: *const f32, ab: *const f32, ldab: u32, dt_bias: *const f32,
     ssm_a: *const f32, state: *mut f32, rows: u32, nkh: u32, nvh: u32, eps: f32, ro: u32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let qs: Shared<f32> = kcommon::static_shared!(q4f_gr_q, f32, 128 * 4);
     let ks: Shared<f32> = kcommon::static_shared!(q4f_gr_k, f32, 128 * 4);
     let red: Shared<f32> = kcommon::static_shared!(q4f_gr_red, f32, 2 * 4);
@@ -484,6 +487,9 @@ fn seg_pick(z: u32, s: [u32; 8]) -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_gdn_conv_seg(out: *mut f32, x: *const f32, ldx: u32, w: *const f32, state: *mut f32,
     sn: u32, ch: u32, s0: u32, s1: u32, s2: u32, s3: u32, s4: u32, s5: u32, s6: u32, s7: u32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let (r0, rows, slot, ro) = seg_unpack(seg_pick(bid_y(), [s0, s1, s2, s3, s4, s5, s6, s7]));
     let c = bid_x() * 256 + tid_x();
     if c >= ch {
@@ -522,6 +528,9 @@ pub unsafe extern "ptx-kernel" fn q4f_gdn_conv_seg(out: *mut f32, x: *const f32,
 pub unsafe extern "ptx-kernel" fn q4f_gdn_rec_seg(o: *mut f32, conv: *const f32, ab: *const f32, ldab: u32, dt_bias: *const f32,
     ssm_a: *const f32, state: *mut f32, sn: u32, nkh: u32, nvh: u32, eps: f32, s0: u32, s1: u32, s2: u32, s3: u32, s4: u32,
     s5: u32, s6: u32, s7: u32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let qs: Shared<f32> = kcommon::static_shared!(q4f_grs_q, f32, 128 * 4);
     let ks: Shared<f32> = kcommon::static_shared!(q4f_grs_k, f32, 128 * 4);
     let red: Shared<f32> = kcommon::static_shared!(q4f_grs_red, f32, 16 * 4);
@@ -623,6 +632,9 @@ pub unsafe extern "ptx-kernel" fn q4f_gdn_fused_seg(y: *mut f32, o: *mut f32, x:
     cst: *mut f32, csn: u32, dt_bias: *const f32, ssm_a: *const f32, state: *mut f32, sn: u32, nkh: u32, nvh: u32, eps: f32,
     gw: *const f32, gnbf: u32, vgp: *mut f32, vst: u32, gcnt: *mut u32, s0: u32, s1: u32, s2: u32, s3: u32, s4: u32,
     s5: u32, s6: u32, s7: u32, fl: u32, rev: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let qs: Shared<f32> = kcommon::static_shared!(q4f_gfs_q, f32, 128 * 4);
     let ks: Shared<f32> = kcommon::static_shared!(q4f_gfs_k, f32, 128 * 4);
     let vs: Shared<f32> = kcommon::static_shared!(q4f_gfs_v, f32, 32 * 4);

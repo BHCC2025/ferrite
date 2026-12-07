@@ -358,9 +358,15 @@ def longmid(ctx, cell, srv):
     before = [rate(s, ta - 3.0, ta) for s in stamps]
     during = [rate(s, ta + 0.5, ta + ttft) for s in stamps]
     first = (srv.done().get(r["id"]) or {}).get("first")
+    # the pauses a decoding stream sees while the long prompt is read (gaps between its streamed chunks)
+    gaps = sorted(b - a for st in stamps for a, b in zip([x for x in st if ta - 0.5 <= x <= ta + ttft + 0.5],
+                                                          [x for x in st if ta - 0.5 <= x <= ta + ttft + 0.5][1:]))
+    gmax = gaps[-1] if gaps else None
+    gp95 = gaps[int(len(gaps) * 0.95)] if gaps else None
     s = (f"{fmt(r['pt'], 0)}-token prompt beside {ndec} decoding streams: first token after {fmt(ttft, 1)} s (server {fmt(first, 1)} s); "
-         f"the streams {fmt(min(before))}-{fmt(max(before))} tok/s before, {fmt(min(during))}-{fmt(max(during))} during")
-    return None, s, {"ttft": ttft, "server_first": first, "prompt": r["pt"], "before": before, "during": during}
+         f"the streams {fmt(min(before))}-{fmt(max(before))} tok/s before, {fmt(min(during))}-{fmt(max(during))} during; "
+         f"pause p95 {fmt(gp95, 2)} s, longest {fmt(gmax, 2)} s")
+    return None, s, {"ttft": ttft, "server_first": first, "prompt": r["pt"], "before": before, "during": during, "gap_p95": gp95, "gap_max": gmax}
 
 
 # ------------------------------------------------------------------ speed cells (one leg = one server start)

@@ -156,6 +156,9 @@ pub fn quant16_packed(f: &[f32; 16], g: f32) -> (u32, u32, u32) {
 /// y[i] = rcp_ftz(x[i]) (for the CPU references of the quantiser). grid = ceil(n / 256), block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_rcp(y: *mut f32, x: *const f32, n: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let i = kcommon::bid_x() * 256 + kcommon::tid_x();
     if i < n {
         *y.add(i as usize) = rcp_ftz(*x.add(i as usize));

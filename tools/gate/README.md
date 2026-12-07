@@ -44,7 +44,7 @@ Through the OpenAI API (`gatelib/checks_api.py`), for any engine:
 | `streams` | 1, 2, 4, 6 or 8 requests started together; total and per-stream tok/s, time to first token | every stream's text equals the same prompt alone |
 | `pcache_chat` | a 5-turn chat at a deep context (88K) with thinking and a tool; tokens cached and first-token time each turn | later turns are cached (`expect_cached`); every reply equals the same chat on a server with the cache off (`compare_to`) |
 | `alternating` | N conversations taking turns, one request at a time; switch time from the server log's first-token line | informational; with `compare_to`, replies equal another variant's (pool on against pool off) |
-| `longmid` | a long prompt arriving while N streams decode: its first token, the streams' rate before and during | informational |
+| `longmid` | a long prompt arriving while N streams decode: its first token, the streams' rate before and during, and the pauses (p95, longest) between their streamed chunks while it is read | informational |
 | `speed` | short / 8K / 32K x code / prose, drafting on and off, one unscored then `runs` scored requests a cell, legs A B B A | informational; the table shows medians, min-max, B against A, the decode rate of each leg, and `steady: NO` when the two legs of one build differ by more than 10% (measure that cell again) |
 
 `exact` scenarios: `diff4` / `diff8` (4 or 8 different prompts together), `same4`, `stagger` (4 prompts 0.7 s apart),

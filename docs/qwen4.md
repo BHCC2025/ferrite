@@ -15,7 +15,7 @@ the routed experts stay NVFP4 (W4A4), everything else BF16, the PLE table FP8. N
 
 | Setup | Launcher | Context and requests | Code / prose, 1 request (tok/s) | Measured on |
 |---|---|---|---|---|
-| One DGX Spark | `tools/serve-q4.sh` | 4 requests x 131,072 tokens | 120.7 / 50.7 | build `887429b` |
+| One DGX Spark | `tools/serve-q4.sh` | 4 requests x 131,072 tokens | 125.8 / 52.8 | this release (0.12.1) |
 | Several Blackwell RTX cards (sm_120), tested on three RTX PRO 4000 24 GB | `tools/serve-q4-3x-rtxpro4000.sh` | 4 requests x 131,072 tokens | 280.2 / 114.1 | this release (code), build `4eac66a` (prose) |
 | One RTX 5060 Ti 16 GB + an x86_64 CPU with AVX2 and host memory | `tools/serve-q4-16gb-ram.sh` | one of 1 x 131,072 (default), 2 x 65,536, 4 x 32,768 | 149.2 / 64.8 | build `7fb8082` |
 
@@ -108,6 +108,7 @@ Main settings (environment, all optional; `--help` lists the rest):
 | `Q4_MODE` | `1x128k` | one 16 GB card: `1x128k`, `2x64k` or `4x32k` (the card holds one lane layout at a time) |
 | `Q4_CARDS`, `Q4_SPLIT` | every RTX PRO 4000 Blackwell; even by weight | several cards: the cards in layer order (nvidia-smi index or UUID) and the first layer of each card after the first |
 | `Q4_CPU_REPLICAS` | the largest of 8 / 4 / 2 / 1 that fits | one 16 GB card: copies of each RAM expert, on that many NUMA nodes (more copies, faster decode) |
+| `Q4_PIECE_BUSY` | `1024` on a DGX Spark, `256` on the other setups | prompt rows read a pass while other requests generate: larger gives a new prompt its first token sooner and pauses the generating requests longer (about 0.4 s a pass at 1024 on a DGX Spark) |
 | `Q4_PARK_GB` | `16` (8 on the 16 GB card) | park pool: conversations a lane gave up keep their state in host memory and resume on any lane |
 
 Every launcher starts the engine with the settings its setup was measured with; each newer engine path that a setup has
@@ -135,16 +136,17 @@ How: served through the API, prompt cache off unless the row says otherwise, 256
 then A B B A with 3 runs a leg; median and min-max. Short prompts are 33-40 tokens; the 8K prompts are 6,762 (code) and
 7,384 (prose) tokens.
 
-### One DGX Spark (build `887429b`)
+### One DGX Spark (0.12.1; rows marked 0.12.0 are build `887429b`)
 
 | | tok/s |
 |---|---|
-| code, 1 request, short prompt | 120.7 (120.2-121.0) |
-| prose, 1 request, short prompt | 50.7 (50.6-50.8) |
-| code / prose, 1 request, no drafting | 36.2 / 36.2 |
-| code / prose, 1 request, 8K prompt | 108.6 / 141.7 |
-| code, 4 requests at once, total | 196.7 (196.4-197.9) |
-| prose, 4 requests at once, total | 118.5 (118.2-118.7) |
+| code, 1 request, short prompt | 125.8 (125.1-126.0) |
+| prose, 1 request, short prompt | 52.8 (52.6-52.8) |
+| code / prose, 1 request, no drafting (0.12.0) | 36.2 / 36.2 |
+| code / prose, 1 request, 8K prompt (0.12.0) | 108.6 / 141.7 |
+| code, 4 requests at once, total | 200.2 (199.7-201.1) |
+| prose, 4 requests at once, total | 122.2 (122.0-122.4) |
+| code / prose, 4 requests at once on 8K prompts, total with prompt reading | 66.9 / 71.8 (0.12.0: 45.0 / 50.3); the last first token after 10.0 / 10.3 s (0.12.0: 19.1 / 17.9 s) |
 | prompt reading, 8K / 100K prompt | about 3,690 / 3,480 tokens/s (first token 1.8-2.0 s at 8K, 28.7 s at 100K) |
 
 ### Several cards: three RTX PRO 4000 Blackwell 24 GB, PCIe 4.0, layers 0-14 / 15-29 / 30-39

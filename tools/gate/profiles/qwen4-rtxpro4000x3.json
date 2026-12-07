@@ -239,8 +239,13 @@
       "Q4_DRAFT": "dflash",
       "Q4_DFLASH_RING": "0"
     },
+    "dflash_ring": {
+      "Q4_DRAFT": "dflash",
+      "Q4_DFLASH_RING": "1"
+    },
     "plant_dfl_ring": {
       "Q4_DRAFT": "dflash",
+      "Q4_DFLASH_RING": "1",
       "Q4_FAULT": "dfl-ring"
     },
     "kvpaged": {
@@ -595,7 +600,7 @@
     {
       "name": "dfl-ring",
       "check": "exact",
-      "variant": "dflash",
+      "variant": "dflash_ring",
       "mode": "greedy",
       "scenarios": [
         "evict",
@@ -604,7 +609,7 @@
       "tier": "quick",
       "drafts_compare_to": "dfl-noring",
       "est_s": 150,
-      "note": "the window ring (default): same tokens AND the same drafts drafted / accepted per request as dfl-ring-off, through snapshot restores and parks"
+      "note": "the window ring (on in the cell, the launcher pins it off): same tokens AND the same drafts drafted / accepted per request as dfl-ring-off, through snapshot restores and parks"
     },
     {
       "name": "plant-dfl-ring",

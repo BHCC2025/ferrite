@@ -136,15 +136,35 @@ unsafe fn gemv_body<const C: usize>(y: *mut f32, ldy: u32, x: *const f32, ldx: u
         }
     });
     let mut acc = [[0.0f32; C]; MAXR];
+    let nch = span / 8;
+    let ldw = |i: u32| -> [[u32; 4]; C] {
+        let mut r = [[0u32; 4]; C];
+        kcommon::unroll!(c in [0, 1, 2, 3] => {
+            if c < C {
+                r[c] = ldg_stream_v4(wr[c].add(i as usize * 4));
+            }
+        });
+        r
+    };
+    let mut nx = [[0u32; 4]; C];
+    if col0 < n && l < nch {
+        nx = ldw(l);
+    }
+    // PDL: only the first weight chunk above; x, aux, y after the wait (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     if col0 < n {
         let xa = x.add(k0 as usize);
-        let nch = span / 8;
         let mut i = l;
         while i < nch {
+            let raw = nx;
+            if i + 32 < nch {
+                nx = ldw(i + 32);
+            }
             let mut wv = [[0.0f32; 8]; C];
             kcommon::unroll!(c in [0, 1, 2, 3] => {
                 if c < C {
-                    wv[c] = bf16::unpack8(ldg_stream_v4(wr[c].add(i as usize * 4)));
+                    wv[c] = bf16::unpack8(raw[c]);
                 }
             });
             chunk::<C>(&mut acc, &wv, xa.add(i as usize * 8), ldx, m);
@@ -227,4 +247,128 @@ pub unsafe extern "ptx-kernel" fn q4f_gemv_c4(y: *mut f32, ldy: u32, x: *const f
     mode: u32, scale: f32, aux: *const f32, ldi: u32) {
     let red: Shared<f32> = static_shared!(q4f_gemv4_red, f32, 4 * 8 * MAXR * 4);
     gemv_body::<4>(y, ldy, x, ldx, rows, k, w0, n0, w1, n1, w2, n2, w3, n3, ks, mode, scale, aux, ldi, red);
+}
+
+// ---- 0.12.0 body, for launches without programmatic dependent launch (Q4_PDL=0); see tc.rs ----
+
+/// C columns a warp group (C = 1 for few rows; C = 2 or 4 when many rows share each x load). The per-(row,
+/// column) arithmetic is the same for every C, so the choice never changes a bit.
+#[inline(always)]
+unsafe fn gemv_body_np<const C: usize>(y: *mut f32, ldy: u32, x: *const f32, ldx: u32, rows: u32, k: u32, w0: *const u16,
+    n0: u32, w1: *const u16, n1: u32, w2: *const u16, n2: u32, w3: *const u16, n3: u32, ks: u32, mode: u32, scale: f32,
+    aux: *const f32, ldi: u32, red: Shared<f32>) {
+    let wid = warp_id();
+    let l = lane();
+    let cpb = 8 / ks;
+    let col0 = (bid_x() * cpb + wid / ks) * C as u32;
+    let part = wid % ks;
+    let r0 = bid_y() * MAXR as u32;
+    let m = if rows - r0 < MAXR as u32 { rows - r0 } else { MAXR as u32 };
+    let x = x.add(r0 as usize * ldx as usize);
+    let y = if mode == 6 { (y as *mut u16).add(r0 as usize * ldy as usize) as *mut f32 } else { y.add(r0 as usize * ldy as usize) };
+    let aux = if mode == 3 || mode == 5 || mode == 6 { aux.add(r0 as usize * ldi as usize) } else { aux };
+    let n = n0 + n1 + n2 + n3;
+    let span = k / ks;
+    let k0 = part * span;
+    let mut wr = [core::ptr::null::<u32>(); C];
+    let mut seg = [0u32; C];
+    kcommon::unroll!(c in [0, 1, 2, 3] => {
+        if c < C {
+            let col = col0 + c as u32;
+            let (w, row, sg) = seg_of(if col < n { col } else { 0 }, w0, n0, w1, n1, w2, n2, w3);
+            wr[c] = w.add(row as usize * k as usize + k0 as usize) as *const u32;
+            seg[c] = sg;
+        }
+    });
+    let mut acc = [[0.0f32; C]; MAXR];
+    if col0 < n {
+        let xa = x.add(k0 as usize);
+        let nch = span / 8;
+        let mut i = l;
+        while i < nch {
+            let mut wv = [[0.0f32; 8]; C];
+            kcommon::unroll!(c in [0, 1, 2, 3] => {
+                if c < C {
+                    wv[c] = bf16::unpack8(ldg_stream_v4(wr[c].add(i as usize * 4)));
+                }
+            });
+            chunk::<C>(&mut acc, &wv, xa.add(i as usize * 8), ldx, m);
+            i += 32;
+        }
+    }
+    kcommon::unroll!(r in 16 => {
+        if (r as u32) < m {
+            kcommon::unroll!(c in [0, 1, 2, 3] => {
+                if c < C {
+                    acc[r][c] = warp::sum(acc[r][c]);
+                }
+            });
+        }
+    });
+    if ks == 1 {
+        kcommon::unroll!(c in [0, 1, 2, 3] => {
+            let col = col0 + c as u32;
+            if c < C && col < n {
+                kcommon::unroll!(r in 16 => {
+                    if (r as u32) < m && l == r as u32 {
+                        epilogue(y, ldy, r as u32, col, acc[r][c], scale, mode, seg[c], n0, aux, ldi);
+                    }
+                });
+            }
+        });
+        return;
+    }
+    if l == 0 {
+        kcommon::unroll!(r in 16 => {
+            if (r as u32) < m {
+                kcommon::unroll!(c in [0, 1, 2, 3] => {
+                    if c < C {
+                        red.set((wid * C as u32 + c as u32) * MAXR as u32 + r as u32, acc[r][c]);
+                    }
+                });
+            }
+        });
+    }
+    sync_threads();
+    if part == 0 && l < m {
+        kcommon::unroll!(c in [0, 1, 2, 3] => {
+            let col = col0 + c as u32;
+            if c < C && col < n {
+                let mut t = red.at((wid * C as u32 + c as u32) * MAXR as u32 + l);
+                let mut p = 1;
+                while p < ks {
+                    t += red.at(((wid + p) * C as u32 + c as u32) * MAXR as u32 + l);
+                    p += 1;
+                }
+                epilogue(y, ldy, l, col, t, scale, mode, seg[c], n0, aux, ldi);
+            }
+        });
+    }
+}
+
+/// q4f_gemv without PDL (the 0.12.0 kernel): same grid, block and arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_gemv_np(y: *mut f32, ldy: u32, x: *const f32, ldx: u32, rows: u32, k: u32,
+    w0: *const u16, n0: u32, w1: *const u16, n1: u32, w2: *const u16, n2: u32, w3: *const u16, n3: u32, ks: u32,
+    mode: u32, scale: f32, aux: *const f32, ldi: u32) {
+    let red: Shared<f32> = static_shared!(q4f_gemvnp_red, f32, 8 * MAXR * 4);
+    gemv_body_np::<1>(y, ldy, x, ldx, rows, k, w0, n0, w1, n1, w2, n2, w3, n3, ks, mode, scale, aux, ldi, red);
+}
+
+/// q4f_gemv_c2 without PDL (the 0.12.0 kernel): same grid, block and arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_gemv_c2_np(y: *mut f32, ldy: u32, x: *const f32, ldx: u32, rows: u32, k: u32,
+    w0: *const u16, n0: u32, w1: *const u16, n1: u32, w2: *const u16, n2: u32, w3: *const u16, n3: u32, ks: u32,
+    mode: u32, scale: f32, aux: *const f32, ldi: u32) {
+    let red: Shared<f32> = static_shared!(q4f_gemvnp2_red, f32, 2 * 8 * MAXR * 4);
+    gemv_body_np::<2>(y, ldy, x, ldx, rows, k, w0, n0, w1, n1, w2, n2, w3, n3, ks, mode, scale, aux, ldi, red);
+}
+
+/// q4f_gemv_c4 without PDL (the 0.12.0 kernel): same grid, block and arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_gemv_c4_np(y: *mut f32, ldy: u32, x: *const f32, ldx: u32, rows: u32, k: u32,
+    w0: *const u16, n0: u32, w1: *const u16, n1: u32, w2: *const u16, n2: u32, w3: *const u16, n3: u32, ks: u32,
+    mode: u32, scale: f32, aux: *const f32, ldi: u32) {
+    let red: Shared<f32> = static_shared!(q4f_gemvnp4_red, f32, 4 * 8 * MAXR * 4);
+    gemv_body_np::<4>(y, ldy, x, ldx, rows, k, w0, n0, w1, n1, w2, n2, w3, n3, ks, mode, scale, aux, ldi, red);
 }

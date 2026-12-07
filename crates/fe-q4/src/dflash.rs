@@ -89,7 +89,8 @@ impl Drop for DraftGraphs {
 }
 
 pub struct Dflash {
-    /// Q4_DFLASH_VOCAB: the draft candidates come from the first `dv` tokens of the target lm_head (all by default)
+    /// Q4_DFLASH_VOCAB: the draft candidates come from the first `dv` tokens of the target lm_head (default 131072 with
+    /// the q4f kernels since r9, all without them; 248320 = all)
     pub dv: usize,
     /// target layer (0-based) whose attention read is captured, in concat order
     pub taps: Vec<usize>,
@@ -146,6 +147,9 @@ pub struct Dflash {
     /// the old Lin path) and, by default (Q4_DFLASH_F8=0: the bf16 rows) over an e4m3 copy of the lm_head rows (drafter only)
     head_tc32: bool,
     head8: Option<(DeviceBuffer<u8>, DeviceBuffer<f32>)>,
+    /// Q4_DFLASH_HEAD4=1: an NVFP4 copy of the lm_head rows (codes, e4m3 block scales, row scales) instead of
+    /// e4m3, run by q4f_gemv_f4 (drafter only)
+    head4: Option<(DeviceBuffer<u8>, DeviceBuffer<u8>, DeviceBuffer<f32>)>,
     /// e4m3 copies (per-row amax / 448) of each draft layer's att_proj, qkv, o, mlp_proj, gu, down, run by
     /// q4f_gemv_f8 in the draft pass (the context writes keep bf16); empty when off. Q4_DFLASH_F8L: multi (default)
     /// = only above 16 draft rows (where bf16 takes to_bf16 + q4_gemm_bf16f), 1 = always, 0 = off
@@ -259,7 +263,20 @@ impl Model {
         }
         let fast = self.kn.fast.is_some();
         let head_tc32 = fast && std::env::var("Q4_DFLASH_HEAD").map(|v| v != "lin").unwrap_or(true);
-        let head8 = match (&self.kn.fast, std::env::var("Q4_DFLASH_F8").map(|v| v != "0").unwrap_or(true)) {
+        let head4 = match (&self.kn.fast, std::env::var("Q4_DFLASH_HEAD4").map(|v| v == "1").unwrap_or(false)) {
+            (Some(q), true) => {
+                let (n, k) = (self.c.vocab, self.c.d);
+                let qb = DeviceBuffer::<u8>::zeroed(n * k / 2)?;
+                let bs = DeviceBuffer::<u8>::zeroed(n * k / 16)?;
+                let qs = DeviceBuffer::<f32>::zeroed(n)?;
+                unsafe { q.f4_copy(&self.s, qb.ptr(), bs.ptr(), qs.ptr(), self.lm_head.w.ptr(), n, k)? };
+                self.s.sync()?;
+                weight_bytes += n * k / 2 + n * k / 16 + n * 4;
+                Some((qb, bs, qs))
+            }
+            _ => None,
+        };
+        let head8 = match (&self.kn.fast, head4.is_none() && std::env::var("Q4_DFLASH_F8").map(|v| v != "0").unwrap_or(true)) {
             (Some(q), true) => {
                 let (n, k) = (self.c.vocab, self.c.d);
                 let qb = DeviceBuffer::<u8>::zeroed(n * k)?;
@@ -299,7 +316,7 @@ impl Model {
         let rmax = nb.max(CH);
         let capw = taps.len() * H;
         let d = Dflash {
-            dv: std::env::var("Q4_DFLASH_VOCAB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(self.c.vocab).clamp(16, self.c.vocab),
+            dv: std::env::var("Q4_DFLASH_VOCAB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if fast { 131072 } else { self.c.vocab }).clamp(16, self.c.vocab),
             taps, mask: gi(&dc["mask_token_id"]) as u32, win: win as u32, cps, ring: if cps < self.ctx { cps as u32 } else { 0 },
             eps: cfg["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32, theta: cfg["rope_theta"].as_f64().unwrap_or(1e7),
             layers, fc, hidden_norm, norm, hproj, pred, succ,
@@ -328,7 +345,7 @@ impl Model {
             anchors: DeviceBuffer::zeroed(self.slots)?,
             out: DeviceBuffer::zeroed(nd)?,
             graphs: DraftGraphs::new(), qkv1: std::cell::Cell::new(std::env::var("Q4_DFLASH_QKV").map(|v| v != "0").unwrap_or(true)), f,
-            _module: module, weight_bytes, head_tc32, head8, lay8, f8l_all, topk_parts,
+            _module: module, weight_bytes, head_tc32, head8, head4, lay8, f8l_all, topk_parts,
             tkv: DeviceBuffer::zeroed(nd * 64 * TOPK)?,
             tki: DeviceBuffer::zeroed(nd * 64 * TOPK)?,
         };
@@ -608,26 +625,28 @@ impl Model {
                 kn.copy2d(s, d.hrows.ptr().add::<f32>(i * DRAFTS * H), H, d.h.ptr().add::<f32>((i * BLK + 1) * H), H,
                     DRAFTS, H)?;
             }
-            // the head over the first dv tokens (the same bf16 rows, a GEMV), or the whole vocabulary
-            let hv = match (&kn.fast, d.dv < vocab) {
-                (Some(q), true) => {
-                    q.gemv(s, d.logits.ptr(), d.dv, d.hrows.ptr(), H, nd, H, &[(self.lm_head.w.ptr(), d.dv)],
-                        fe_q4f::ks_for(d.dv, H), 1.0, fe_q4f::Epi::Set)?;
-                    d.dv
+            // the head over the first hv rows (Q4_DFLASH_VOCAB) of the NVFP4 / e4m3 copy or the bf16 rows (rows are
+            // independent: a vocabulary cut is the same GEMV over a prefix)
+            let hv = d.dv.min(vocab);
+            match (&kn.fast, &d.head4, &d.head8) {
+                (Some(q), Some((qb, bs, qs)), _) => {
+                    q.head_gemv_f4(s, d.logits.ptr(), hv, d.hrows.ptr(), H, nd, H, qb.ptr(), bs.ptr(), qs.ptr(), hv, 1.0)?;
                 }
-                (Some(q), false) if d.head_tc32 || d.head8.is_some() => {
-                    let (w, sc) = match &d.head8 {
-                        Some((b, s8)) => (b.ptr(), Some(s8.ptr())),
-                        None => (self.lm_head.w.ptr(), None),
-                    };
-                    q.head_gemv(s, d.logits.ptr(), vocab, d.hrows.ptr(), H, nd, H, w, vocab, 1.0, sc)?;
-                    vocab
+                (Some(q), None, Some((b, s8))) => {
+                    q.head_gemv(s, d.logits.ptr(), hv, d.hrows.ptr(), H, nd, H, b.ptr(), hv, 1.0, Some(s8.ptr()))?;
+                }
+                (Some(q), None, None) if d.head_tc32 => {
+                    q.head_gemv(s, d.logits.ptr(), hv, d.hrows.ptr(), H, nd, H, self.lm_head.w.ptr(), hv, 1.0, None)?;
+                }
+                (Some(q), None, None) if hv < vocab => {
+                    q.gemv(s, d.logits.ptr(), hv, d.hrows.ptr(), H, nd, H, &[(self.lm_head.w.ptr(), hv)],
+                        fe_q4f::ks_for(hv, H), 1.0, fe_q4f::Epi::Set)?;
                 }
                 _ => {
+                    ensure!(hv == vocab, "Q4_DFLASH_VOCAB needs the q4f kernels");
                     kn.lin(s, &self.lm_head, d.hrows.ptr(), d.logits.ptr(), nd, 1.0, false)?;
-                    vocab
                 }
-            };
+            }
             match &kn.fast {
                 Some(q) if d.topk_parts > 0 => q.top16(s, d.vals.ptr(), d.cand.ptr(), d.logits.ptr(), hv, hv, nd, d.topk_parts,
                     d.tkv.ptr(), d.tki.ptr())?,

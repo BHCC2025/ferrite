@@ -93,6 +93,24 @@ pub fn sync_warp() {
 pub fn bar_sync(id: u32, nthreads: u32) {
     unsafe { core::arch::asm!("bar.sync {i}, {n};", i = in(reg32) id, n = in(reg32) nthreads) }
 }
+/// Programmatic dependent launch: wait until the previous grid in the stream has completed and its writes are
+/// visible (a no-op when this grid was not launched with the PDL attribute). Also a compiler memory barrier.
+/// Rule (q4f-check pdl scans the PTX for it): before this, a kernel may only read weights (ld.global.nc.L1::no_allocate)
+/// and prefetch; every other global load, every store and atomic comes after it.
+#[inline(always)]
+pub fn pdl_wait() {
+    unsafe { core::arch::asm!("griddepcontrol.wait;") }
+}
+/// Programmatic dependent launch: let the next grid in the stream start (it still waits in `pdl_wait`).
+#[inline(always)]
+pub fn pdl_trigger() {
+    unsafe { core::arch::asm!("griddepcontrol.launch_dependents;") }
+}
+/// Prefetch the 128-byte line holding `p` into L2 (weights only before `pdl_wait`).
+#[inline(always)]
+pub unsafe fn prefetch_l2<T>(p: *const T) {
+    unsafe { core::arch::asm!("prefetch.global.L2 [{p}];", p = in(reg64) p, options(nostack, readonly)) }
+}
 #[inline(always)]
 pub fn fence_block() {
     unsafe { core::arch::asm!("fence.cta;") }

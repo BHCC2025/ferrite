@@ -4,6 +4,34 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2026-12-07
+
+### Changed
+
+- **Qwen4-35B-A3B on one DGX Spark** (`tools/serve-q4.sh`), the same output tokens as 0.12.0:
+  - A prompt that arrives while other requests are generating is read 1,024 rows a pass instead of 256
+    (`Q4_PIECE_BUSY`). Four requests on 8K prompts: the last first token after about 10 s instead of 19 s, and 66.9
+    tok/s in total on code (was 45.0) and 71.8 on prose (was 50.3), prompt reading included. The requests already
+    generating pause for about 0.4 s a pass while a long prompt is read (about 0.2 s before).
+  - Decode kernels: programmatic dependent launch with an L2 weight prefetch (`Q4_PDL`, `Q4_PDL_PF`), the MoE tail
+    in one launch for steps of up to 4 rows (`Q4F_MOE_TAIL`, `Q4F_MOE_TAIL_ROWS`) and DFlash2 draft candidates from
+    the first 131,072 tokens of the vocabulary (`Q4_DFLASH_VOCAB`; the verify still scores all of them). One request
+    125.8 tok/s on code (was 120.4) and 52.8 on prose (was 50.5); 4 requests on short prompts 200.2 / 122.2 tok/s in
+    total (was 193.3 / 118.7).
+- **Several RTX cards and one 16 GB card + CPU:** their launchers keep the 0.12.0 settings (256-row pieces beside
+  decoding lanes, no programmatic dependent launch, MoE tail off, full DFlash2 draft vocabulary) until those are
+  measured there; each can be turned on from the environment. Launched without programmatic dependent launch, the
+  dense GEMV kernels run their 0.12.0 form (`q4f_gemv*_np`, `q4f_gemv_tc_np`): the new form was 3% slower on the
+  RTX 5060 Ti. One 16 GB card + CPU, one request, short code: 147.4 tok/s against 148.6 for 0.12.0 in the same
+  A B B A run.
+- **Gate suite:** the long-prompt cell (`longmid`) reports how long the decoding requests pause; new speed cells for
+  the Spark (`speed-pdl8k-abba`, `speed-mtp-dflash-abba`, `speed-tail4-abba`, `speed-kern-abba`,
+  `streams4-drafter-*`); the several-cards ring cells turn the DFlash2 window ring on themselves, so the planted ring
+  fault is caught under the launcher's settings.
+- `q4f-check` gained `pdl` and `moetail` checks.
+- Source comments tidied (`crates/fe-inks/src/taps.rs`, `crates/fe-q4/src/weights.rs`).
+- Version 0.12.1.
+
 ## [0.12.0] - 2026-12-05
 
 ### Added

@@ -4,7 +4,7 @@
 //!
 //! Lanes (Q4_LANES, the model's slots, 4): one engine thread owns the model. Every iteration runs one batched step
 //! over all decoding lanes (each lane's item = its current token plus its MTP drafts) and then one prompt piece of
-//! the oldest prefilling lane (Q4_PIECE_BUSY rows, 256, while others decode; Q4_PIECE rows, 4096, alone).
+//! the oldest prefilling lane (Q4_PIECE_BUSY rows, 1024, while others decode; Q4_PIECE rows, 4096, alone).
 //!
 //! Drafting (Q4_DRAFT=mtp, default when the model has its MTP block; Q4_DRAFTS drafts a step, 3): every request
 //! drafts, greedy or sampled, alone or beside others. A verify item's rows are picked one by one exactly as plain
@@ -129,6 +129,9 @@ fn env_on(k: &str, d: bool) -> bool {
 #[derive(Clone, Debug)]
 pub struct Cfg {
     pub piece: usize,
+    /// Q4_PIECE_BUSY (1024): prompt rows a pass beside decoding lanes. 2026-12-06 A/B on GB10 (4 x 8K / 4 x 32K code):
+    /// 256 -> 1024 reads all prompts in 11.3 s instead of 20.9 s and 43.5 s instead of 59.9 s; a decoding lane pauses
+    /// up to ~0.4 s (p95 0.37 s, was 0.18 s) while a 30K prompt is read. Bits do not depend on it (pieces end on GRID).
     pub piece_busy: usize,
     pub draft: bool,
     /// which drafter: "mtp" or "dflash" (when `draft`)
@@ -174,7 +177,7 @@ impl Cfg {
         let draft = std::env::var("Q4_DRAFT").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_else(|_| "mtp".into());
         Cfg {
             piece: (envu("Q4_PIECE", 4096).min(4096) / GRID).max(1) * GRID,
-            piece_busy: (envu("Q4_PIECE_BUSY", 256) / GRID).max(1) * GRID,
+            piece_busy: (envu("Q4_PIECE_BUSY", 1024) / GRID).max(1) * GRID,
             draft: matches!(draft.as_str(), "mtp" | "1" | "on" | "auto" | "dflash" | "both"),
             drafts: envu("Q4_DRAFTS", if draft == "dflash" || draft == "both" { 7 } else { 3 }).clamp(1, 15),
             drafter: if draft == "dflash" || draft == "both" { "dflash".into() } else { "mtp".into() },

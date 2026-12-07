@@ -36,6 +36,9 @@ unsafe fn stream_sum(v: f32, red: Shared<f32>) -> f32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_ple_post(res: *mut f32, key: *const f32, value: *const f32, nk: *const f32,
     nq: *const f32, nc: *const f32, conv_w: *const f32, hist: *mut f32, cn: *mut f32, rows: u32, ro: u32, eps: f32, fl: u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let red: Shared<f32> = static_shared!(q4f_ple_red, f32, 32 * 4);
     let t = tid_x();
     let s = t / 256;

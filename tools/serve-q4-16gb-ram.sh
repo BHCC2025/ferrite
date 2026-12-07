@@ -118,6 +118,11 @@ export Q4_DFLASH_F8=${Q4_DFLASH_F8:-0}
 export Q4_GRAPH=${Q4_GRAPH:-0} Q4_GDN_PRE=${Q4_GDN_PRE:-0} Q4_GDN_OVL=${Q4_GDN_OVL:-0} Q4_RES_BF16=${Q4_RES_BF16:-0}
 export Q4_ARGMAX2=${Q4_ARGMAX2:-0} Q4_DFLASH_GRAPH=${Q4_DFLASH_GRAPH:-0} Q4_DFLASH_QKV=${Q4_DFLASH_QKV:-0} Q4_DFLASH_F8L=${Q4_DFLASH_F8L:-0}
 export Q4_DFLASH_HEAD=${Q4_DFLASH_HEAD:-lin} Q4_DFLASH_TOPK_PARTS=${Q4_DFLASH_TOPK_PARTS:-0} Q4F_HC_FRONT=${Q4F_HC_FRONT:-0} Q4F_ATTN_SEL1=${Q4F_ATTN_SEL1:-0}
+# 0.12.0 release settings: programmatic dependent launch, the one-launch MoE tail and the 131072-token DFlash2 draft vocabulary are not
+# used on this machine yet
+export Q4_PDL=${Q4_PDL:-0} Q4_DFLASH_VOCAB=${Q4_DFLASH_VOCAB:-248320} Q4F_MOE_TAIL=${Q4F_MOE_TAIL:-0}
+# 0.12.1: the 1024-row prompt piece beside decoding lanes is measured on the DGX Spark only; this machine keeps 256
+export Q4_PIECE_BUSY=${Q4_PIECE_BUSY:-256}
 case ${Q4_CACHE:-1} in 0|1) export Q4_CACHE=${Q4_CACHE:-1} ;; *) die "Q4_CACHE is 1 or 0, not '$Q4_CACHE'" ;; esac
 
 # host RAM: the PLE table (20.5 GB), the embedding (1 GB), the RAM experts (1.77 MB each), the park pool, headroom

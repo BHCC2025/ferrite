@@ -1776,6 +1776,12 @@ fn main() -> Result<()> {
         }
         s.sync()?;
         println!("hc16 rows {m} done");
+    } else if what == "pdl" {
+        check_pdl(&mut q, &s, &mut rng, &mut rep)?;
+    } else if what == "f4head" {
+        check_f4head(&q, &s, &mut rng, &mut rep)?;
+    } else if what == "shapes" {
+        check_shapes(&q, &s, &mut rng, &mut rep)?;
     } else if what == "lgroute" {
         check_lgroute(&q, &s, &mut rng, &mut rep)?;
     } else if what == "gdnfused" {
@@ -2440,10 +2446,13 @@ fn check_hcfront(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result
             let nlo = LOWRANK + if with_inj { HC } else { 0 };
             for m in [1usize, 3, 4, 8, 16, 17, 32] {
                 let mut outs = vec![];
-                for (on, cb) in [(false, cb0), (true, cb0), (true, cb0), (true, 8), (true, 33), (true, 264), (true, 1000), (true, 1004)] {
+                for (on, cb) in [(false, cb0), (true, cb0), (true, cb0), (true, 8), (true, 33), (true, 264), (true, 1000), (true, 1004),
+                    (true, 2022), (true, 2008), (true, 2024), (true, 2116), (true, 2104)] {
+                    // 20xx: Q4F_HC_DEEP with cb xx; 21xx: deep, cb default, rpb xx
                     q.hc_front_on.set(on);
-                    q.hc_cb.set(if cb >= 1000 { cb0 } else { cb });
-                    q.hc_rpb.set(match cb { 1000 => 4, 1004 => 16, _ => 8 });
+                    q.hc_deep.set(cb >= 2000);
+                    q.hc_cb.set(match cb { 1000 | 1004 | 2100.. => cb0, 2000.. => cb - 2000, _ => cb });
+                    q.hc_rpb.set(match cb { 1000 => 4, 1004 => 16, 2100.. => cb - 2100, _ => 8 });
                     ws.xn.copy_from(&vec![f32::NAN; ws.xn.len()])?;
                     ws.lo.copy_from(&vec![f32::NAN; ws.lo.len()])?;
                     mixed.copy_from(&vec![f32::NAN; mixed.len()])?;
@@ -2464,7 +2473,9 @@ fn check_hcfront(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result
                         if with_inj { ij[..m * HC].to_vec() } else { vec![] }));
                 }
                 let tag = format!("hc_bf16 {} res_bf16 {} inject {} rows {m}", hb as u8, rbf as u8, with_inj as u8);
-                for (k, what) in [(1usize, "cb default"), (2, "repeat"), (3, "cb 8"), (4, "cb 33"), (5, "cb 264"), (6, "rpb 4"), (7, "rpb 16")] {
+                q.hc_deep.set(false);
+                for (k, what) in [(1usize, "cb default"), (2, "repeat"), (3, "cb 8"), (4, "cb 33"), (5, "cb 264"), (6, "rpb 4"), (7, "rpb 16"),
+                    (8, "deep cb 22"), (9, "deep cb 8"), (10, "deep cb 24"), (11, "deep rpb 16"), (12, "deep rpb 4")] {
                     let (a, b) = (&outs[0], &outs[k]);
                     let same = |x: &Vec<f32>, y: &Vec<f32>| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits());
                     let ok = same(&a.0, &b.0) && same(&a.1, &b.1) && same(&a.2, &b.2) && same(&a.3, &b.3);
@@ -2495,12 +2506,30 @@ fn check_hcfront(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result
         for (on, rpb) in [(false, 8), (true, 8), (true, 16), (true, 4), (false, 8), (true, 4), (true, 16), (true, 8)] {
             q.hc_front_on.set(on);
             q.hc_rpb.set(rpb);
+            q.hc_deep.set(false);
             let it = 240;
             let us = timed(s, it, |i| unsafe { q.hc_mix_inj(s, &ws, &sets[i % 6], rh.ptr(), mixed.ptr(), D, m, 1e-6, dinj.ptr(), HC).map(|_| ()) })?
                 * 1000.0 / it as f64;
             line += &format!(" {} {us:.1};", if on { format!("front/{rpb}") } else { "old".into() });
         }
         println!("{line}");
+        // Q4F_HC_DEEP against the default front (rpb 16 above 8 rows), A B B A twice, with and without PDL
+        for pdl in [false, true] {
+            q.pdl.set(pdl);
+            q.hc_front_on.set(true);
+            q.hc_rpb.set(16);
+            let mut line = format!("  hc mix rows {m} deep vs default{}, us a call:", if pdl { " (PDL, early loads)" } else { "" });
+            for deep in [false, true, true, false, false, true, true, false] {
+                q.hc_deep.set(deep);
+                let it = 240;
+                let us = timed(s, it, |i| unsafe { q.hc_mix_inj(s, &ws, &sets[i % 6], rh.ptr(), mixed.ptr(), D, m, 1e-6, dinj.ptr(), HC).map(|_| ()) })?
+                    * 1000.0 / it as f64;
+                line += &format!(" {} {us:.1};", if deep { "deep" } else { "default" });
+            }
+            println!("{line}");
+        }
+        q.pdl.set(false);
+        q.hc_deep.set(false);
         // the two kernels alone
         let mut line = format!("  rows {m} alone:");
         for which in 0..4 {
@@ -2903,7 +2932,9 @@ fn check_moetail(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result
     let res: Vec<f32> = rng.f_vec(MAXROWS * HCD, 3.0).iter().map(|&v| refs::rb(v)).collect();
     let lo = rng.f_vec(MAXROWS * LO_LD, 2.0);
     let ws = Ws::new()?;
-    let (hb0, rb0, mt0) = (q.hc_bf16.get(), q.res_bf16.get(), q.moe_tail_on.get());
+    let (hb0, rb0, mt0, mr0) = (q.hc_bf16.get(), q.res_bf16.get(), q.moe_tail_on.get(), q.moe_tail_rows.get());
+    // every row count below runs the tail when on (the served default caps it at 4 rows)
+    q.moe_tail_rows.set(usize::MAX);
     let mut fails = 0;
     for (hb, rbf) in [(false, false), (true, false), (true, true)] {
         q.hc_bf16.set(hb);
@@ -2955,6 +2986,7 @@ fn check_moetail(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result
     q.hc_bf16.set(hb0);
     q.res_bf16.set(rb0);
     q.moe_tail_on.set(mt0);
+    q.moe_tail_rows.set(mr0);
     Ok(())
 }
 
@@ -3119,5 +3151,583 @@ fn check_lgroute(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result
     q.lg_route_on.set(on0);
     q.hc_bf16.set(hb0);
     q.res_bf16.set(rb0);
+    Ok(())
+}
+
+/// The live decode GEMV shapes (Qwen4-35B, 87cd04c survey) through q4f_gemv_tc (8-warp blocks) and q4f_gemv_tc_g*
+/// (one 16-column group a block, Q4F_TC_GEOM), bitwise per epilogue and row count, then A B B A timings with weight
+/// sets rotating past L2 (env SHAPES_ROWS, default 1,4,8,16; SHAPES_ONLY: a name substring).
+fn check_shapes(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result<()> {
+    println!("shapes: q4f_gemv_tc vs one group a block (q4f_gemv_tc_g*), bitwise + A B B A");
+    let rows_list: Vec<usize> = std::env::var("SHAPES_ROWS").ok().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+        .unwrap_or(vec![1, 4, 8, 16]);
+    let only = std::env::var("SHAPES_ONLY").unwrap_or_default();
+    // name, segment widths, k, epilogue kind (0 set, 1 acc, 2 silu seg0, 3 hc combine)
+    let shapes: Vec<(&str, Vec<usize>, usize, u32)> = vec![
+        ("gdn in_proj", vec![12352], 2048, 0),
+        ("attn qkv", vec![9216], 2048, 0),
+        ("gdn out_proj + hc combine", vec![2048], 4096, 3),
+        ("router + shared g/u", vec![256, 1, 1024], 2048, 0),
+        ("shared down", vec![2048], 512, 0),
+        ("silu seg0 (gate/up)", vec![1024, 1024], 2048, 2),
+        ("acc", vec![2048], 2048, 1),
+        ("lm_head", vec![248320], 2048, 0),
+    ];
+    let g0 = q.tc_geom.get();
+    let (hb0, rb0) = (q.hc_bf16.get(), q.res_bf16.get());
+    for (name, segw, k, ek) in shapes {
+        if !only.is_empty() && !name.contains(only.as_str()) {
+            continue;
+        }
+        let n: usize = segw.iter().sum();
+        if n < q.tc_min_n {
+            println!("  {name}: n {n} below tc_min_n, skipped");
+            continue;
+        }
+        let bytes = n * k * 2;
+        let sets = (64usize << 20).div_ceil(bytes).clamp(1, 8);
+        let ws: Vec<Vec<DeviceBuffer<u16>>> = (0..sets).map(|_| segw.iter().map(|&w| DeviceBuffer::from_slice(&rng.bf_vec(w * k, 0.02))).collect::<Result<Vec<_>, _>>())
+            .collect::<Result<_, _>>()?;
+        let x = up_f(&rng.f_vec(MAXROWS * k, 1.0))?;
+        let inj = up_f(&rng.f_vec(MAXROWS * 4, 2.0))?;
+        let ldy = if ek == 3 { 4 * n } else { n };
+        let y0: Vec<f32> = rng.f_vec(MAXROWS * ldy, 1.0).iter().map(|&v| refs::rb(v)).collect();
+        let epi = |_: usize| match ek { 1 => Epi::Acc, 2 => Epi::SiluSeg0, 3 => Epi::HcCombine { inj: inj.ptr(), ldi: 4 }, _ => Epi::Set };
+        let ks = ks_tc(n, k);
+        let combos: Vec<(bool, bool)> = if ek == 3 { vec![(false, false), (true, false), (true, true)] } else { vec![(false, false)] };
+        for (hb, rbf) in combos {
+            q.hc_bf16.set(hb);
+            q.res_bf16.set(rbf);
+            for &m in &[1usize, 3, 8, 16, 17, 32] {
+                let mut outs = vec![];
+                for geo in [0usize, 1, 1] {
+                    q.tc_geom.set(geo);
+                    let (yf, yh) = (up_f(&y0)?, up_h(&y0)?);
+                    let yp = if ek == 3 && rbf { yh.ptr() } else { yf.ptr() };
+                    let segs: Vec<(DevPtr, usize)> = ws[0].iter().zip(&segw).map(|(b, &w)| (b.ptr(), w)).collect();
+                    unsafe { q.gemv(s, yp, ldy, x.ptr(), k, m, k, &segs, ks, 1.0, epi(0))? };
+                    s.sync()?;
+                    let v: Vec<u32> = if ek == 3 && rbf { yh.to_vec()?.iter().map(|&v| v as u32).collect() } else {
+                        yf.to_vec()?.iter().map(|v| v.to_bits()).collect() };
+                    outs.push(v);
+                }
+                for (kk, what) in [(1usize, "group blocks"), (2, "group blocks repeat")] {
+                    rep.flag(outs[kk] == outs[0], &format!("shapes {name} rows {m} hc_bf16 {hb} res_bf16 {rbf} {what}: differs from q4f_gemv_tc"));
+                }
+            }
+        }
+        q.hc_bf16.set(true);
+        q.res_bf16.set(true);
+        let yh = up_h(&y0)?;
+        let yf = up_f(&y0)?;
+        for &m in &rows_list {
+            let mut line = format!("  {name} n {n} k {k} ks {ks} rows {m} ({sets} sets, {:.1} MB), us (GB/s):", bytes as f64 / 1e6);
+            for geo in [0usize, 1, 1, 0, 0, 1] {
+                q.tc_geom.set(geo);
+                let it = if bytes > (256 << 20) { 6 } else { 60 };
+                let us = timed(s, it, |i| unsafe {
+                    let segs: Vec<(DevPtr, usize)> = ws[i % sets].iter().zip(&segw).map(|(b, &w)| (b.ptr(), w)).collect();
+                    let yp = if ek == 3 { yh.ptr() } else { yf.ptr() };
+                    q.gemv(s, yp, ldy, x.ptr(), k, m, k, &segs, ks, 1.0, epi(0))
+                })? * 1000.0 / it as f64;
+                line += &format!(" {} {us:.1} ({:.0});", if geo == 0 { "8w" } else { "grp" }, bytes as f64 / us / 1e3);
+            }
+            println!("{line}");
+        }
+    }
+    q.tc_geom.set(g0);
+    q.hc_bf16.set(hb0);
+    q.res_bf16.set(rb0);
+    Ok(())
+}
+
+/// NVFP4 drafter head: q4f_f4_quant + q4f_gemv_f4 against an f64 reference over the dequantised copy (the kernel's
+/// own arithmetic error), the copy's weight error and logit error against the bf16 rows (next to e4m3's), then
+/// A B B A timings e4m3 vs NVFP4 over the full vocabulary and the 65536 / 131072 prefixes at 7..28 draft rows.
+fn check_f4head(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result<()> {
+    println!("f4head: q4f_gemv_f4 (NVFP4 drafter head) vs reference; e4m3 vs NVFP4 timings");
+    let k = 2048usize;
+    let n = 16384usize;
+    // lm_head-like rows: N(0, 0.02) with a few larger entries
+    let wv: Vec<u16> = rng.f_vec(n * k, 0.02).iter().enumerate()
+        .map(|(i, &g)| refs::to_bf(if i % 997 == 0 { g * 8.0 } else { g })).collect();
+    let w = DeviceBuffer::from_slice(&wv)?;
+    let (qb, bs, qs) = (DeviceBuffer::<u8>::zeroed(n * k / 2)?, DeviceBuffer::<u8>::zeroed(n * k / 16)?, DeviceBuffer::<f32>::zeroed(n)?);
+    let (q8, s8) = (DeviceBuffer::<u8>::zeroed(n * k)?, DeviceBuffer::<f32>::zeroed(n)?);
+    unsafe {
+        q.f4_copy(s, qb.ptr(), bs.ptr(), qs.ptr(), w.ptr(), n, k)?;
+        q.f8_copy(s, q8.ptr(), s8.ptr(), w.ptr(), n, k)?;
+    }
+    s.sync()?;
+    let (cq, cb, cs) = (qb.to_vec()?, bs.to_vec()?, qs.to_vec()?);
+    let e2 = [0.0f64, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let e4 = |b: u8| -> f64 {
+        let (e, m) = (((b >> 3) & 15) as i32, (b & 7) as f64);
+        if e == 0 { m / 512.0 } else { (1.0 + m / 8.0) * 2f64.powi(e - 7) }
+    };
+    // dequantised rows without the row scale (what the kernel multiplies), and with it (the weight estimate)
+    let mut wd = vec![0.0f64; n * k];
+    let (mut se, mut sw) = (0.0f64, 0.0f64);
+    for r in 0..n {
+        for j in 0..k {
+            let c = (cq[r * k / 2 + j / 2] >> (4 * (j % 2))) & 15;
+            let v = e2[(c & 7) as usize] * if c & 8 != 0 { -1.0 } else { 1.0 };
+            wd[r * k + j] = v * e4(cb[r * k / 16 + j / 16]);
+            let wt = refs::bf(wv[r * k + j]) as f64;
+            let est = wd[r * k + j] * cs[r] as f64;
+            se += (est - wt) * (est - wt);
+            sw += wt * wt;
+        }
+    }
+    println!("  weights: NVFP4 relative rms error {:.4}", (se / sw).sqrt());
+    for m in [7usize, 14, 28] {
+        let xv = rng.f_vec(m * k, 1.0);
+        let x = up_f(&xv)?;
+        let (y4, y8, yb) = (DeviceBuffer::<f32>::zeroed(m * n)?, DeviceBuffer::<f32>::zeroed(m * n)?, DeviceBuffer::<f32>::zeroed(m * n)?);
+        unsafe {
+            q.head_gemv_f4(s, y4.ptr(), n, x.ptr(), k, m, k, qb.ptr(), bs.ptr(), qs.ptr(), n, 1.0)?;
+            q.head_gemv(s, y8.ptr(), n, x.ptr(), k, m, k, q8.ptr(), n, 1.0, Some(s8.ptr()))?;
+            q.head_gemv(s, yb.ptr(), n, x.ptr(), k, m, k, w.ptr(), n, 1.0, None)?;
+        }
+        s.sync()?;
+        let (g4, g8, gb) = (y4.to_vec()?, y8.to_vec()?, yb.to_vec()?);
+        let (mut emax, mut rr) = (0.0f64, 0.0f64);
+        let (mut e4s, mut e8s, mut bs2) = (0.0f64, 0.0f64, 0.0f64);
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0.0f64;
+                for j in 0..k {
+                    acc += wd[c * k + j] * xv[r * k + j] as f64;
+                }
+                let yr = acc * cs[c] as f64;
+                emax = emax.max((g4[r * n + c] as f64 - yr).abs());
+                rr += yr * yr;
+                let b = gb[r * n + c] as f64;
+                e4s += (g4[r * n + c] as f64 - b).powi(2);
+                e8s += (g8[r * n + c] as f64 - b).powi(2);
+                bs2 += b * b;
+            }
+        }
+        let rms = (rr / (m * n) as f64).sqrt();
+        let ok = emax <= 1e-4 * rms;
+        rep.flag(ok, &format!("f4head rows {m}: kernel error {emax:.3e} > 1e-4 x rms {rms:.3e}"));
+        println!("  rows {m}: kernel max error {emax:.2e} (rms {rms:.2e}); logits vs bf16 rows, relative rms: NVFP4 {:.4}, e4m3 {:.4}",
+            (e4s / bs2).sqrt(), (e8s / bs2).sqrt());
+        // x rounded once to bf16 (Q4_DFLASH_X1): the extra logit error of each head
+        q.head_x1.set(true);
+        unsafe {
+            q.head_gemv_f4(s, y4.ptr(), n, x.ptr(), k, m, k, qb.ptr(), bs.ptr(), qs.ptr(), n, 1.0)?;
+            q.head_gemv(s, y8.ptr(), n, x.ptr(), k, m, k, q8.ptr(), n, 1.0, Some(s8.ptr()))?;
+        }
+        s.sync()?;
+        q.head_x1.set(false);
+        let (h4, h8) = (y4.to_vec()?, y8.to_vec()?);
+        let (mut x4, mut x8) = (0.0f64, 0.0f64);
+        for i in 0..m * n {
+            x4 += (h4[i] as f64 - gb[i] as f64).powi(2);
+            x8 += (h8[i] as f64 - gb[i] as f64).powi(2);
+        }
+        println!("  rows {m}, x in bf16 (X1): logits vs bf16 rows, relative rms: NVFP4 {:.4}, e4m3 {:.4}", (x4 / bs2).sqrt(), (x8 / bs2).sqrt());
+    }
+    // timings over the real vocabulary size (random rows; the cost does not depend on the values)
+    let nv = 248320usize;
+    let wbig = DeviceBuffer::from_slice(&(0..nv * k).map(|i| refs::to_bf(((i % 251) as f32 - 125.0) * 1e-4)).collect::<Vec<u16>>())?;
+    let (bq, bb, bsc) = (DeviceBuffer::<u8>::zeroed(nv * k / 2)?, DeviceBuffer::<u8>::zeroed(nv * k / 16)?, DeviceBuffer::<f32>::zeroed(nv)?);
+    let (b8, b8s) = (DeviceBuffer::<u8>::zeroed(nv * k)?, DeviceBuffer::<f32>::zeroed(nv)?);
+    unsafe {
+        q.f4_copy(s, bq.ptr(), bb.ptr(), bsc.ptr(), wbig.ptr(), nv, k)?;
+        q.f8_copy(s, b8.ptr(), b8s.ptr(), wbig.ptr(), nv, k)?;
+    }
+    s.sync()?;
+    drop(wbig);
+    let x = up_f(&rng.f_vec(32 * k, 1.0))?;
+    let y = DeviceBuffer::<f32>::zeroed(32 * nv)?;
+    for hv in [nv, 131072, 65536] {
+        for m in [7usize, 14, 28] {
+            let mut line = format!("  head n {hv} rows {m}, us:");
+            for (f4, x1) in [(false, false), (true, false), (false, true), (true, true), (true, true), (false, true), (true, false), (false, false)] {
+                q.head_x1.set(x1);
+                let it = 12;
+                let us = timed(s, it, |_| unsafe {
+                    if f4 {
+                        q.head_gemv_f4(s, y.ptr(), hv, x.ptr(), k, m, k, bq.ptr(), bb.ptr(), bsc.ptr(), hv, 1.0)
+                    } else {
+                        q.head_gemv(s, y.ptr(), hv, x.ptr(), k, m, k, b8.ptr(), hv, 1.0, Some(b8s.ptr()))
+                    }
+                })? * 1000.0 / it as f64;
+                let bytes = if f4 { hv * (k / 2 + k / 16 + 4) } else { hv * (k + 4) };
+                line += &format!(" {}{} {us:.0} ({:.0} GB/s);", if f4 { "f4" } else { "e4m3" }, if x1 { "-x1" } else { "" }, bytes as f64 / us / 1e3);
+                q.head_x1.set(false);
+            }
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+static K_Q4F_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/k_q4f.ptx"));
+
+/// The PDL rule in one kernel's PTX, on every path from the entry: until a griddepcontrol.wait only weight loads
+/// (ld.global.nc.L1::no_allocate), prefetches, param / shared / local / const traffic and arithmetic; no store, atomic,
+/// call or other global or generic load (branches followed, each label once). A call into core::panicking ends the path:
+/// the kernel panic handler is a trap (.noreturn), so nothing after it runs. Comments are stripped first (a label line
+/// may carry one). Ok(line of the first wait) or Err(reason).
+fn pdl_scan(ptx: &str, name: &str) -> std::result::Result<usize, String> {
+    let key = format!(".entry {name}(");
+    let st = ptx.find(&key).ok_or("not in the PTX")?;
+    let rest = &ptx[st + key.len()..];
+    let end = rest.find(".entry ").unwrap_or(rest.len());
+    let body: Vec<&str> = rest[..end].lines().map(|l| l.split("//").next().unwrap_or("").trim()).collect();
+    let w = body.iter().position(|l| l.starts_with("griddepcontrol.wait")).ok_or("no griddepcontrol.wait")?;
+    let label = |l: &str| l.strip_suffix(':').filter(|x| x.starts_with('$') || x.starts_with("LBB")).map(|x| x.to_string());
+    let pos: std::collections::HashMap<String, usize> = body.iter().enumerate().filter_map(|(i, l)| label(l).map(|x| (x, i))).collect();
+    let op_of = |l: &str| -> (bool, String) {
+        let mut tk = l.split_whitespace();
+        let first = tk.next().unwrap_or("");
+        if first.starts_with('@') { (true, tk.next().unwrap_or("").to_string()) } else { (false, first.to_string()) }
+    };
+    let bad_mem = |op: &str| -> bool {
+        if op.starts_with("st.") || op.starts_with("atom.") || op.starts_with("red.") || op.starts_with("cp.") || op == "call"
+            || op.starts_with("call.") || op.starts_with("mbarrier") || op.starts_with("multimem") {
+            return !(op.starts_with("st.shared") || op.starts_with("st.local") || op.starts_with("st.param"));
+        }
+        if op.starts_with("ld.") {
+            return !(op.starts_with("ld.param") || op.starts_with("ld.shared") || op.starts_with("ld.local") || op.starts_with("ld.const")
+                || op.starts_with("ld.global.nc.L1::no_allocate"));
+        }
+        false
+    };
+    // the body starts after the parameter list: the first line that is "{"
+    let start = body.iter().position(|l| *l == "{").ok_or("no body")?;
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![start];
+    while let Some(mut i) = todo.pop() {
+        while i < body.len() {
+            let l = body[i];
+            if l.starts_with("griddepcontrol.wait") {
+                break;
+            }
+            if let Some(lb) = label(l) {
+                if !seen.insert(lb) {
+                    break;
+                }
+                i += 1;
+                continue;
+            }
+            if l.is_empty() || l.starts_with("//") {
+                i += 1;
+                continue;
+            }
+            let (pred, op) = op_of(l);
+            if op.starts_with("ret") || op.starts_with("exit") {
+                if pred {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if op.starts_with("call") && l.contains("core9panicking") {
+                break;
+            }
+            if bad_mem(&op) {
+                return Err(format!("line {i} reached before a wait: {l}"));
+            }
+            if op.starts_with("bra") {
+                let t = l.split_whitespace().last().unwrap_or("").trim_end_matches(';').to_string();
+                let tp = *pos.get(&t).ok_or(format!("branch to unknown label {t}"))?;
+                todo.push(tp);
+                if !pred {
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    Ok(w)
+}
+
+/// PDL (Q4_PDL): (1) the PTX rule for every kernel in PDL_KERNELS; (2) the harness sees PDL overlap at all (a kernel
+/// with no wait reads the stale input, eager and in a graph); (3) the kernels with work before the wait (the GEMVs and
+/// the drafter heads) behind a delay kernel that fills their input late: bits equal to PDL off, no early write;
+/// (4) A B B A timing of a decode GEMV chain, eager and graphed: PDL off, on, on with an L2 prefetch of 2 / 4 / 8 steps.
+fn check_pdl(q: &mut Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result<()> {
+    println!("pdl: PTX rule, harness, delayed-input bits, timing");
+    for name in PDL_KERNELS {
+        match pdl_scan(K_Q4F_PTX, name) {
+            Ok(w) => println!("  ptx {name}: wait at line {w}, rule holds"),
+            Err(e) => rep.flag(false, &format!("pdl ptx {name}: {e}")),
+        }
+    }
+    let delay = q.module.function("q4f_pdl_delay")?;
+    let bad = q.module.function("q4f_pdl_bad")?;
+    const NS: u32 = 300_000;
+    const GARB: u32 = 0x7fc0_dead;
+    const SENT: u32 = 0x5a5a_5a5a;
+    // (2) harness
+    let nb = 4096usize;
+    let good: Vec<u32> = (0..nb as u32).map(|i| i.wrapping_mul(2654435761)).collect();
+    let gsrc = DeviceBuffer::from_slice(&good)?;
+    let xb = DeviceBuffer::<u32>::zeroed(nb)?;
+    let yb = DeviceBuffer::<u32>::zeroed(nb)?;
+    let none = DeviceBuffer::<u32>::zeroed(1)?;
+    for graph in [false, true] {
+        s.memset_d32(xb.ptr(), GARB, nb)?;
+        s.memset_d32(yb.ptr(), SENT, nb)?;
+        let enq = |s: &Stream| -> Result<()> {
+            unsafe {
+                s.launch(&delay, 1u32, 256u32, 0, (xb.ptr(), gsrc.ptr(), nb as u32, none.ptr(), none.ptr(), 0u32, NS))?;
+                s.launch_pdl(&bad, nb.div_ceil(256) as u32, 256u32, 0, (yb.ptr(), xb.ptr(), nb as u32))?;
+            }
+            Ok(())
+        };
+        if graph {
+            s.sync()?;
+            s.begin_capture()?;
+            enq(s)?;
+            let g = s.end_capture()?;
+            g.launch(s)?;
+        } else {
+            enq(s)?;
+        }
+        s.sync()?;
+        let y = yb.to_vec()?;
+        let stale = y.iter().filter(|&&v| v == GARB).count();
+        println!("  harness ({}): the no-wait kernel read {stale} of {nb} inputs before they were written", if graph { "graph" } else { "eager" });
+        rep.flag(stale > 0, &format!("pdl harness ({}): no overlap seen, the delayed-input cases would prove nothing", if graph { "graph" } else { "eager" }));
+    }
+    // (3) delayed input: run `f` with PDL off (reference), then on behind q4f_pdl_delay with x garbage until the delay ends
+    let case = |q: &Q4f, label: &str, xg: &DeviceBuffer<f32>, x: &DeviceBuffer<f32>, y: &DeviceBuffer<f32>, f: &dyn Fn(&Q4f) -> Result<()>,
+                rep: &mut Report| -> Result<()> {
+        let (nx, ny) = (x.len(), y.len());
+        let snap = DeviceBuffer::<u32>::zeroed(ny)?;
+        q.pdl.set(false);
+        fe_cuda::memcpy_dtod(x.ptr(), xg.ptr(), nx * 4)?;
+        s.memset_d32(y.ptr(), SENT, ny)?;
+        f(q)?;
+        s.sync()?;
+        let r0 = y.to_vec()?;
+        for graph in [false, true] {
+            q.pdl.set(true);
+            s.memset_d32(x.ptr(), GARB, nx)?;
+            s.memset_d32(y.ptr(), SENT, ny)?;
+            s.sync()?;
+            let enq = |s: &Stream| -> Result<()> {
+                unsafe { s.launch(&delay, 1u32, 256u32, 0, (x.ptr(), xg.ptr(), nx as u32, snap.ptr(), y.ptr(), ny as u32, NS))? };
+                f(q)
+            };
+            if graph {
+                s.begin_capture()?;
+                enq(s)?;
+                let g = s.end_capture()?;
+                g.launch(s)?;
+            } else {
+                enq(s)?;
+            }
+            s.sync()?;
+            q.pdl.set(false);
+            let r1 = y.to_vec()?;
+            let sn = snap.to_vec()?;
+            let diff = r0.iter().zip(&r1).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            let early = sn.iter().filter(|&&v| v != SENT).count();
+            println!("  {label} ({}): {diff} of {ny} outputs differ from PDL off; {early} written before the input", if graph { "graph" } else { "eager" });
+            rep.flag(diff == 0 && early == 0, &format!("pdl {label}: {diff} differ, {early} early writes"));
+        }
+        Ok(())
+    };
+    let k = 2048usize;
+    for (n, rows, tc, ks, pf) in [(12352usize, 1usize, true, 0u32, 0u32), (12352, 16, true, 0, 4), (2048, 1, true, 0, 2), (1281, 3, true, 0, 8),
+        (2048, 8, false, 0, 0), (512, 1, false, 0, 0)] {
+        let wv = DeviceBuffer::from_slice(&rng.bf_vec(n * k, 0.02))?;
+        let xg = up_f(&rng.f_vec(rows * k, 1.0))?;
+        let x = DeviceBuffer::<f32>::zeroed(rows * k)?;
+        let y = DeviceBuffer::<f32>::zeroed(rows * n)?;
+        let _ = ks;
+        for geo in if tc { vec![0usize, 1] } else { vec![0] } {
+            q.tc_geom.set(geo);
+            q.pdl_pf.set(pf);
+            let tcmin = q.tc_min_n;
+            // the FMA path: every n below tc_min_n
+            q.tc_min_n = if tc { 0 } else { usize::MAX };
+            let f = |q: &Q4f| -> Result<()> {
+                unsafe { q.gemv(s, y.ptr(), n, x.ptr(), k, rows, k, &[(wv.ptr(), n)], ks_for(n, k), 1.0, Epi::Set) }
+            };
+            case(q, &format!("gemv n {n} rows {rows} {} geo {geo} pf {pf}", if tc { "tc" } else { "fma" }), &xg, &x, &y, &f, rep)?;
+            q.tc_min_n = tcmin;
+        }
+        q.tc_geom.set(0);
+        q.pdl_pf.set(0);
+    }
+    // drafter heads over 16384 rows: bf16 tc32, e4m3, NVFP4
+    let (n, rows) = (16384usize, 14usize);
+    let wv = DeviceBuffer::from_slice(&rng.bf_vec(n * k, 0.02))?;
+    let (q8, s8) = (DeviceBuffer::<u8>::zeroed(n * k)?, DeviceBuffer::<f32>::zeroed(n)?);
+    let (q4, b4, s4) = (DeviceBuffer::<u8>::zeroed(n * k / 2)?, DeviceBuffer::<u8>::zeroed(n * k / 16)?, DeviceBuffer::<f32>::zeroed(n)?);
+    unsafe {
+        q.f8_copy(s, q8.ptr(), s8.ptr(), wv.ptr(), n, k)?;
+        q.f4_copy(s, q4.ptr(), b4.ptr(), s4.ptr(), wv.ptr(), n, k)?;
+    }
+    let xg = up_f(&rng.f_vec(rows * k, 1.0))?;
+    let x = DeviceBuffer::<f32>::zeroed(rows * k)?;
+    let y = DeviceBuffer::<f32>::zeroed(rows * n)?;
+    case(q, "head tc32", &xg, &x, &y, &|q: &Q4f| unsafe { q.head_gemv(s, y.ptr(), n, x.ptr(), k, rows, k, wv.ptr(), n, 1.0, None) }, rep)?;
+    case(q, "head e4m3", &xg, &x, &y, &|q: &Q4f| unsafe { q.head_gemv(s, y.ptr(), n, x.ptr(), k, rows, k, q8.ptr(), n, 1.0, Some(s8.ptr())) }, rep)?;
+    case(q, "head nvfp4", &xg, &x, &y, &|q: &Q4f| unsafe {
+        q.head_gemv_f4(s, y.ptr(), n, x.ptr(), k, rows, k, q4.ptr(), b4.ptr(), s4.ptr(), n, 1.0) }, rep)?;
+    drop((wv, q8, s8, q4, b4, s4));
+    // (3b) the hc front + upmix16 (f32 residual) behind the delay kernel, early weights off / on, rows 1 and 16
+    q.hc_bf16.set(false);
+    q.res_bf16.set(false);
+    q.hc_front_on.set(true);
+    let wsb = Ws::new()?;
+    let dn = DeviceBuffer::from_slice(&rng.f_vec(HCD, 1.0))?;
+    let dd = DeviceBuffer::from_slice(&rng.bf_vec(LOWRANK * HCD, 0.02))?;
+    let du = DeviceBuffer::from_slice(&rng.bf_vec(HCD * LOWRANK, 0.1))?;
+    let di = DeviceBuffer::from_slice(&rng.bf_vec(HC * HCD, 0.02))?;
+    let hc = HcW { norm: dn.ptr(), down: dd.ptr(), up: du.ptr(), inject: di.ptr() };
+    for rows in [1usize, 16] {
+        let rg = up_f(&rng.f_vec(rows * HCD, 3.0))?;
+        let rx = DeviceBuffer::<f32>::zeroed(rows * HCD)?;
+        let mixed = DeviceBuffer::<f32>::zeroed(rows * D)?;
+        let dinj = DeviceBuffer::<f32>::zeroed(MAXROWS * HC)?;
+        for (early, deep) in [(false, false), (true, false), (false, true), (true, true)] {
+            q.pdl_hc.set(early);
+            q.hc_deep.set(deep);
+            let f = |q: &Q4f| -> Result<()> {
+                unsafe { q.hc_mix_inj(s, &wsb, &hc, rx.ptr(), mixed.ptr(), D, rows, 1e-6, dinj.ptr(), HC)? };
+                Ok(())
+            };
+            case(q, &format!("hc front + upmix16 rows {rows} early weights {early} deep {deep}"), &rg, &rx, &mixed, &f, rep)?;
+        }
+    }
+    q.pdl_hc.set(true);
+    q.hc_deep.set(false);
+    // (3c) a stream join: the input written late on another stream, joined by an event wait; the GEMV after the join
+    // must not take PDL (fe-cuda launches it as an ordinary launch) and its bits equal PDL off
+    {
+        let (n, rows) = (2048usize, 4usize);
+        let wv = DeviceBuffer::from_slice(&rng.bf_vec(n * k, 0.02))?;
+        let xg = up_f(&rng.f_vec(rows * k, 1.0))?;
+        let x = DeviceBuffer::<f32>::zeroed(rows * k)?;
+        let y = DeviceBuffer::<f32>::zeroed(rows * n)?;
+        let s2 = Stream::new()?;
+        let ev = fe_cuda::Event::new_no_timing()?;
+        q.pdl.set(false);
+        fe_cuda::memcpy_dtod(x.ptr(), xg.ptr(), rows * k * 4)?;
+        unsafe { q.gemv(s, y.ptr(), n, x.ptr(), k, rows, k, &[(wv.ptr(), n)], ks_for(n, k), 1.0, Epi::Set)? };
+        s.sync()?;
+        let r0 = y.to_vec()?;
+        q.pdl.set(true);
+        s.memset_d32(x.ptr(), GARB, rows * k)?;
+        s.memset_d32(y.ptr(), SENT, rows * n)?;
+        s.sync()?;
+        let plain0 = s.pdl_plain();
+        unsafe {
+            // a kernel on s first, so only the join stands between it and the GEMV
+            s.launch(&delay, 1u32, 256u32, 0, (none.ptr(), none.ptr(), 0u32, none.ptr(), none.ptr(), 0u32, 1000u32))?;
+            s2.launch(&delay, 1u32, 256u32, 0, (x.ptr(), xg.ptr(), (rows * k) as u32, none.ptr(), none.ptr(), 0u32, NS))?;
+            s2.record(&ev)?;
+            s.wait(&ev)?;
+            q.gemv(s, y.ptr(), n, x.ptr(), k, rows, k, &[(wv.ptr(), n)], ks_for(n, k), 1.0, Epi::Set)?;
+        }
+        s.sync()?;
+        s2.sync()?;
+        q.pdl.set(false);
+        let r1 = y.to_vec()?;
+        let diff = r0.iter().zip(&r1).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let plain = s.pdl_plain() - plain0;
+        println!("  stream join: {diff} of {} outputs differ from PDL off; {plain} PDL launch(es) after the join ran as ordinary launches", r1.len());
+        rep.flag(diff == 0 && plain == 1, &format!("pdl stream join: {diff} differ, {plain} ordinary launches (want 1)"));
+    }
+    // (4) timing: a decode-layer chain (hc front + upmix16, GDN in_proj, out_proj, hc front + upmix16, router + shared
+    // g/u, shared down) over 2 weight sets x 20, eager and graphed: PDL off; on (no prefetch, hc early off); prefetch 4;
+    // prefetch 4 + hc early; prefetch 8 + hc early
+    let shapes = [(12352usize, 2048usize), (2048, 4096), (1281, 2048), (2048, 512)];
+    let mut gw = Vec::new();
+    let mut hws = Vec::new();
+    for _ in 0..2 {
+        for &(n, kk) in &shapes {
+            gw.push((DeviceBuffer::from_slice(&rng.bf_vec(n * kk, 0.02))?, n, kk));
+        }
+        let mut h2 = Vec::new();
+        for _ in 0..2 {
+            h2.push((DeviceBuffer::from_slice(&rng.bf_vec(LOWRANK * HCD, 0.02))?, DeviceBuffer::from_slice(&rng.bf_vec(HCD * LOWRANK, 0.1))?,
+                DeviceBuffer::from_slice(&rng.bf_vec(HC * HCD, 0.02))?));
+        }
+        hws.push(h2);
+    }
+    let it = 20usize;
+    let bytes: usize = it * (gw.iter().map(|w| w.1 * w.2 * 2).sum::<usize>() / 2 + 2 * (2 * LOWRANK * HCD + HC * HCD) * 2);
+    let xa = up_f(&rng.f_vec(16 * 4096, 1.0))?;
+    let ya = DeviceBuffer::<f32>::zeroed(16 * 12352)?;
+    let rres = up_f(&rng.f_vec(16 * HCD, 3.0))?;
+    let mixed = DeviceBuffer::<f32>::zeroed(16 * D)?;
+    let dinj = DeviceBuffer::<f32>::zeroed(MAXROWS * HC)?;
+    for rows in [1usize, 4] {
+        let run = |q: &Q4f, s: &Stream| -> Result<()> {
+            for i in 0..it {
+                let set = i % 2;
+                for (h, (a, b, c)) in hws[set].iter().enumerate() {
+                    let hc = HcW { norm: dn.ptr(), down: a.ptr(), up: b.ptr(), inject: c.ptr() };
+                    unsafe { q.hc_mix_inj(s, &wsb, &hc, rres.ptr(), mixed.ptr(), D, rows, 1e-6, dinj.ptr(), HC)? };
+                    for (w, n, kk) in &gw[set * 4 + 2 * h..set * 4 + 2 * h + 2] {
+                        unsafe { q.gemv(s, ya.ptr(), *n, xa.ptr(), *kk, rows, *kk, &[(w.ptr(), *n)], ks_for(*n, *kk), 1.0, Epi::Set)? };
+                    }
+                }
+            }
+            Ok(())
+        };
+        // (pdl, pf, early hc weights, Q4F_HC_DEEP)
+        let arms: [(bool, u32, bool, bool); 7] = [(false, 0, false, false), (true, 0, false, false), (true, 4, false, false),
+            (true, 4, true, false), (true, 8, true, false), (false, 0, false, true), (true, 4, true, true)];
+        for graph in [false, true] {
+            let mut gs = Vec::new();
+            for &(on, pf, he, dp) in &arms {
+                q.pdl.set(on);
+                q.pdl_pf.set(pf);
+                q.pdl_hc.set(he);
+                q.hc_deep.set(dp);
+                if graph {
+                    s.sync()?;
+                    s.begin_capture()?;
+                    run(q, s)?;
+                    gs.push(Some(s.end_capture()?));
+                } else {
+                    gs.push(None);
+                }
+            }
+            let mut res = vec![Vec::new(); arms.len()];
+            let order: Vec<usize> = (0..arms.len()).chain((0..arms.len()).rev()).chain(0..arms.len()).chain((0..arms.len()).rev()).collect();
+            for &a in &order {
+                q.pdl.set(arms[a].0);
+                q.pdl_pf.set(arms[a].1);
+                q.pdl_hc.set(arms[a].2);
+                q.hc_deep.set(arms[a].3);
+                let ms = timed(s, 1, |_| match &gs[a] {
+                    Some(g) => Ok(g.launch(s)?),
+                    None => run(q, s),
+                })?;
+                res[a].push(ms * 1000.0);
+            }
+            q.pdl.set(false);
+            q.pdl_pf.set(0);
+            q.pdl_hc.set(true);
+            q.hc_deep.set(false);
+            let mut line = format!("  chain rows {rows} {} ({it} layers, {:.0} MB), us [min med max]:", if graph { "graph" } else { "eager" },
+                bytes as f64 / 1e6);
+            let base = {
+                let mut v = res[0].clone();
+                v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                v[v.len() / 2]
+            };
+            for (a, &(on, pf, he, dp)) in arms.iter().enumerate() {
+                let mut v = res[a].clone();
+                v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+                let med = v[v.len() / 2];
+                line += &format!(" {}: [{:.0} {:.0} {:.0}] {:+.1}%;", format!("{}{}", if on { format!("pdl pf{pf} hc{}", he as u8) } else { "off".into() }, if dp { " deep" } else { "" }), v[0], med,
+                    v[v.len() - 1], (base / med - 1.0) * 100.0);
+            }
+            println!("{line}");
+        }
+    }
     Ok(())
 }

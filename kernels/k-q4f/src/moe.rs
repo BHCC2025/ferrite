@@ -37,6 +37,9 @@ pub const LG_GU: u32 = 257;
 pub unsafe extern "ptx-kernel" fn q4f_moe_route(ids: *mut i32, wts: *mut f32, order: *mut u32, sact: *mut f32,
     lg: *const f32, ldl: u32, rows: u32, xin: *const f32, ldx: u32, in_gu: *const f32, xq: *mut u32, xs: *mut f32, fl: u32,
     emap: *const i32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let pe: Shared<f32> = static_shared!(q4f_route_p, f32, 16 * 256 * 4);
     let sid: Shared<u32> = static_shared!(q4f_route_ids, u32, 128 * 4);
     let w = warp_id();
@@ -215,6 +218,9 @@ unsafe fn order_group(sid: Shared<u32>, t: u32, nr: u32, r0: u32, order: *mut u3
 pub unsafe extern "ptx-kernel" fn q4f_lg_route(lg: *mut f32, ldl: u32, x: *const f32, ldx: u32, rows: u32, k: u32,
     w0: *const u16, n0: u32, w1: *const u16, n1: u32, w2: *const u16, n2: u32, ks: u32, ids: *mut i32, wts: *mut f32,
     order: *mut u32, sact: *mut f32, in_gu: *const f32, xq: *mut u32, xs: *mut f32, fl: u32, cnt: *mut u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let pe: Shared<f32> = static_shared!(q4f_lgr_p, f32, 8 * 256 * 4);
     let sid: Shared<u32> = static_shared!(q4f_lgr_ids, u32, 128 * 4);
     let flag: Shared<u32> = static_shared!(q4f_lgr_flag, u32, 4);
@@ -323,6 +329,9 @@ pub const GU_CPW: u32 = 2;
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_moe_gu(a: *mut f32, x: *const f32, ldx: u32, ids: *const i32, order: *const u32,
     gu_c: *const u8, gu_s: *const u8, gs_gu: *const f32, in_gu: *const f32, pxq: *const u32, pxs: *const f32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let item = *order.add(bid_y() as usize);
     let e = *ids.add(item as usize);
     if e < 0 || e as u32 >= E {
@@ -396,6 +405,9 @@ pub const DN_CPW: u32 = 4;
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_moe_dn(y: *mut f32, a: *const f32, ids: *const i32, order: *const u32,
     dn_c: *const u8, dn_s: *const u8, gs_dn: *const f32, in_dn: *const f32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     dn_body(y, a, ids, order, dn_c, dn_s, gs_dn, in_dn, bid_x(), bid_y());
 }
 
@@ -445,6 +457,9 @@ unsafe fn dn_body(y: *mut f32, a: *const f32, ids: *const i32, order: *const u32
 pub unsafe extern "ptx-kernel" fn q4f_moe_comb(res: *mut f32, y: *const f32, ids: *const i32, wts: *const f32,
     sh: *const f32, lg: *const f32, ldl: u32, inj: *const f32, ldi: u32, moe_out: *mut f32, out_out: *mut f32,
     pos: *const u32, fl: u32, yc: *const u16) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     comb_one::<false>(res, y, ids, wts, sh, lg, ldl, inj, ldi, moe_out, out_out, pos, fl, yc, bid_y(), bid_x() * 256 + tid_x());
 }
 
@@ -542,6 +557,9 @@ pub unsafe extern "ptx-kernel" fn q4f_moe_tail(y: *mut f32, a: *const f32, ids: 
     dn_c: *const u8, dn_s: *const u8, gs_dn: *const f32, in_dn: *const f32, items: u32, sh: *mut f32, sact: *const f32,
     rows: u32, sh_w: *const u16, ks: u32, res: *mut f32, wts: *const f32, lg: *const f32, ldl: u32, inj: *const f32,
     ldi: u32, moe_out: *mut f32, out_out: *mut f32, fl: u32, cnt: *mut u32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let flag: Shared<u32> = static_shared!(q4f_mt_flag, u32, 16 * 4);
     let bx = bid_x();
     let by = bid_y();
@@ -624,6 +642,9 @@ unsafe fn run_of(ids: *const i32, order: *const u32, p: u32, n: u32) -> Option<(
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_moe_gu_g(a: *mut f32, x: *const f32, ldx: u32, ids: *const i32, order: *const u32,
     gu_c: *const u8, gu_s: *const u8, gs_gu: *const f32, in_gu: *const f32, pxq: *const u32, pxs: *const f32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let Some((e, pend)) = run_of(ids, order, bid_y(), gdim_y()) else { return };
     let e = e as usize;
     let l = lane();
@@ -696,6 +717,9 @@ pub unsafe extern "ptx-kernel" fn q4f_moe_gu_g(a: *mut f32, x: *const f32, ldx: 
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn q4f_moe_dn_g(y: *mut f32, a: *const f32, ids: *const i32, order: *const u32,
     dn_c: *const u8, dn_s: *const u8, gs_dn: *const f32, in_dn: *const f32) {
+    // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
     let Some((e, pend)) = run_of(ids, order, bid_y(), gdim_y()) else { return };
     let e = e as usize;
     let l = lane();

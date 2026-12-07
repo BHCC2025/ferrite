@@ -12,6 +12,28 @@ pub type CUstream = *mut c_void;
 pub type CUevent = *mut c_void;
 pub type CUgraph = *mut c_void;
 pub type CUgraphExec = *mut c_void;
+/// cuda.h CUlaunchAttribute: id, 4 bytes of padding, a 64-byte value union.
+#[repr(C)]
+pub struct CUlaunchAttribute {
+    pub id: c_uint,
+    pub pad: [u8; 4],
+    pub value: [u64; 8],
+}
+/// cuda.h CUlaunchConfig.
+#[repr(C)]
+pub struct CUlaunchConfig {
+    pub gx: c_uint,
+    pub gy: c_uint,
+    pub gz: c_uint,
+    pub bx: c_uint,
+    pub by: c_uint,
+    pub bz: c_uint,
+    pub smem: c_uint,
+    pub stream: CUstream,
+    pub attrs: *mut CUlaunchAttribute,
+    pub n: c_uint,
+}
+pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_uint = 6;
 
 pub const CUDA_SUCCESS: CUresult = 0;
 pub const CUDA_ERROR_NOT_READY: CUresult = 600;
@@ -116,6 +138,8 @@ unsafe extern "C" {
     pub fn cuFuncSetAttribute(f: CUfunction, attr: c_int, v: c_int) -> CUresult;
     pub fn cuLaunchKernel(f: CUfunction, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, by: c_uint, bz: c_uint,
         smem: c_uint, s: CUstream, params: *mut *mut c_void, extra: *mut *mut c_void) -> CUresult;
+    pub fn cuLaunchKernelEx(cfg: *const CUlaunchConfig, f: CUfunction, params: *mut *mut c_void,
+        extra: *mut *mut c_void) -> CUresult;
 
     pub fn cuStreamCreate(s: *mut CUstream, flags: c_uint) -> CUresult;
     pub fn cuStreamCreateWithPriority(s: *mut CUstream, flags: c_uint, priority: c_int) -> CUresult;
