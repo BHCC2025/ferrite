@@ -4,6 +4,21 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.3] - 2026-12-07
+
+### Changed
+
+- **Docs (`docs/qwen4.md`): what the Qwen4-35B-A3B 8K speeds measure.** The 8K figures of 0.12.2 (one DGX Spark: 130.4
+  tok/s code, 51.7 prose) are an unrelated background document followed by the short tasks, so the reply is the same
+  kind of text as on a short prompt; the rows now say so. Added, measured on 0.12.2 (A B B A, drafting on and off),
+  a code task about the long prompt itself: a whole source file of this repository (`crates/fe-gguf/src/lib.rs`, 7,197
+  tokens with the task) and a request to rewrite one of its functions. The reply quotes and changes code, the drafter
+  gets 2.9 tokens a step instead of 6.2, and it is about half as fast: 66.7 tok/s on one DGX Spark and 89.9 on one RTX
+  5060 Ti + CPU (no drafting 36.6 / 55.8). A short essay after 7,397 tokens of other unrelated text: 47.2 / 58.8 (no
+  drafting 36.5 / 53.2). One RTX 5060 Ti + CPU on 0.12.2, short prompts: 146.6 tok/s code, 63.5 prose. Every reply
+  repeats none of its 8-word sequences, and output is identical with drafting on and off. No code change.
+- Version 0.12.3.
+
 ## [0.12.2] - 2026-12-07
 
 ### Fixed
@@ -15,7 +30,8 @@ available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1
   (92.0 / 108.4 / 93.3 code, 143.2 / 141.4 / 131.9 prose); four requests on 8K prompts, 66.9 / 71.8 (0.12.0: 45.0 /
   50.3). The first-token times and prompt-reading rates were not affected. Measured again on one DGX Spark with real
   tasks after the document (`docs/qwen4.md`):
-  - one request, 8K prompt, DFlash2: 130.4 tok/s code, 51.7 prose (no drafting 36.6 / 36.5); MTP 71.0 / 46.8;
+  - one request, 8K prompt, DFlash2: 130.4 tok/s code, 51.7 prose (no drafting 36.6 / 36.5); MTP 71.0 / 46.8 (an
+    unrelated document followed by the short task: see 0.12.3);
   - four requests at once on 8K prompts, total with prompt reading: 72.0 tok/s code, 55.4 prose (0.12.0: 45.8 /
     38.9), the last first token after 10.0 / 10.4 s (0.12.0: 19.6 / 19.0 s).
 - **Test suite (`tools/gate`):** the long-prompt speed and streams cells send the document followed by a real task

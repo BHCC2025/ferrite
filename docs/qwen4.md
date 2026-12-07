@@ -71,8 +71,8 @@ DFlash2 only, A B B A):
 |---|---|---|---|
 | code, short prompt | 67.8 | 120.5 | 113.7 |
 | prose, short prompt | 49.5 | 50.7 | 48.8 |
-| code, 8K prompt | 71.0 | 130.1 | not measured |
-| prose, 8K prompt | 46.8 | 51.6 | not measured |
+| code, 8K prompt (unrelated document + the short task) | 71.0 | 130.1 | not measured |
+| prose, 8K prompt (unrelated document + the short task) | 46.8 | 51.6 | not measured |
 
 The 8K rows published with 0.12.0 and 0.12.1 (92.0 / 108.4 / 93.3 code, 143.2 / 141.4 / 131.9 prose) are withdrawn:
 those prompts asked the model to continue generated text, and the replies repeated one sentence over and over, which
@@ -139,10 +139,18 @@ not been measured with yet is off in its launcher and can be turned on from the 
 
 How: served through the API, prompt cache off unless the row says otherwise, 256 generated tokens, greedy; a warm-up,
 then A B B A with 3 runs a leg; median and min-max. Short prompts are 33-40 tokens (a coding task or a short essay); the
-8K prompts are a background document followed by the same tasks: 6,817 (code) and 7,432 (prose) tokens. Every reply is
-checked for repetition: a reply that repeats itself would make drafting look far faster than it is, and the test suite
-fails such a measurement (`tools/gate`, more than 10% of a reply's 8-word sequences repeated; the replies here repeat
-none).
+"8K prompt" rows are an unrelated background document followed by the same short tasks: 6,817 (code) and 7,432
+(prose) tokens. They measure decoding after a long prompt: the reply is the same kind of text as on a short prompt. A
+task about the long prompt itself gets a different reply, and drafting speed depends on the reply: the "8K source file"
+rows send a whole source file of this repository (`crates/fe-gguf/src/lib.rs` at v0.12.2) and ask for one of its
+functions (`shard_paths`) to be rewritten to return an error instead of panicking, 7,197 tokens; the reply quotes and
+changes code and explains it, the drafter gets 2.9 tokens a step instead of 6.2, and it is about half as fast. The
+"8K other text" rows are a different unrelated document (7,397 tokens) followed by the short essay task. Both kinds are
+correct speeds of their task. Every reply is checked for repetition: a reply that repeats itself would make drafting
+look far faster than it is, and the test suite fails such a measurement (`tools/gate`, more than 10% of a reply's
+8-word sequences repeated; the replies here repeat none). The "8K source file" and "8K other text" rows: 0.12.2,
+A B B A with drafting on, off, off, on, a fresh server a leg, 3 runs a leg (6 a side); greedy output identical with
+drafting on and off.
 
 ### One DGX Spark (0.12.1; rows marked 0.12.0 are build `887429b`)
 
@@ -151,7 +159,9 @@ none).
 | code, 1 request, short prompt | 125.8 (125.1-126.0) |
 | prose, 1 request, short prompt | 52.8 (52.6-52.8) |
 | code / prose, 1 request, no drafting (0.12.0) | 36.2 / 36.2 |
-| code / prose, 1 request, 8K prompt | 130.4 (129.8-130.7) / 51.7 (51.6-51.8); no drafting 36.6 / 36.5 |
+| code / prose, 1 request, 8K prompt (unrelated document + the short task) | 130.4 (129.8-130.7) / 51.7 (51.6-51.8); no drafting 36.6 / 36.5 |
+| code, 1 request, 8K source file + a task about it (0.12.2) | 66.7 (66.5-66.8); no drafting 36.6; first token 2.0 s |
+| prose, 1 request, 8K other text + the short essay task (0.12.2) | 47.2 (46.9-47.3); no drafting 36.5; first token 2.0 s |
 | code, 4 requests at once, total | 200.2 (199.7-201.1) |
 | prose, 4 requests at once, total | 122.2 (122.0-122.4) |
 | code / prose, 4 requests at once on 8K prompts, total with prompt reading | 72.0 / 55.4 (0.12.0: 45.8 / 38.9); the last first token after 10.0 / 10.4 s (0.12.0: 19.6 / 19.0 s) |
@@ -178,6 +188,9 @@ Measured with two AMD EPYC 7313 (16 cores each, 8 NUMA nodes), 256 GB DDR4, the 
 |---|---|
 | code / prose, 1 request, short prompt, DFlash2 | 149.2 (147.4-151.0) / 64.8 (64.3-65.3) |
 | code / prose, 1 request, no drafting | 54.2 (54.2-54.2) / 53.6 (53.4-53.6) |
+| code / prose, 1 request, short prompt, DFlash2 (0.12.2) | 146.6 (146.1-147.1) / 63.5 (63.3-63.7) |
+| code, 1 request, 8K source file + a task about it, DFlash2 (0.12.2) | 89.9 (89.7-90.2); no drafting 55.8; first token 4.4 s |
+| prose, 1 request, 8K other text + the short essay task, DFlash2 (0.12.2) | 58.8 (58.6-58.9); no drafting 53.2; first token 5.1 s |
 | prompt reading, 8K / 32K / 100K prompt | 1,361 / 1,399 / 1,398 tokens/s (first token 4.97 / 19.50 / 61.50 s) |
 | 1 copy of each RAM expert (about 85 GB less host memory): code / prose, DFlash2 | 128.1 / 56.6 |
 
