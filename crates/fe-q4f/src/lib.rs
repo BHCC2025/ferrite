@@ -10,8 +10,9 @@ pub static K_Q4F_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/k_q4f.
 /// Kernels Q4f::go may launch with programmatic dependent launch (each waits in kcommon::pdl_wait first).
 pub const PDL_KERNELS: &[&str] = &["q4f_gemv", "q4f_gemv_c2", "q4f_gemv_c4", "q4f_gemv_tc", "q4f_gemv_tc_g1", "q4f_gemv_tc_g2",
     "q4f_gemv_tc_g4", "q4f_gemv_tc_g8", "q4f_gemv_tc32", "q4f_gemv_f8", "q4f_gemv_f4", "q4f_gemv_f8_x1", "q4f_gemv_f4_x1", "q4f_gdn_rec", "q4f_gdn_conv_seg",
-    "q4f_gdn_rec_seg", "q4f_gdn_fused_seg", "q4f_rmsnorm", "q4f_upmix", "q4f_hc_front", "q4f_upmix16", "q4f_hc_front_e", "q4f_upmix16_e", "q4f_hc_front_d", "q4f_hc_front_de", "q4f_hc_upmix", "q4f_hc_down",
-    "q4f_moe_route", "q4f_lg_route", "q4f_moe_gu", "q4f_moe_dn", "q4f_moe_comb", "q4f_moe_tail", "q4f_moe_gu_g", "q4f_moe_dn_g",
+    "q4f_gdn_rec_seg", "q4f_gdn_conv_lay", "q4f_gdn_rec_lay", "q4f_gdn_fused_seg", "q4f_rmsnorm", "q4f_upmix", "q4f_hc_front", "q4f_upmix16", "q4f_hc_front_e", "q4f_upmix16_e", "q4f_hc_front_d", "q4f_hc_front_de", "q4f_hc_upmix", "q4f_hc_down",
+    "q4f_moe_route", "q4f_lg_route", "q4f_moe_gur_r80", "q4f_moe_gur_r64", "q4f_moe_dnr_r48", "q4f_moe_gu", "q4f_moe_dn", "q4f_moe_comb", "q4f_moe_tail", "q4f_moe_gu_g", "q4f_moe_dn_g",
+    "q4f_moe_gur", "q4f_moe_dnr", "q4f_moe_gup", "q4f_moe_dnp",
     "q4f_ple_post", "q4f_qsa_topk", "q4f_attn", "q4f_attn_merge", "q4f_idx_score", "q4f_attn_ptc", "q4f_idx_score_rows",
     "q4f_attn_sel", "q4f_attn_sel1", "q4f_rcp", "q4f_top16_part", "q4f_top16_merge"];
 
@@ -47,6 +48,9 @@ pub const LG_LD: usize = 1284;
 pub const LO_LD: usize = 264;
 pub const GU_CPW: u32 = 2;
 pub const DN_CPW: u32 = 4;
+pub const DNR_CPW: u32 = 8;
+/// Dynamic smem of q4f_moe_gup / dnp (moe.rs PU_STAGES x PU_BYTES).
+pub const PU_SMEM: u32 = 4 * 18432;
 
 /// GEMV epilogue (kernels/k-q4f/src/gemv.rs), v = scale * x . w.
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +154,11 @@ pub struct Ws {
     pub hcnt: DeviceBuffer<u32>,
     /// q4f_moe_tail's (row, column block) counters (zero between launches)
     pub mcnt: DeviceBuffer<u32>,
+    /// the route's run words per order position (q4f_moe_gur / dnr)
+    pub runs: DeviceBuffer<u32>,
+    /// the down GEMV's NVFP4 act codes from q4f_moe_gur (Q4F_MOE_XQD): [items][32 blocks][8] + scales [items][32]
+    pub xqd: DeviceBuffer<u32>,
+    pub xsd: DeviceBuffer<f32>,
     /// q4f_lg_route's counters ([16-row group][128], zero between launches)
     pub rcnt: DeviceBuffer<u32>,
 }
@@ -173,6 +182,9 @@ impl Ws {
             hpart: DeviceBuffer::zeroed(r.div_ceil(4) * LO_LD * 8 * 16)?,
             hcnt: DeviceBuffer::zeroed(r.div_ceil(4) * 64)?,
             mcnt: DeviceBuffer::zeroed(r * 64)?,
+            runs: DeviceBuffer::zeroed(r * TOPK)?,
+            xqd: DeviceBuffer::zeroed(r * TOPK * 32 * 8)?,
+            xsd: DeviceBuffer::zeroed(r * TOPK * 32)?,
             rcnt: DeviceBuffer::zeroed(MAXROWS.div_ceil(16) * 128)?,
         })
     }
@@ -235,6 +247,9 @@ pub struct Q4f {
     pub gu_g: Function,
     pub gdn_conv_seg: Function,
     pub gdn_rec_seg: Function,
+    /// q4f_gdn_conv_lay / q4f_gdn_rec_lay: the commit replay of every GDN layer in one launch each (layer table)
+    pub gdn_conv_lay: Function,
+    pub gdn_rec_lay: Function,
     pub dn_g: Function,
     /// Recipe B staged CPU experts: compact-item x quant (pxq / pxs) and the bf16 store of their down outputs
     pub stage_qx: Function,
@@ -242,6 +257,54 @@ pub struct Q4f {
     /// Decode MoE expert-major (q4f_moe_gu_g / dn_g: each expert's rows read once for all its items; same bits).
     /// Env Q4F_MOE_GROUP=1 (default off: no gain measured at 16-32 rows).
     pub moe_group: std::cell::Cell<bool>,
+    /// Decode MoE by expert runs: q4f_moe_gur (Q4F_MOE_GUR=1) / q4f_moe_dnr (Q4F_MOE_DNR=1), chunks of at most
+    /// moe_rg positions of a run a block (Q4F_MOE_RG, default 4); same bits
+    pub moe_gur: std::cell::Cell<bool>,
+    pub moe_dnr: std::cell::Cell<bool>,
+    pub moe_rg: std::cell::Cell<u32>,
+    /// with q4f_moe_gur: the shared down GEMV in gur's grid (Q4F_MOE_GUSH=1), no tail; same bits
+    pub moe_gush: std::cell::Cell<bool>,
+    /// planted fault for the checks only (q4f-check moek arm "plant"): q4f_moe_gur sums in another order
+    pub moe_plant: std::cell::Cell<bool>,
+    /// planted fault for the gate (Q4F_MOE_PLANT=2): q4f_moe_dnr's lane 31 drops its K block
+    pub moe_plant_drop: std::cell::Cell<bool>,
+    /// with gush + dnr: q4f_moe_comb folded into q4f_moe_dnr (last item of a row combines; Q4F_MOE_DNRC=1); same bits
+    pub moe_dnrc: std::cell::Cell<bool>,
+    /// pipelined persistent forms (Q4F_MOE_GUP=1 / Q4F_MOE_DNP=1, blocks Q4F_MOE_PNB, default 48): same bits
+    pub moe_gup: std::cell::Cell<bool>,
+    pub moe_dnp: std::cell::Cell<bool>,
+    pub moe_pnb: std::cell::Cell<u32>,
+    /// route L2 prefetch of the gate/up weights of the first k experts (Q4F_MOE_RPF, 0 off; expert-run path)
+    pub moe_rpf: std::cell::Cell<u32>,
+    /// q4f_moe_gur: the last k order positions prefetch their down weights (Q4F_MOE_DPF, 0 off)
+    pub moe_dpf: std::cell::Cell<u32>,
+    /// q4f_moe_dnr runs the order backwards (Q4F_MOE_DREV)
+    pub moe_drev: std::cell::Cell<bool>,
+    /// timing ablation only (q4f-check moek "skipN"; wrong output): skip launches, bits 1 router GEMV, 2 route,
+    /// 4 gate/up stage, 8 down stage, 16 comb, 32 shared down GEMV
+    pub moe_skip: std::cell::Cell<u32>,
+    /// q4f_moe_gur quantises the act for q4f_moe_dnr (Q4F_MOE_XQD)
+    pub moe_xqd: std::cell::Cell<bool>,
+    /// q4f_moe_gur / dnr: packed scale loads (Q4F_MOE_SPK)
+    pub moe_spk: std::cell::Cell<bool>,
+    /// the shared down GEMV in q4f_moe_dnr's grid (Q4F_MOE_DNSH; instead of gush)
+    pub moe_dnsh: std::cell::Cell<bool>,
+    /// the shared gate/up GEMV in q4f_moe_gur's grid and the shared down (act computed on load from lg) in
+    /// q4f_moe_dnr's; the router launch keeps router | shared gate (Q4F_MOE_SGU)
+    pub moe_sgu: std::cell::Cell<bool>,
+    /// at <= this many rows the 1-row form runs instead of sgu: shared down in gur's grid (gush) and the comb folded
+    /// into dnr (dnrc) (Q4F_MOE_DNRC_ROWS, default 1; needs moe_dnrc)
+    pub moe_dnrc_rows: std::cell::Cell<u32>,
+    pub gup: Function,
+    pub dnp: Function,
+    pub gur: Function,
+    pub dnr: Function,
+    pub gur80: Function,
+    pub gur64: Function,
+    pub dnr48: Function,
+    /// register caps of q4f_moe_gur (Q4F_MOE_GREG = 80 / 64, else none) and q4f_moe_dnr (Q4F_MOE_DREG = 48)
+    pub moe_greg: std::cell::Cell<u32>,
+    pub moe_dreg: std::cell::Cell<u32>,
     /// q4f_moe_tail: dn + shared down + comb in one launch (env Q4F_MOE_TAIL, default on; 0 = the old 3 launches; same bits)
     pub moe_tail_on: std::cell::Cell<bool>,
     /// q4f_lg_route: router-logit GEMV + q4f_moe_route in one launch (env Q4F_LG_ROUTE=1; same bits)
@@ -320,6 +383,13 @@ pub struct Q4f {
     /// two-pass row argmax (largest value, lowest index on equal maxima)
     pub argmax_part: Function,
     pub argmax_fin: Function,
+    /// certified lm_head screen (lms.rs, [`LmScreen`])
+    pub lms_rows: Function,
+    pub lms_hn: Function,
+    pub lms_part: Function,
+    pub lms_cand: Function,
+    pub lms_gather: Function,
+    pub lms_argmax: Function,
     /// columns a q4f_hc_front block (env Q4F_HC_CB, default 22)
     pub hc_cb: std::cell::Cell<u32>,
     /// rows a q4f_hc_front block above 8 rows (env Q4F_HC_RPB, 4..16, default 16; 8 measured slower at 16 rows)
@@ -389,6 +459,8 @@ impl Q4f {
             gu_g: f("q4f_moe_gu_g")?,
             gdn_conv_seg: f("q4f_gdn_conv_seg")?,
             gdn_rec_seg: f("q4f_gdn_rec_seg")?,
+            gdn_conv_lay: f("q4f_gdn_conv_lay")?,
+            gdn_rec_lay: f("q4f_gdn_rec_lay")?,
             dn_g: f("q4f_moe_dn_g")?,
             stage_qx: f("q4f_stage_qx")?,
             stage_y: f("q4f_stage_y")?,
@@ -402,6 +474,42 @@ impl Q4f {
             gdn_rev: std::cell::Cell::new(0),
             gcnt: DeviceBuffer::zeroed(65536 + 256 * 64)?,
             moe_group: std::cell::Cell::new(std::env::var("Q4F_MOE_GROUP").map(|v| v == "1").unwrap_or(false)),
+            moe_gur: std::cell::Cell::new(std::env::var("Q4F_MOE_GUR").map(|v| v != "0").unwrap_or(true)),
+            moe_dnr: std::cell::Cell::new(std::env::var("Q4F_MOE_DNR").map(|v| v != "0").unwrap_or(true)),
+            moe_rg: std::cell::Cell::new(std::env::var("Q4F_MOE_RG").ok().and_then(|v| v.parse().ok()).unwrap_or(4u32).clamp(1, 256)),
+            moe_plant: std::cell::Cell::new(std::env::var("Q4F_MOE_PLANT").map(|v| v == "1").unwrap_or(false)),
+            moe_plant_drop: std::cell::Cell::new(std::env::var("Q4F_MOE_PLANT").map(|v| v == "2").unwrap_or(false)),
+            moe_gup: std::cell::Cell::new(std::env::var("Q4F_MOE_GUP").map(|v| v == "1").unwrap_or(false)),
+            moe_dnp: std::cell::Cell::new(std::env::var("Q4F_MOE_DNP").map(|v| v == "1").unwrap_or(false)),
+            moe_rpf: std::cell::Cell::new(std::env::var("Q4F_MOE_RPF").ok().and_then(|v| v.parse().ok()).unwrap_or(0u32).min(16)),
+            moe_dpf: std::cell::Cell::new(std::env::var("Q4F_MOE_DPF").ok().and_then(|v| v.parse().ok()).unwrap_or(0u32).min(255)),
+            moe_skip: std::cell::Cell::new(0),
+            moe_dnrc_rows: std::cell::Cell::new(std::env::var("Q4F_MOE_DNRC_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(1u32)),
+            moe_sgu: std::cell::Cell::new(std::env::var("Q4F_MOE_SGU").map(|v| v != "0").unwrap_or(true)),
+            moe_dnsh: std::cell::Cell::new(std::env::var("Q4F_MOE_DNSH").map(|v| v == "1").unwrap_or(false)),
+            moe_spk: std::cell::Cell::new(std::env::var("Q4F_MOE_SPK").map(|v| v != "0").unwrap_or(true)),
+            moe_xqd: std::cell::Cell::new(std::env::var("Q4F_MOE_XQD").map(|v| v != "0").unwrap_or(true)),
+            moe_drev: std::cell::Cell::new(std::env::var("Q4F_MOE_DREV").map(|v| v == "1").unwrap_or(false)),
+            moe_pnb: std::cell::Cell::new(std::env::var("Q4F_MOE_PNB").ok().and_then(|v| v.parse().ok()).unwrap_or(48u32).clamp(1, 1024)),
+            gup: {
+                let k = f("q4f_moe_gup")?;
+                k.set_max_dynamic_smem(PU_SMEM)?;
+                k
+            },
+            dnp: {
+                let k = f("q4f_moe_dnp")?;
+                k.set_max_dynamic_smem(PU_SMEM)?;
+                k
+            },
+            moe_dnrc: std::cell::Cell::new(std::env::var("Q4F_MOE_DNRC").map(|v| v != "0").unwrap_or(true)),
+            moe_gush: std::cell::Cell::new(std::env::var("Q4F_MOE_GUSH").map(|v| v == "1").unwrap_or(false)),
+            gur: f("q4f_moe_gur")?,
+            dnr: f("q4f_moe_dnr")?,
+            gur80: f("q4f_moe_gur_r80")?,
+            gur64: f("q4f_moe_gur_r64")?,
+            dnr48: f("q4f_moe_dnr_r48")?,
+            moe_greg: std::cell::Cell::new(std::env::var("Q4F_MOE_GREG").ok().and_then(|v| v.parse().ok()).unwrap_or(0u32)),
+            moe_dreg: std::cell::Cell::new(std::env::var("Q4F_MOE_DREG").ok().and_then(|v| v.parse().ok()).unwrap_or(0u32)),
             hc_bf16: std::cell::Cell::new(std::env::var("Q4F_HC_BF16").map(|v| v != "0").unwrap_or(true)),
             res_bf16: std::cell::Cell::new(false),
             sact_dec: std::cell::Cell::new(std::env::var("Q4F_SACT_DEC").map(|v| v != "0").unwrap_or(true)),
@@ -482,6 +590,12 @@ impl Q4f {
             top16_merge: f("q4f_top16_merge")?,
             argmax_part: f("q4f_argmax_part")?,
             argmax_fin: f("q4f_argmax_fin")?,
+            lms_rows: f("q4f_lms_rows")?,
+            lms_hn: f("q4f_lms_hn")?,
+            lms_part: f("q4f_lms_part")?,
+            lms_cand: f("q4f_lms_cand")?,
+            lms_gather: f("q4f_lms_gather")?,
+            lms_argmax: f("q4f_lms_argmax")?,
             hc_front_on: std::cell::Cell::new(std::env::var("Q4F_HC_FRONT").map(|v| v != "0").unwrap_or(true)),
             hc_rpb: std::cell::Cell::new(std::env::var("Q4F_HC_RPB").ok().and_then(|v| v.parse().ok()).unwrap_or(16u32).clamp(4, 16)),
             hc_cb: std::cell::Cell::new(std::env::var("Q4F_HC_CB").ok().and_then(|v| v.parse().ok()).unwrap_or(22u32).clamp(8, 264)),
@@ -759,9 +873,19 @@ impl Q4f {
         ensure!(off.is_none() || self.res_fl() & 1 != 0, "CPU experts need the bf16 combine (Q4F_HC_BF16 / Q4F_RES_BF16)");
         let segs = [(w.router, E), (w.sh_gate, 1), (w.sh_gu, 2 * F)];
         let items = (rows * TOPK) as u32;
+        // expert-run kernels: card experts only (no CPU experts / resident subset), x codes from the route
+        let runs_on = (self.moe_gur.get() || self.moe_dnr.get() || self.moe_gup.get() || self.moe_dnp.get()) && off.is_none() && w.emap.is_null() && self.xq_once
+            && !self.moe_group.get() && !self.lg_route_on.get();
         unsafe {
             let (pxq, pxs) = if self.xq_once { (ws.xq.ptr(), ws.xs.ptr()) } else { (NULL, NULL) };
             let ksl = ks_tc(LG_COLS, D);
+            let ks_sh0 = ks_tc(D, F);
+            // few rows: gush + dnrc (comb folded into dnr) beat sgu at 1 row; more rows: sgu
+            let small = self.moe_dnrc.get() && rows <= self.moe_dnrc_rows.get() as usize;
+            let sgu = !small && runs_on && self.moe_gur.get() && self.moe_dnr.get() && !self.moe_gup.get() && !self.moe_dnp.get()
+                && self.moe_sgu.get() && self.pdl.get() && self.tc_geom.get() == 0 && LG_COLS >= self.tc_min_n && D >= self.tc_min_n
+                && ksl == 8 && ks_sh0 == 4 && (F as u32) / (8 * GU_CPW) == 32 && (D as u32) / (8 * DNR_CPW) == 32
+                && 2 * F / 16 == 64 && !self.lg_route_on.get();
             // the fused route writes card ids only: not with a resident subset / CPU experts (emap, Recipe B)
             if self.lg_route_on.get() && off.is_none() && w.emap.is_null() && LG_COLS >= self.tc_min_n && D % (64 * ksl as usize) == 0 && (E as usize) % (128 / ksl as usize) == 0
                 && LG_COLS.div_ceil(128 / ksl as usize) < 128 {
@@ -770,9 +894,23 @@ impl Q4f {
                     ksl, ws.ids.ptr(), ws.wts.ptr(), ws.order.ptr(), ws.sact.ptr(), w.in_gu, pxq, pxs, self.sact_dec.get() as u32,
                     ws.rcnt.ptr()))?;
             } else {
+            let sk = self.moe_skip.get();
+            if sk & 1 == 0 && sgu {
+                // router | shared gate only, with the tensor-core GEMV and ks of the full launch (same bits a column)
+                let n1 = E + 1;
+                self.go(s, &self.gemv_tc, (n1.div_ceil(128 / ksl as usize) as u32, rows.div_ceil(16) as u32), 256, 0, (ws.lg.ptr(),
+                    LG_LD as u32, xm, ldx as u32, rows as u32, D as u32, w.router, E as u32, w.sh_gate, 1u32, NULL, 0u32, NULL, 0u32,
+                    ksl, self.pdl_pf.get() << 8, 1.0f32, NULL, 0u32))?;
+            } else if sk & 1 == 0 {
             self.gemv(s, ws.lg.ptr(), LG_LD, xm, ldx, rows, D, &segs, ks_for(LG_COLS, D), 1.0, Epi::Set)?;
-            self.go(s, &self.route, (rows.div_ceil(16) as u32, self.route_ny.get()), 512, 0, (ws.ids.ptr(), ws.wts.ptr(), ws.order.ptr(), ws.sact.ptr(),
-                ws.lg.ptr(), LG_LD as u32, rows as u32, xm, ldx as u32, w.in_gu_full, pxq, pxs, self.sact_dec.get() as u32, w.emap))?;
+            }
+            if sk & 2 == 0 {
+            self.go(s, &self.route, (rows.div_ceil(16) as u32, self.route_ny.get()), 512, 0, (ws.ids.ptr(), ws.wts.ptr(), ws.order.ptr(),
+                if sgu { NULL } else { ws.sact.ptr() },
+                ws.lg.ptr(), LG_LD as u32, rows as u32, xm, ldx as u32, w.in_gu_full, pxq, pxs, self.sact_dec.get() as u32, w.emap,
+                if runs_on { ws.runs.ptr() } else { NULL }, w.gu_c, w.gu_s,
+                if runs_on && self.moe_gur.get() && !self.moe_gup.get() { self.moe_rpf.get() } else { 0 }))?;
+            }
             }
             if let Some(o) = off {
                 if ldx == D {
@@ -786,11 +924,40 @@ impl Q4f {
                 s.write_value32(o.seq_p, o.seq)?;
             }
             let (fgu, fdn) = if self.moe_group.get() { (&self.gu_g, &self.dn_g) } else { (&self.gu, &self.dn) };
+            let ks_sh = ks_tc(D, F);
+            let gush = runs_on && self.moe_gur.get() && !self.moe_gup.get() && (self.moe_gush.get() || small) && ks_sh == 4 && D >= self.tc_min_n
+                && (F as u32) / (8 * GU_CPW) == 32;
+            let gush = gush && !sgu;
+            let dnsh = sgu || (runs_on && !gush && self.moe_dnr.get() && !self.moe_dnp.get() && self.moe_dnsh.get() && ks_sh == 4
+                && D >= self.tc_min_n && (D as u32) / (8 * DNR_CPW) == 32);
+            let ngd = if dnsh { rows.div_ceil(16) as u32 } else { 0 };
+            let xqd = runs_on && self.moe_gur.get() && self.moe_dnr.get() && !self.moe_gup.get() && !self.moe_dnp.get()
+                && self.moe_xqd.get() && (F as u32) / (8 * GU_CPW) == 32;
+            let (pxqd, pxsd) = if xqd { (ws.xqd.ptr(), ws.xsd.ptr()) } else { (NULL, NULL) };
+            if self.moe_skip.get() & 4 != 0 {
+            } else if runs_on && self.moe_gup.get() {
+                self.go(s, &self.gup, self.moe_pnb.get(), 256, PU_SMEM, (ws.a.ptr(), ws.order.ptr(), ws.runs.ptr(),
+                    w.gu_c, w.gu_s, w.gs_gu, w.in_gu, pxq, pxs, items, self.moe_rg.get()))?;
+            } else if runs_on && self.moe_gur.get() {
+                let ng = if gush || sgu { rows.div_ceil(16) as u32 } else { 0 };
+                // the GEMV in gur's grid: gush = shared down (sh from sact), sgu = shared gate/up (lg columns 257 .. from x)
+                let (gy, gx, gw, gks, gn, gk, gldy, gldx) = if sgu {
+                    (ws.lg.ptr().add::<f32>(E + 1), xm, w.sh_gu, ksl, (2 * F) as u32, D as u32, LG_LD as u32, ldx as u32)
+                } else {
+                    (ws.sh.ptr(), ws.sact.ptr(), w.sh_down, ks_sh, D as u32, F as u32, D as u32, F as u32)
+                };
+                let fg = match self.moe_greg.get() { 80 => &self.gur80, 64 => &self.gur64, _ => &self.gur };
+                self.go(s, fg, ((F as u32) / (8 * GU_CPW), items + 2 * ng), 256, 0, (ws.a.ptr(), ws.order.ptr(), ws.runs.ptr(),
+                    w.gu_c, w.gu_s, w.gs_gu, w.in_gu, pxq, pxs, self.moe_rg.get() | if self.moe_plant.get() { 0x8000 } else { 0 }
+                    | if self.moe_spk.get() { 0x2000 } else { 0 }
+                    | if self.moe_dnr.get() && !self.moe_dnp.get() { self.moe_dpf.get() << 16 } else { 0 }, ng, gy, gx, rows as u32,
+                    gw, gks, if self.pdl.get() { self.pdl_pf.get().max(1) } else { 0 }, w.dn_c, w.dn_s, w.in_dn, pxqd, pxsd, gn, gk, gldy, gldx))?;
+            } else {
             self.go(s, fgu, ((F as u32) / (8 * GU_CPW), items), 256, 0, (ws.a.ptr(), xm, ldx as u32, ws.ids.ptr(),
                 ws.order.ptr(), w.gu_c, w.gu_s, w.gs_gu, w.in_gu, pxq, pxs))?;
-            let ks_sh = ks_tc(D, F);
+            }
             // the tail combine has no CPU items (yc): not with CPU experts / a resident subset (Recipe B)
-            if self.moe_tail_on.get() && off.is_none() && w.emap.is_null() && rows <= self.moe_tail_rows.get() && !self.moe_group.get() && D >= self.tc_min_n && ks_sh == 4 && D / (8 * DN_CPW) as usize == 64
+            if self.moe_tail_on.get() && !(runs_on && (self.moe_dnr.get() || self.moe_dnp.get())) && !gush && off.is_none() && w.emap.is_null() && rows <= self.moe_tail_rows.get() && !self.moe_group.get() && D >= self.tc_min_n && ks_sh == 4 && D / (8 * DN_CPW) as usize == 64
                 && self.res_fl() & 4 == 0 {
                 self.go(s, &self.moe_tail, (64u32, items + rows.div_ceil(16) as u32), 256, 0, (ws.y.ptr(), ws.a.ptr(), ws.ids.ptr(),
                     ws.order.ptr(), w.dn_c, w.dn_s, w.gs_dn, w.in_dn, items, ws.sh.ptr(), ws.sact.ptr(), rows as u32, w.sh_down,
@@ -798,18 +965,45 @@ impl Q4f {
                     moe_out.unwrap_or(NULL), out_out.unwrap_or(NULL), self.res_fl(), ws.mcnt.ptr()))?;
                 return Ok(());
             }
+            // the comb folded into dnr: the shared down done in gur's grid, f32 y, no CPU items
+            let dnrc = runs_on && self.moe_dnr.get() && !self.moe_dnp.get() && gush && self.moe_dnrc.get()
+                && (small || self.moe_dnrc_rows.get() == 0) && self.res_fl() & 4 == 0
+                && (D as u32) / (8 * DNR_CPW) <= 64;
+            if self.moe_skip.get() & 8 != 0 {
+            } else if runs_on && self.moe_dnp.get() {
+                self.go(s, &self.dnp, self.moe_pnb.get(), 256, PU_SMEM, (ws.y.ptr(), ws.a.ptr(), ws.order.ptr(),
+                    ws.runs.ptr(), w.dn_c, w.dn_s, w.gs_dn, w.in_dn, items, self.moe_rg.get()))?;
+            } else if runs_on && self.moe_dnr.get() {
+                let fd = if self.moe_dreg.get() == 48 { &self.dnr48 } else { &self.dnr };
+                self.go(s, fd, ((D as u32) / (8 * DNR_CPW), items + 2 * ngd), 256, 0, (ws.y.ptr(), ws.a.ptr(), ws.order.ptr(),
+                    ws.runs.ptr(), w.dn_c, w.dn_s, w.gs_dn, w.in_dn, self.moe_rg.get() | if self.moe_plant.get() { 0x8000 } else { 0 }
+                    | if self.moe_drev.get() { 0x4000 } else { 0 } | if self.moe_spk.get() { 0x2000 } else { 0 }
+                    | if self.moe_plant_drop.get() { 0x1000 } else { 0 }, res, ws.ids.ptr(), ws.wts.ptr(),
+                    ws.sh.ptr(), ws.lg.ptr(), LG_LD as u32, ws.lo.ptr().add::<f32>(LOWRANK), LO_LD as u32,
+                    moe_out.unwrap_or(NULL), out_out.unwrap_or(NULL), self.res_fl(), if dnrc { ws.mcnt.ptr() } else { NULL }, pxqd, pxsd,
+                    ngd, if sgu { ws.lg.ptr() } else { ws.sact.ptr() }, rows as u32, w.sh_down, ks_sh,
+                    if self.pdl.get() { self.pdl_pf.get().max(1) } else { 0 }, if sgu { 1u32 | (self.sact_dec.get() as u32) << 1 } else { 0 }))?;
+                if dnrc {
+                    return Ok(());
+                }
+            } else {
             self.go(s, fdn, ((D as u32) / (8 * DN_CPW), items), 256, 0, (ws.y.ptr(), ws.a.ptr(), ws.ids.ptr(),
                 ws.order.ptr(), w.dn_c, w.dn_s, w.gs_dn, w.in_dn))?;
-            self.gemv(s, ws.sh.ptr(), D, ws.sact.ptr(), F, rows, F, &[(w.sh_down, D)], ks_for(D, F), 1.0, Epi::Set)?;
+            }
+            if !gush && !dnsh && self.moe_skip.get() & 32 == 0 {
+                self.gemv(s, ws.sh.ptr(), D, ws.sact.ptr(), F, rows, F, &[(w.sh_down, D)], ks_for(D, F), 1.0, Epi::Set)?;
+            }
             let yc = if let Some(o) = off {
                 s.wait_value32(o.done_p, o.seq, true)?;
                 o.y
             } else {
                 NULL
             };
+            if self.moe_skip.get() & 16 == 0 {
             self.go(s, &self.comb, ((D / 256) as u32, rows as u32), 256, 0, (res, ws.y.ptr(), ws.ids.ptr(), ws.wts.ptr(),
                 ws.sh.ptr(), ws.lg.ptr(), LG_LD as u32, ws.lo.ptr().add::<f32>(LOWRANK), LO_LD as u32,
                 moe_out.unwrap_or(NULL), out_out.unwrap_or(NULL), NULL, self.res_fl(), yc))?;
+            }
         }
         Ok(())
     }
@@ -866,6 +1060,23 @@ impl Q4f {
         unsafe {
             self.go(s, &self.gdn_rec_seg, (nvh as u32, 4u32, segs.len() as u32), 128, 0, (o, conv, ab, ldab as u32, dt_bias, ssm_a,
                 state, sn as u32, nkh as u32, nvh as u32, eps, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], self.gdn_bf16.get() & 4))?;
+        }
+        Ok(())
+    }
+
+    /// The commit replay of `nl` GDN layers in two launches: q4f_gdn_conv_lay then q4f_gdn_rec_lay (each the seg
+    /// kernel's arithmetic, same bits). tab: nl x 8 u64 (x, conv w, conv state, conv out, ab, dt bias, ssm a, ssm
+    /// state); ldx = the projection row stride (also ab's), csn / sn the per-slot conv / ssm state strides.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gdn_replay_lays(&self, s: &Stream, tab: DevPtr, nl: usize, ldx: usize, csn: usize, sn: usize, ch: usize,
+        nkh: usize, nvh: usize, eps: f32, segs: &[(usize, usize, usize, bool)]) -> Result<()> {
+        let p = Self::pack_segs(segs)?;
+        let ns = segs.len() as u32;
+        unsafe {
+            self.go(s, &self.gdn_conv_lay, (ch.div_ceil(256) as u32, nl as u32 * ns), 256, 0, (tab, ldx as u32, csn as u32,
+                ch as u32, ns, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], self.gdn_bf16.get() & 3))?;
+            self.go(s, &self.gdn_rec_lay, (nvh as u32, 4u32, nl as u32 * ns), 128, 0, (tab, ldx as u32, sn as u32, nkh as u32,
+                nvh as u32, eps, ns, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], self.gdn_bf16.get() & 4))?;
         }
         Ok(())
     }
@@ -1128,7 +1339,7 @@ impl Q4f {
             self.gemm(s, wp.lg.ptr(), LG_LD, xm, ldx, rows, D, &segs, 1.0, Epi::Set)?;
             mark("router|shared gu gemm")?;
             self.go(s, &self.route, rows.div_ceil(16) as u32, 512, 0, (wp.ids.ptr(), wp.wts.ptr(), wp.order.ptr(),
-                wp.sact.ptr(), wp.lg.ptr(), LG_LD as u32, rows as u32, NULL, 0u32, NULL, NULL, NULL, (self.hc_bf16.get() || self.res_bf16.get()) as u32, NULL))?;
+                wp.sact.ptr(), wp.lg.ptr(), LG_LD as u32, rows as u32, NULL, 0u32, NULL, NULL, NULL, (self.hc_bf16.get() || self.res_bf16.get()) as u32, NULL, NULL, NULL, NULL, 0u32))?;
             mark("route")?;
             let t64 = self.pmoe_smem.get() && self.pmoe_t64.get();
             let tile = if self.pmoe_smem.get() && !t64 { 128u32 } else { 64 };
@@ -1225,5 +1436,109 @@ impl WsP {
             lo: DeviceBuffer::zeroed(rows * LO_LD)?,
             up: DeviceBuffer::zeroed(rows * HCD)?,
         })
+    }
+}
+
+/// Logit rows a [`LmScreen`] step takes (more: the full head).
+pub const LMS_ROWS: usize = 32;
+/// c of the screen bound (kernels/k-q4f/src/lms.rs): the f32 / tensor-core accumulation allowance of both GEMVs.
+pub const LMS_C: f32 = 1.0 / 2048.0;
+
+/// Certified lm_head screen (kernels/k-q4f/src/lms.rs): an e4m3 copy of the bf16 lm_head (q4f_f8_quant, the format
+/// of the DFlash2 drafter's copy), the per-row bound factors, and the scratch of one step of up to LMS_ROWS rows.
+/// `run` leaves in `ids` the argmax of every row (u32::MAX: not certified, run the full head), then the candidate
+/// count and the error word.
+pub struct LmScreen {
+    pub q8: DeviceBuffer<u8>,
+    pub qs: DeviceBuffer<f32>,
+    pub rr: DeviceBuffer<f32>,
+    hn: DeviceBuffer<f32>,
+    pv: DeviceBuffer<f32>,
+    cand: DeviceBuffer<u32>,
+    cnt: DeviceBuffer<u32>,
+    ex: DeviceBuffer<f32>,
+    pub ids: DeviceBuffer<u32>,
+    pub n: usize,
+    pub k: usize,
+    /// most candidate columns a step recomputes (a multiple of 16)
+    pub cap: usize,
+    /// ks of the full head's q4f_gemv_tc (ks_tc(n, k)): the gather sums the same K parts
+    pub ks: u32,
+    /// warps a 16-column tile of the e4m3 GEMV (head_gemv's rule)
+    pub ks8: u32,
+    /// the bound's factor (1; 0.01 = the planted fault)
+    pub fault: f32,
+}
+
+impl LmScreen {
+    /// The copy and bound factors of the bf16 rows `w` [n][k]; synchronous.
+    pub fn new(q: &Q4f, s: &Stream, w: DevPtr, n: usize, k: usize, cap: usize, fault: f32) -> Result<LmScreen> {
+        ensure!(k % 256 == 0 && cap >= 16 && cap % 16 == 0 && n >= 1, "lm screen: n {n} k {k} cap {cap}");
+        let q8 = DeviceBuffer::<u8>::zeroed(n * k)?;
+        let qs = DeviceBuffer::<f32>::zeroed(n)?;
+        let rr = DeviceBuffer::<f32>::zeroed(n)?;
+        unsafe {
+            q.f8_copy(s, q8.ptr(), qs.ptr(), w, n, k)?;
+            s.launch(&q.lms_rows, n as u32, 256, 0, (rr.ptr(), w, q8.ptr(), qs.ptr(), k as u32, LMS_C))?;
+        }
+        s.sync()?;
+        let mut ks8 = 1usize;
+        while ks8 < 8 && n.div_ceil(128 / ks8) < 96 && k % (128 * ks8) == 0 {
+            ks8 *= 2;
+        }
+        Ok(LmScreen {
+            q8,
+            qs,
+            rr,
+            hn: DeviceBuffer::zeroed(LMS_ROWS)?,
+            pv: DeviceBuffer::zeroed(LMS_ROWS + 256)?,
+            cand: DeviceBuffer::zeroed(cap)?,
+            cnt: DeviceBuffer::zeroed(2)?,
+            ex: DeviceBuffer::zeroed(LMS_ROWS * cap)?,
+            ids: DeviceBuffer::zeroed(LMS_ROWS + 2)?,
+            n,
+            k,
+            cap,
+            ks: ks_tc(n, k),
+            ks8: ks8 as u32,
+            fault,
+        })
+    }
+
+    /// One step over the logit rows x [rows][ldx] (rows <= LMS_ROWS) and the bf16 rows `w` the copy was made from;
+    /// `sbuf`: f32 scratch [rows][n] (the screen values). Graph-capturable (no host sync, fixed launch shapes).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run(&self, q: &Q4f, s: &Stream, x: DevPtr, ldx: usize, rows: usize, w: DevPtr, sbuf: DevPtr) -> Result<()> {
+        ensure!(rows >= 1 && rows <= LMS_ROWS && ldx % 4 == 0, "lm screen: rows {rows} ldx {ldx}");
+        let (n, k, cap) = (self.n, self.k, self.cap);
+        let parts = Q4f::argmax_parts(rows, n);
+        unsafe {
+            s.launch(&q.lms_hn, rows as u32, 256, 0, (self.hn.ptr(), self.cnt.ptr(), x, ldx as u32, k as u32, self.fault))?;
+            s.launch(&q.gemv_f8, (n.div_ceil(128 / self.ks8 as usize) as u32, rows.div_ceil(32) as u32), 256, 0, (sbuf, n as u32,
+                x, ldx as u32, rows as u32, k as u32, self.q8.ptr(), self.qs.ptr(), n as u32, 1.0f32, self.ks8))?;
+            s.launch(&q.lms_part, (parts as u32, rows as u32), 256, 0, (self.pv.ptr(), sbuf, n as u32, n as u32, self.rr.ptr(),
+                self.hn.ptr()))?;
+            s.launch(&q.lms_cand, n.div_ceil(256) as u32, 256, 0, (self.cand.ptr(), self.cnt.ptr(), sbuf, n as u32, n as u32,
+                self.rr.ptr(), self.hn.ptr(), self.pv.ptr(), parts as u32, rows as u32, cap as u32))?;
+            self.gather(q, s, x, ldx, rows, w)?;
+            s.launch(&q.lms_argmax, rows as u32, 256, 0, (self.ids.ptr(), self.ex.ptr(), cap as u32, self.cand.ptr(),
+                self.cnt.ptr(), cap as u32, rows as u32))?;
+        }
+        Ok(())
+    }
+
+    /// The exact-recompute pass alone: ex[r][j] = q4f_gemv_tc's value of column cand[j] (j < min(cnt[0], cap)).
+    pub unsafe fn gather(&self, q: &Q4f, s: &Stream, x: DevPtr, ldx: usize, rows: usize, w: DevPtr) -> Result<()> {
+        let (k, cap) = (self.k, self.cap);
+        unsafe {
+            s.launch(&q.lms_gather, ((cap / 16) as u32, rows.div_ceil(16) as u32), 32 * self.ks, 0, (self.ex.ptr(), cap as u32, x,
+                ldx as u32, rows as u32, k as u32, w, self.cand.ptr(), self.cnt.ptr(), cap as u32, self.ks))?;
+        }
+        Ok(())
+    }
+
+    /// Device scratch for checks: the candidate list, its count words and the exact values [LMS_ROWS][cap].
+    pub fn scratch(&self) -> (DevPtr, DevPtr, DevPtr) {
+        (self.cand.ptr(), self.cnt.ptr(), self.ex.ptr())
     }
 }

@@ -93,6 +93,9 @@ export Q4_ARGMAX2=${Q4_ARGMAX2:-0} Q4_DFLASH_GRAPH=${Q4_DFLASH_GRAPH:-0} Q4_DFLA
 export Q4_PDL=${Q4_PDL:-0} Q4_DFLASH_VOCAB=${Q4_DFLASH_VOCAB:-248320} Q4F_MOE_TAIL=${Q4F_MOE_TAIL:-0}
 # 0.12.1: the 1024-row prompt piece beside decoding lanes is measured on the DGX Spark only; this machine keeps 256
 export Q4_PIECE_BUSY=${Q4_PIECE_BUSY:-256}
+# the expert-run decode MoE kernels (q4f_moe_gur / q4f_moe_dnr and the forms built on them) are measured on the DGX Spark
+# only; this machine keeps the 0.12.1 decode MoE path until they are timed here
+export Q4F_MOE_GUR=${Q4F_MOE_GUR:-0} Q4F_MOE_DNR=${Q4F_MOE_DNR:-0}
 case ${Q4_CACHE:-1} in 0|1) export Q4_CACHE=${Q4_CACHE:-1} ;; *) die "Q4_CACHE is 1 or 0, not '$Q4_CACHE'" ;; esac
 [ -z "${Q4_DRAFTS:-}" ] || fl_int Q4_DRAFTS "$Q4_DRAFTS" 1 7
 

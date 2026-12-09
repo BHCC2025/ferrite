@@ -7,7 +7,7 @@ use anyhow::{ensure, Context, Result};
 use fe_cuda::{DevPtr, DeviceBuffer, Function, Module};
 use fe_fp4::st::Checkpoint;
 
-use crate::engine::{g256, Model, Seg, VMAX};
+use crate::engine::{env_flag, g256, Model, Seg, VMAX};
 use crate::weights::{read_bf16, vecf, Lin};
 
 /// draft hidden, heads, head dim, kv width, MLP width, block rows, drafts a step, selector rank / top-k
@@ -277,6 +277,11 @@ impl Model {
             _ => None,
         };
         let head8 = match (&self.kn.fast, head4.is_none() && std::env::var("Q4_DFLASH_F8").map(|v| v != "0").unwrap_or(true)) {
+            (Some(_), true) if self.lms.as_ref().is_some_and(|_| self.lms_dev == self.cur) => {
+                // the lm screen's e4m3 copy: the same q4f_f8_quant rows (row-independent), held by the model
+                let l = self.lms.as_ref().unwrap();
+                unsafe { Some((DeviceBuffer::view(l.q8.ptr(), l.q8.len()), DeviceBuffer::view(l.qs.ptr(), l.qs.len()))) }
+            }
             (Some(q), true) => {
                 let (n, k) = (self.c.vocab, self.c.d);
                 let qb = DeviceBuffer::<u8>::zeroed(n * k)?;
@@ -403,10 +408,18 @@ impl Model {
             let pos: Vec<u32> = (0..c).map(|i| (pos0 + r0 + i) as u32).collect();
             let cb: Vec<u64> = vec![(slot * d.cps * KVD) as u64; c];
             let cs = Self::dfl_rope(d.theta, &pos);
-            s.sync()?;
-            fe_cuda::memcpy_htod(d.pos.ptr(), &pos)?;
-            fe_cuda::memcpy_htod(d.cbase.ptr(), &cb)?;
-            fe_cuda::memcpy_htod(d.cs.ptr(), &cs)?;
+            // Q4_DFL_HSYNC=0 (default): no host waits around the context write. Its uploads are stream-ordered (the
+            // pageable source is staged before the call returns) and everything after it on the engine stream, so the
+            // host can enqueue the draft (its graph launch costs ~90 us of host time) while the write still runs.
+            let hsync = env_flag("Q4_DFL_HSYNC", false);
+            if hsync {
+                s.sync()?;
+            }
+            // q4-prof: stream-ordered uploads on the engine stream (the context-wide copies waited for the commit
+            // replay on its own stream, Q4_GDN_OVL, and so serialised it in front of the drafter)
+            s.memcpy_htod(d.pos.ptr(), &pos)?;
+            s.memcpy_htod(d.cbase.ptr(), &cb)?;
+            s.memcpy_htod(d.cs.ptr(), &cs)?;
             kn.lin(s, &d.fc, src.add::<f32>(r0 * capw), d.x.ptr(), c, 1.0, false)?;
             kn.rmsnorm(s, d.h.ptr(), d.x.ptr(), d.hidden_norm.ptr(), H, 1, c, d.eps)?;
             for ly in &d.layers {
@@ -424,7 +437,9 @@ impl Model {
             }
             r0 += c;
         }
-        s.sync()?;
+        if env_flag("Q4_DFL_HSYNC", false) {
+            s.sync()?;
+        }
         Ok(())
     }
 
@@ -505,15 +520,26 @@ impl Model {
         let cs = Self::dfl_rope(d.theta, &pos);
         let mut out = vec![0u32; nd];
         unsafe {
-            s.sync()?;
-            let (et, ei) = self.embed.src(&ids, d.ids.ptr())?;
-            fe_cuda::memcpy_htod(d.pos.ptr(), &pos)?;
-            fe_cuda::memcpy_htod(d.cbase.ptr(), &cb)?;
-            fe_cuda::memcpy_htod(d.cs.ptr(), &cs)?;
-            fe_cuda::memcpy_htod(d.anchors.ptr(), &anchors)?;
+            // the host staging of a non-card embedding table (TokEmbed::src) is reused: wait for its last reader then
+            if env_flag("Q4_DFL_HSYNC", false) || !matches!(&self.embed, crate::weights::TokEmbed::Dev(_)) {
+                s.sync()?;
+            }
+            // q4-prof: the drafter's token ids on the engine stream too (TokEmbed::src's context-wide copy waited for
+            // the overlapped commit replay)
+            let (et, ei) = match &self.embed {
+                crate::weights::TokEmbed::Dev(b) => {
+                    s.memcpy_htod(d.ids.ptr(), &ids)?;
+                    (b.ptr(), d.ids.ptr())
+                }
+                _ => self.embed.src(&ids, d.ids.ptr())?,
+            };
+            s.memcpy_htod(d.pos.ptr(), &pos)?;
+            s.memcpy_htod(d.cbase.ptr(), &cb)?;
+            s.memcpy_htod(d.cs.ptr(), &cs)?;
+            s.memcpy_htod(d.anchors.ptr(), &anchors)?;
             self.dfl_steps(ni, et, ei)?;
+            s.memcpy_dtoh(&mut out, d.out.ptr())?;
             s.sync()?;
-            fe_cuda::memcpy_dtoh(&mut out, d.out.ptr())?;
         }
         self.kn.pf.set(pf);
         Ok(out.chunks(DRAFTS).map(|c| c.to_vec()).collect())

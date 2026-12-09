@@ -401,6 +401,11 @@ fn check_moe(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result<()>
         let (mut ash, mut wsh, mut amo, mut wmo, mut aoo, mut woo, mut ares, mut wres) =
             (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
         let mut hit = std::collections::BTreeSet::new();
+        // the sgu form (default above Q4F_MOE_DNRC_ROWS rows) never stores the shared act: its shared down computes it
+        // on load from lg. Then the shared down reference takes the CPU's act (close, not exact) and the act is not
+        // compared; routed sum, block out and streams are compared as always (moek compares sgu bitwise to the old form)
+        let sgu = q.moe_sgu.get() && q.moe_gur.get() && q.moe_dnr.get() && q.pdl.get() && q.xq_once && !q.lg_route_on.get()
+            && !q.moe_group.get() && !(q.moe_dnrc.get() && m <= q.moe_dnrc_rows.get() as usize);
         for r in 0..m {
             let lgr = &glg[r * LG_LD..r * LG_LD + LG_COLS];
             let (ids, w, sact) = refs::route(lgr, refs::exp_mufu);
@@ -422,8 +427,9 @@ fn check_moe(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result<()>
                 ay.extend_from_slice(&gy[i * D..(i + 1) * D]);
                 wy.extend(refs::moe_dn(&ga[i * F..(i + 1) * F], &ex));
             }
+            let sain: &[f32] = if sgu { &wsa[r * F..(r + 1) * F] } else { &gsa[r * F..(r + 1) * F] };
             let sh: Vec<f32> = (0..D)
-                .map(|c| refs::gemv_dot(&gsa[r * F..(r + 1) * F], &ly.sh_down[c * F..(c + 1) * F], F, ks_for(D, F) as usize))
+                .map(|c| refs::gemv_dot(sain, &ly.sh_down[c * F..(c + 1) * F], F, ks_for(D, F) as usize))
                 .collect();
             ash.extend_from_slice(&gsh[r * D..(r + 1) * D]);
             wsh.extend_from_slice(&sh);
@@ -440,7 +446,11 @@ fn check_moe(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result<()>
         rep.flag(ok_ids, &format!("rows {m}: routed ids differ from the reference"));
         println!("  rows {m} ids: {} ({} experts hit)", if ok_ids { "exact" } else { "DIFFER" }, hit.len());
         rep.exact(&format!("rows {m} route weights"), &aw, &ww);
-        rep.close(&format!("rows {m} shared act"), &asa, &wsa, TOL);
+        if sgu {
+            println!("  rows {m} shared act: not stored (sgu form; computed on load by the shared down)");
+        } else {
+            rep.close(&format!("rows {m} shared act"), &asa, &wsa, TOL);
+        }
         rep.close(&format!("rows {m} expert act a"), &aa, &wa, 4.0 * TOL);
         rep.exact(&format!("rows {m} expert down y"), &ay, &wy);
         if D >= q.tc_min_n {
@@ -1750,10 +1760,14 @@ fn main() -> Result<()> {
         check_gskip(&q, &s, &mut rng, &mut rep)?;
     } else if what == "argmax" {
         check_argmax(&q, &s, &mut rng, &mut rep)?;
+    } else if what == "lmscreen" {
+        check_lmscreen(&q, &s, &mut rng, &mut rep)?;
     } else if what == "head" {
         check_head(&q, &s, &mut rng, &mut rep)?;
     } else if what == "f8shapes" {
         check_f8shapes(&q, &s, &mut rng, &mut rep)?;
+    } else if what == "moek" {
+        bench_moek(&q, &s, &mut rng, &mut rep)?;
     } else if what == "moetail" {
         check_moetail(&q, &s, &mut rng, &mut rep)?;
     } else if what == "hc16" {
@@ -3729,5 +3743,597 @@ fn check_pdl(q: &mut Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result
             println!("{line}");
         }
     }
+    Ok(())
+}
+
+/// Exact e4m3 byte -> f64 (host side of tcx.rs e4m3f).
+fn e4m3_f64(b: u8) -> f64 {
+    let e = ((b >> 3) & 15) as i32;
+    let m = (b & 7) as f64;
+    let v = if e == 0 { m * 2f64.powi(-9) } else { (8.0 + m) * 2f64.powi(e - 10) };
+    if b & 0x80 != 0 { -v } else { v }
+}
+
+/// The bf16 lm_head [n][k] of a safetensors checkpoint (model.safetensors.index.json names its file).
+fn read_lm_head(dir: &str) -> Result<(Vec<u16>, usize, usize)> {
+    let idx = std::fs::read_to_string(format!("{dir}/model.safetensors.index.json"))?;
+    let key = "\"lm_head.weight\"";
+    let a = idx.find(key).ok_or_else(|| anyhow::anyhow!("no lm_head.weight in the index"))? + key.len();
+    let f = idx[a..].split('"').nth(1).unwrap().to_string();
+    use std::io::{Read, Seek, SeekFrom};
+    let mut fh = std::fs::File::open(format!("{dir}/{f}"))?;
+    let mut l8 = [0u8; 8];
+    fh.read_exact(&mut l8)?;
+    let hl = u64::from_le_bytes(l8) as usize;
+    let mut hb = vec![0u8; hl];
+    fh.read_exact(&mut hb)?;
+    let h = String::from_utf8_lossy(&hb).to_string();
+    let a = h.find(key).ok_or_else(|| anyhow::anyhow!("no lm_head.weight in {f}"))?;
+    let e = &h[a..a + h[a..].find('}').unwrap()];
+    ensure!(e.contains("BF16"), "lm_head is not bf16: {e}");
+    let num = |k: &str| -> Vec<usize> {
+        let b = e.find(k).unwrap() + k.len();
+        let b = b + e[b..].find('[').unwrap() + 1;
+        let c = b + e[b..].find(']').unwrap();
+        e[b..c].split(',').map(|v| v.trim().parse().unwrap()).collect()
+    };
+    let (sh, off) = (num("\"shape\""), num("\"data_offsets\""));
+    let (n, k) = (sh[0], sh[1]);
+    ensure!(off[1] - off[0] == n * k * 2, "lm_head size");
+    fh.seek(SeekFrom::Start((8 + hl + off[0]) as u64))?;
+    let mut raw = vec![0u8; n * k * 2];
+    fh.read_exact(&mut raw)?;
+    Ok((raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(), n, k))
+}
+
+/// Real lm_head inputs: every *-final_mixed-L-1.f32 tap (q4-run taps, [rows][k] f32) of a taps folder, in file order.
+fn read_taps(dir: &str, k: usize) -> Result<Vec<f32>> {
+    let mut fs: Vec<String> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with("-final_mixed-L-1.f32")).collect();
+    fs.sort();
+    let mut v = vec![];
+    for f in fs {
+        let b = std::fs::read(format!("{dir}/{f}"))?;
+        ensure!(b.len() % (4 * k) == 0, "tap {f}: {} bytes", b.len());
+        v.extend(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+    }
+    Ok(v)
+}
+
+/// Screen against full head on the h rows dx[0..nr): steps of `rows` consecutive rows. Returns (rows, wrong certified
+/// ids, not certified, candidate counts, candidate values not bit-equal, full argmax missing from the candidates).
+#[allow(clippy::too_many_arguments)]
+fn screen_vs_full(q: &Q4f, s: &Stream, ls: &LmScreen, dw: DevPtr, dx: DevPtr, nr: usize, rows: usize, max_steps: usize)
+    -> Result<(usize, usize, usize, Vec<usize>, usize, usize)> {
+    let (n, k, cap) = (ls.n, ls.k, ls.cap);
+    let dy = DeviceBuffer::<f32>::zeroed(rows * n)?;
+    let sb = DeviceBuffer::<f32>::zeroed(rows * n)?;
+    let (pv, pi) = (DeviceBuffer::<f32>::zeroed(256 + rows)?, DeviceBuffer::<u32>::zeroed(256 + rows)?);
+    let idf = DeviceBuffer::<u32>::zeroed(rows)?;
+    let (dcand, _, dex) = ls.scratch();
+    let (mut total, mut wrong, mut unc, mut gbad, mut miss) = (0, 0, 0, 0, 0);
+    let mut counts = vec![];
+    let steps = (nr / rows).min(max_steps);
+    let stride = (nr / rows) / steps.max(1);
+    for st in 0..steps {
+        let r0 = st * stride * rows;
+        let xr = dx.add::<f32>(r0 * k);
+        unsafe {
+            q.gemv(s, dy.ptr(), n, xr, k, rows, k, &[(dw, n)], ks_for(n, k), 1.0, Epi::Set)?;
+            q.argmax(s, idf.ptr(), dy.ptr(), n, n, rows, Q4f::argmax_parts(rows, n), pv.ptr(), pi.ptr())?;
+            ls.run(q, s, xr, k, rows, dw, sb.ptr())?;
+        }
+        s.sync()?;
+        let want = idf.to_vec()?;
+        let mut got = vec![0u32; rows + 2];
+        fe_cuda::memcpy_dtoh(&mut got, ls.ids.ptr())?;
+        let cnt = got[rows] as usize;
+        counts.push(cnt);
+        if got[rows + 1] == 0 && cnt <= cap {
+            let y = dy.to_vec()?;
+            let mut cand = vec![0u32; cnt];
+            fe_cuda::memcpy_dtoh(&mut cand, dcand)?;
+            let mut ex = vec![0f32; rows * cap];
+            fe_cuda::memcpy_dtoh(&mut ex, dex)?;
+            for r in 0..rows {
+                for j in 0..cnt {
+                    if ex[r * cap + j].to_bits() != y[r * n + cand[j] as usize].to_bits() {
+                        gbad += 1;
+                    }
+                }
+                if ls.fault == 1.0 && !cand.contains(&want[r]) {
+                    miss += 1;
+                }
+            }
+        }
+        for r in 0..rows {
+            total += 1;
+            if got[r] == u32::MAX {
+                unc += 1;
+            } else if got[r] != want[r] {
+                wrong += 1;
+            }
+        }
+    }
+    Ok((total, wrong, unc, counts, gbad, miss))
+}
+
+fn pct(v: &mut [usize], f: f64) -> usize {
+    v.sort_unstable();
+    if v.is_empty() { 0 } else { v[((v.len() - 1) as f64 * f).round() as usize] }
+}
+
+/// The certified lm_head screen (fe_q4f::LmScreen, kernels/k-q4f/src/lms.rs) against the full head (q4f_gemv_tc +
+/// q4f_argmax).
+/// Synthetic weights (n 248320 / 2048 / 1024: gather ks 1 / 4 / 8): the gather pass is bit-equal to q4f_gemv_tc for
+/// host candidate lists (repeats, first / last id) at 1..32 rows; the bound holds on the f64 truth with room (and the
+/// accumulation errors against c); at n 2048 / 1024 every id equals the full head's and planted exact ties go to the
+/// lowest id. (Random rows at the full vocabulary are too flat for a screen: there only the gather and the bound.)
+/// Real: the model's bf16 lm_head (Q4F_LMS_MODEL) and real lm_head inputs (q4-run final_mixed taps, Q4F_LMS_TAPS =
+/// comma list of folders): ids equal at 1 / 8 / 32 rows a step, candidates' exact values bit-equal, the full argmax
+/// always a candidate, candidate counts and the not-certified rate; the planted fault (bound x 0.01) must give wrong
+/// ids (RED); timings.
+fn check_lmscreen(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result<()> {
+    println!("lm screen: q4f_lms_* against q4f_gemv_tc + q4f_argmax");
+    let k = 2048usize;
+    let cap = 4096usize;
+    let mr = 32usize;
+    for &n in &[248320usize, 2048, 1024] {
+        let mut w = rng.bf_vec(n * k, 0.05);
+        let mut x = rng.f_vec(mr * k, 1.0);
+        for r in 0..mr {
+            x[r * k + (r * 37) % k] *= 20.0;
+        }
+        // half the rows: a planted winner, every other one copied to a second id (exact ties)
+        let mut ties = vec![];
+        for r in (0..mr).step_by(2) {
+            let win = (r * 7919 + 101) % n;
+            for j in 0..k {
+                w[win * k + j] = to_bf(bf(w[win * k + j]) + 0.004 * x[r * k + j]);
+            }
+            if r % 4 == 0 {
+                let other = (win + n / 3) % n;
+                let row: Vec<u16> = w[win * k..(win + 1) * k].to_vec();
+                w[other * k..(other + 1) * k].copy_from_slice(&row);
+                ties.push((r, win.min(other), win.max(other)));
+            }
+        }
+        let dw = DeviceBuffer::from_slice(&w)?;
+        let dx = DeviceBuffer::from_slice(&x)?;
+        let dy = DeviceBuffer::<f32>::zeroed(mr * n)?;
+        let sb = DeviceBuffer::<f32>::zeroed(mr * n)?;
+        let ls = LmScreen::new(q, s, dw.ptr(), n, k, cap, 1.0)?;
+        let (dcand, dcnt, dex) = ls.scratch();
+        unsafe { q.gemv(s, dy.ptr(), n, dx.ptr(), k, mr, k, &[(dw.ptr(), n)], ks_for(n, k), 1.0, Epi::Set)? };
+        s.sync()?;
+        let y = dy.to_vec()?;
+        let mut ok = true;
+        for &rows in &[1usize, 3, 8, 16, 17, 32] {
+            let mut list: Vec<u32> = (0..cap).map(|_| (rng.next() % n as u64) as u32).collect();
+            list[0] = 0;
+            list[1] = (n - 1) as u32;
+            list[2] = list[3];
+            let len = if rows == 17 { cap - 5 } else { cap };
+            fe_cuda::memcpy_htod(dcand, &list)?;
+            fe_cuda::memcpy_htod(dcnt, &[len as u32, 0u32])?;
+            unsafe { ls.gather(q, s, dx.ptr(), k, rows, dw.ptr())? };
+            s.sync()?;
+            let mut ex = vec![0f32; mr * cap];
+            fe_cuda::memcpy_dtoh(&mut ex, dex)?;
+            let bad = (0..rows).map(|r| (0..len).filter(|&j| ex[r * cap + j].to_bits() != y[r * n + list[j] as usize].to_bits()).count())
+                .sum::<usize>();
+            if bad > 0 {
+                ok = false;
+                println!("  gather n {n} rows {rows}: {bad} values differ from q4f_gemv_tc");
+            }
+        }
+        rep.flag(ok, "lm screen gather == q4f_gemv_tc bit for bit");
+        println!("  synthetic n {n}: gather (ks {}) at rows 1..32, {cap} listed columns with repeats: {}", ls.ks,
+            if ok { "bit-equal to q4f_gemv_tc" } else { "DIFFERS" });
+        if n < 100_000 {
+            for &rows in &[1usize, 8, 32] {
+                let (t, wr, unc, mut c, gb, miss) = screen_vs_full(q, s, &ls, dw.ptr(), dx.ptr(), mr, rows, 64)?;
+                rep.flag(wr == 0 && gb == 0 && miss == 0, "lm screen ids / values (synthetic)");
+                println!("  synthetic n {n} rows {rows}: {t} rows, {wr} wrong, {unc} not certified, candidates median {} max {}",
+                    pct(&mut c, 0.5), pct(&mut c, 1.0));
+            }
+            let idf = DeviceBuffer::<u32>::zeroed(mr)?;
+            let (pv, pi) = (DeviceBuffer::<f32>::zeroed(256 + mr)?, DeviceBuffer::<u32>::zeroed(256 + mr)?);
+            unsafe { q.argmax(s, idf.ptr(), dy.ptr(), n, n, mr, Q4f::argmax_parts(mr, n), pv.ptr(), pi.ptr())? };
+            s.sync()?;
+            let want = idf.to_vec()?;
+            let tb = ties.iter().filter(|&&(r, _, b)| want[r] as usize == b).count();
+            rep.flag(tb == 0, "planted ties: lowest id");
+        }
+        // the bound on the f64 truth: 8 rows, 8192 sampled columns
+        let rows = 8usize;
+        unsafe { ls.run(q, s, dx.ptr(), k, rows, dw.ptr(), sb.ptr())? };
+        s.sync()?;
+        let (et, ep, slack, viol) = bound_truth(&ls, &w, &x, &y, &sb.to_vec()?, rows, rng)?;
+        println!("  synthetic n {n} bound: max |exact - W.h| / (|W| |h|) = {et:.2e}, max |s - Q.h| / (|Q| |h|) = {ep:.2e} \
+            (c = {:.2e}); max |exact - s| / bound = {slack:.3}, {viol} violations", LMS_C);
+        rep.flag(viol == 0, "lm screen bound violated");
+        rep.flag(et.max(ep) * 8.0 <= LMS_C as f64, "lm screen accumulation error within c / 8");
+    }
+    // real weights and real lm_head inputs
+    let model = std::env::var("Q4F_LMS_MODEL").unwrap_or_else(|_| "/var/tmp/models/Qwen4-35B-A3B-NVFP4".into());
+    let taps = std::env::var("Q4F_LMS_TAPS")
+        .map_err(|_| anyhow::anyhow!("lmscreen: set Q4F_LMS_TAPS to the q4-run final_mixed tap folders, comma-separated"))?;
+    let (w, n, kk) = read_lm_head(&model)?;
+    ensure!(kk == k, "lm_head k {kk}");
+    let dw = DeviceBuffer::from_slice(&w)?;
+    let mut ls = LmScreen::new(q, s, dw.ptr(), n, k, cap, 1.0)?;
+    println!("  real lm_head {n} x {k} from {model}: e4m3 copy, gather ks {}", ls.ks);
+    let mut caught = 0;
+    for tdir in taps.split(',') {
+        let h = read_taps(tdir, k)?;
+        let nr = h.len() / k;
+        let dx = DeviceBuffer::from_slice(&h)?;
+        let name = tdir.rsplit('/').next().unwrap_or(tdir);
+        for &rows in &[1usize, 8, 32] {
+            ls.fault = 1.0;
+            let (t, wr, unc, mut c, gb, miss) = screen_vs_full(q, s, &ls, dw.ptr(), dx.ptr(), nr, rows, 400)?;
+            rep.flag(wr == 0 && gb == 0 && miss == 0, "lm screen ids / values (real)");
+            println!("  real {name} ({nr} rows) {rows} a step: {t} rows, {wr} wrong, {unc} not certified ({:.2}%), candidates a step \
+                median {} p90 {} p99 {} max {}, values {}{}", 100.0 * unc as f64 / t as f64, pct(&mut c, 0.5), pct(&mut c, 0.9),
+                pct(&mut c, 0.99), pct(&mut c, 1.0), if gb == 0 { "bit-equal" } else { "DIFFER" },
+                if miss > 0 { format!(", full argmax missing {miss}") } else { String::new() });
+            ls.fault = 0.01;
+            let (t, wr, unc, _, _, _) = screen_vs_full(q, s, &ls, dw.ptr(), dx.ptr(), nr, rows, 400)?;
+            caught += wr;
+            println!("    PLANTED FAULT bound x 0.01: {wr} wrong ids of {t} ({unc} not certified)");
+            ls.fault = 1.0;
+        }
+        if name.ends_with('D') {
+            let rows = 8usize;
+            let sb = DeviceBuffer::<f32>::zeroed(rows * n)?;
+            let dy = DeviceBuffer::<f32>::zeroed(rows * n)?;
+            unsafe {
+                q.gemv(s, dy.ptr(), n, dx.ptr(), k, rows, k, &[(dw.ptr(), n)], ks_for(n, k), 1.0, Epi::Set)?;
+                ls.run(q, s, dx.ptr(), k, rows, dw.ptr(), sb.ptr())?;
+            }
+            s.sync()?;
+            let (et, ep, slack, viol) = bound_truth(&ls, &w, &h, &dy.to_vec()?, &sb.to_vec()?, rows, rng)?;
+            println!("  real {name} bound: max |exact - W.h| / (|W| |h|) = {et:.2e}, max |s - Q.h| / (|Q| |h|) = {ep:.2e}; \
+                max |exact - s| / bound = {slack:.3}, {viol} violations");
+            rep.flag(viol == 0, "lm screen bound violated (real)");
+            for &r in &[1usize, 8, 32] {
+                let it = 50;
+                let y2 = DeviceBuffer::<f32>::zeroed(r * n)?;
+                let s2 = DeviceBuffer::<f32>::zeroed(r * n)?;
+                let idf = DeviceBuffer::<u32>::zeroed(r)?;
+                let (pv, pi) = (DeviceBuffer::<f32>::zeroed(256 + r)?, DeviceBuffer::<u32>::zeroed(256 + r)?);
+                let full = timed(s, it, |_| unsafe {
+                    q.gemv(s, y2.ptr(), n, dx.ptr(), k, r, k, &[(dw.ptr(), n)], ks_for(n, k), 1.0, Epi::Set)?;
+                    q.argmax(s, idf.ptr(), y2.ptr(), n, n, r, Q4f::argmax_parts(r, n), pv.ptr(), pi.ptr())
+                })? / it as f64;
+                let scr = timed(s, it, |_| unsafe { ls.run(q, s, dx.ptr(), k, r, dw.ptr(), s2.ptr()) })? / it as f64;
+                println!("  timing real rows {r}: full head + argmax {full:.3} ms, screen {scr:.3} ms");
+            }
+        }
+    }
+    rep.flag(caught > 0, "lm screen planted fault (bound x 0.01) NOT-RED");
+    println!("  PLANTED FAULT bound x 0.01 on real inputs: {caught} wrong ids -> {}", if caught > 0 { "RED (caught)" } else { "NOT-RED" });
+    Ok(())
+}
+
+/// The bound on the f64 truth over `rows` rows of x and 8192 sampled columns: max relative accumulation errors of the
+/// two GEMVs, max |exact - s| / (R hn) and the violations.
+fn bound_truth(ls: &LmScreen, w: &[u16], x: &[f32], y: &[f32], sv: &[f32], rows: usize, rng: &mut Rng) -> Result<(f64, f64, f64, usize)> {
+    let (n, k) = (ls.n, ls.k);
+    let q8 = ls.q8.to_vec()?;
+    let qs = ls.qs.to_vec()?;
+    let rr = ls.rr.to_vec()?;
+    let (mut et, mut ep, mut slack, mut viol) = (0f64, 0f64, 0f64, 0usize);
+    let cols: Vec<usize> = (0..8192.min(n)).map(|i| if n <= 8192 { i } else { (rng.next() % n as u64) as usize }).collect();
+    for r in 0..rows {
+        let xr = &x[r * k..(r + 1) * k];
+        let hn = xr.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        for &i in &cols {
+            let (mut t, mut p, mut wn, mut qn) = (0f64, 0f64, 0f64, 0f64);
+            for j in 0..k {
+                let wv = bf(w[i * k + j]) as f64;
+                let qv = e4m3_f64(q8[i * k + j]) * qs[i] as f64;
+                t += wv * xr[j] as f64;
+                p += qv * xr[j] as f64;
+                wn += wv * wv;
+                qn += qv * qv;
+            }
+            let (wn, qn) = (wn.sqrt(), qn.sqrt());
+            let (yv, s) = (y[r * n + i] as f64, sv[r * n + i] as f64);
+            et = et.max((yv - t).abs() / (wn * hn).max(1e-300));
+            ep = ep.max((s - p).abs() / (qn * hn).max(1e-300));
+            let b = rr[i] as f64 * hn;
+            if (yv - s).abs() > b {
+                viol += 1;
+            }
+            slack = slack.max((yv - s).abs() / b);
+        }
+    }
+    Ok((et, ep, slack, viol))
+}
+
+/// One arm of `moek`: a name and the Q4f decode-MoE switches it sets.
+fn moek_arm(q: &Q4f, name: &str) -> Result<()> {
+    // served defaults first
+    q.moe_tail_on.set(true);
+    q.moe_tail_rows.set(4);
+    q.moe_group.set(false);
+    q.lg_route_on.set(false);
+    q.moe_gur.set(false);
+    q.moe_dnr.set(false);
+    q.moe_rg.set(4);
+    q.moe_gush.set(false);
+    q.moe_plant.set(false);
+    q.moe_plant_drop.set(false);
+    q.moe_dnrc.set(false);
+    q.moe_gup.set(false);
+    q.moe_dnp.set(false);
+    q.moe_pnb.set(48);
+    q.moe_rpf.set(0);
+    q.moe_dpf.set(0);
+    q.moe_drev.set(false);
+    q.moe_skip.set(0);
+    q.moe_xqd.set(false);
+    q.moe_spk.set(false);
+    q.moe_dnsh.set(false);
+    q.moe_sgu.set(false);
+    q.moe_greg.set(0);
+    q.moe_dreg.set(0);
+    q.moe_dnrc_rows.set(1);
+    for part in name.split('+') {
+        match part {
+            "base" => {}
+            "tail0" => q.moe_tail_on.set(false),
+            "tail8" => q.moe_tail_rows.set(8),
+            "group" => q.moe_group.set(true),
+            "gur" => q.moe_gur.set(true),
+            "dnr" => q.moe_dnr.set(true),
+            "gush" => q.moe_gush.set(true),
+            "plant" => q.moe_plant.set(true),
+            "plant2" => q.moe_plant_drop.set(true),
+            "dnrc" => q.moe_dnrc.set(true),
+            "gup" => q.moe_gup.set(true),
+            "dnp" => q.moe_dnp.set(true),
+            "drev" => q.moe_drev.set(true),
+            "xqd" => q.moe_xqd.set(true),
+            "spk" => q.moe_spk.set(true),
+            "dnsh" => q.moe_dnsh.set(true),
+            "sgu" => q.moe_sgu.set(true),
+            // the new served defaults (Q4f::new without env)
+            "dflt" => {
+                for c in [&q.moe_gur, &q.moe_dnr, &q.moe_sgu, &q.moe_spk, &q.moe_xqd, &q.moe_dnrc] {
+                    c.set(true);
+                }
+            }
+            other if other.starts_with("dr") && other[2..].parse::<u32>().is_ok() => q.moe_dnrc_rows.set(other[2..].parse()?),
+            other if other.starts_with("greg") => q.moe_greg.set(other[4..].parse()?),
+            other if other.starts_with("dreg") => q.moe_dreg.set(other[4..].parse()?),
+            other if other.starts_with("skip") => q.moe_skip.set(other[4..].parse()?),
+            other if other.starts_with("rpf") => q.moe_rpf.set(other[3..].parse()?),
+            other if other.starts_with("dpf") => q.moe_dpf.set(other[3..].parse()?),
+            other if other.starts_with("nb") => q.moe_pnb.set(other[2..].parse()?),
+            other if other.starts_with("rg") => q.moe_rg.set(other[2..].parse()?),
+            other => anyhow::bail!("moek: unknown arm part {other}"),
+        }
+    }
+    Ok(())
+}
+
+/// `q4f-check moek`: the decode MoE block (q.moe) on the real routing of the q4prof replies, in 40-layer chains.
+/// Q4F_MOEK_ROUTE: folder with route-{D,C,E}.bin (u32 T, then i32 [40][T][8]: the tapped top-8 of every MoE layer and
+/// reply row). Each chain layer gets its own router whose logits put the tapped experts on top for one-hot x rows
+/// (x[row] = e_(set * 256 + t)), so the route kernel picks exactly the tapped experts; 4 random expert weight sets
+/// rotate (1.8 GB, no L2 reuse between layers). Served switches: hc_bf16, bf16 streams, sact_dec, PDL (env Q4_PDL).
+/// Configs = lanes of (set, rows): D1, D4, D8, C5, D8C8 (16 rows), D8C8E8D8 (32 rows).
+/// Bits: every arm (Q4F_MOEK_ARMS, default "base,tail0") against the first: per layer routed sum and block out (taps),
+/// a and y, and the final streams, all bitwise. Timing (Q4F_MOEK_REPS, default 6): graphed chains, 8 windows a config,
+/// arms forward then backward each rep; per-chain us (median, min, max) and GB/s on the unique expert bytes + dense.
+fn bench_moek(q: &Q4f, s: &Stream, rng: &mut Rng, rep: &mut Report) -> Result<()> {
+    const NL: usize = 40;
+    const NSET: usize = 4;
+    const EXB: f64 = (1024 * (1024 + 128) + 2048 * (256 + 32)) as f64;
+    const DENSE: f64 = ((LG_COLS * D + D * F) * 2) as f64;
+    let dir = std::env::var("Q4F_MOEK_ROUTE")
+        .map_err(|_| anyhow::anyhow!("moek: set Q4F_MOEK_ROUTE to the folder holding route-D.bin, route-C.bin, route-E.bin"))?;
+    let mut routes: Vec<(usize, Vec<i32>)> = vec![];
+    for set in ["D", "C", "E"] {
+        let b = std::fs::read(format!("{dir}/route-{set}.bin"))?;
+        let t = u32::from_le_bytes(b[0..4].try_into()?) as usize;
+        let v: Vec<i32> = b[4..].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+        ensure!(v.len() == NL * t * TOPK, "route-{set}: {} values", v.len());
+        routes.push((t, v));
+    }
+    let arms: Vec<String> = std::env::var("Q4F_MOEK_ARMS").unwrap_or_else(|_| "base,tail0".into()).split(',').map(String::from).collect();
+    let reps: usize = std::env::var("Q4F_MOEK_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let only: Option<String> = std::env::var("Q4F_MOEK_CONFIGS").ok();
+    let bitsonly = std::env::var("Q4F_MOEK_BITS_ONLY").map(|v| v == "1").unwrap_or(false);
+    println!("moek: arms {arms:?}, {reps} reps, PDL {}", q.pdl.get());
+    // expert weights: NSET random layers
+    let lys: Vec<Layer> = (0..NSET).map(|_| make_layer(q, s, rng)).collect::<Result<_>>()?;
+    // block scales over ~10 binades (make_layer: one binade): partial sums of the K blocks are then inexact in f32,
+    // so a changed summation order shows in the bits (with one binade every order gave the same bits)
+    for ly in &lys {
+        let wide = |rng: &mut Rng, n: usize| -> Vec<u8> {
+            (0..n).map(|_| refs::f32_to_e4m3((1.0 + rng.unif().abs()) * (2.0f32).powi((rng.unif() * 5.0) as i32 - 3))).collect()
+        };
+        let gs = wide(rng, E * 1024 * 128);
+        let ds = wide(rng, E * 2048 * 32);
+        unsafe {
+            s.memcpy_htod(ly.dev[1].ptr(), &gs)?;
+            s.memcpy_htod(ly.dev[3].ptr(), &ds)?;
+        }
+    }
+    // per chain layer router: column set * 256 + t holds token t's logits
+    let mut routers: Vec<DeviceBuffer<u16>> = vec![];
+    for l in 0..NL {
+        let mut w = vec![0u16; E * D];
+        for e in 0..E {
+            for k in 0..768 {
+                w[e * D + k] = to_bf(-4.0);
+            }
+        }
+        for (si, (t, v)) in routes.iter().enumerate() {
+            for tok in 0..*t {
+                for k in 0..TOPK {
+                    let e = v[(l * t + tok) * TOPK + k] as usize;
+                    w[e * D + si * 256 + tok] = to_bf(4.0 - 0.25 * k as f32);
+                }
+            }
+        }
+        routers.push(DeviceBuffer::from_slice(&w)?);
+    }
+    let ws = Ws::new()?;
+    let lo = rng.f_vec(MAXROWS * LO_LD, 2.0);
+    unsafe { s.memcpy_htod(ws.lo.ptr(), &lo)? };
+    let res0: Vec<f32> = rng.f_vec(MAXROWS * HCD, 3.0).iter().map(|&v| refs::rb(v)).collect();
+    let saved = (q.hc_bf16.get(), q.res_bf16.get(), q.sact_dec.get());
+    q.hc_bf16.set(true);
+    q.res_bf16.set(true);
+    q.sact_dec.set(true);
+    let configs: Vec<(&str, Vec<(usize, usize)>)> = vec![
+        ("D1", vec![(0, 1)]), ("D4", vec![(0, 4)]), ("D8", vec![(0, 8)]), ("C5", vec![(1, 5)]),
+        ("D8C8", vec![(0, 8), (1, 8)]), ("D8C8E8D8", vec![(0, 8), (1, 8), (2, 8), (0, 8)]),
+    ];
+    const NW: usize = 8;
+    for (cname, lanes) in &configs {
+        if let Some(o) = &only {
+            if !o.split(',').any(|c| c == *cname) {
+                continue;
+            }
+        }
+        let rows: usize = lanes.iter().map(|l| l.1).sum();
+        // window w: lane i starts at token (w * 31 + i * 101) % (T - rows_i)
+        let mut xs = vec![];
+        let mut uniq_bytes = 0.0f64;
+        for wdw in 0..NW {
+            // dense x outside the 768 routing columns (the routers are zero there), one-hot inside
+            let mut x = vec![0.0f32; rows * D];
+            for rr in 0..rows {
+                for k in (768..D).step_by(16) {
+                    // 16-blocks over ~8 binades (the act scales then spread too)
+                    let m = (2.0f32).powi((rng.unif() * 4.0) as i32);
+                    for kk in k..k + 16 {
+                        x[rr * D + kk] = rng.unif() * 1.5 * m;
+                    }
+                }
+            }
+            let mut r = 0;
+            let mut toks = vec![];
+            for (i, &(si, n)) in lanes.iter().enumerate() {
+                let t = routes[si].0;
+                let t0 = (wdw * 31 + i * 101) % (t - n);
+                for j in 0..n {
+                    x[r * D + si * 256 + t0 + j] = 1.0;
+                    toks.push((si, t0 + j));
+                    r += 1;
+                }
+            }
+            for l in 0..NL {
+                let mut u = std::collections::BTreeSet::new();
+                for &(si, tok) in &toks {
+                    let (t, v) = &routes[si];
+                    for k in 0..TOPK {
+                        u.insert(v[(l * t + tok) * TOPK + k]);
+                    }
+                }
+                uniq_bytes += u.len() as f64 * EXB / NW as f64;
+            }
+            xs.push(up_f(&x)?);
+        }
+        let chain_bytes = uniq_bytes + NL as f64 * DENSE;
+        let resb = up_h(&res0)?;
+        let layer_w = |l: usize| -> MoeW {
+            let mut w = lys[l % NSET].w;
+            w.router = routers[l].ptr();
+            w
+        };
+        // bits: per layer taps, a, y; final streams
+        let nt = rows * D;
+        let ni = rows * TOPK;
+        let (mo, oo) = (DeviceBuffer::<f32>::zeroed(NL * nt)?, DeviceBuffer::<f32>::zeroed(NL * nt)?);
+        let (ab, yb) = (DeviceBuffer::<f32>::zeroed(NL * ni * F)?, DeviceBuffer::<f32>::zeroed(NL * ni * D)?);
+        let mut ref_out: Vec<Option<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<u16>)>> = vec![None, None];
+        let nobits = std::env::var("Q4F_MOEK_NOBITS").map(|v| v == "1").unwrap_or(false);
+        for arm in arms.iter().filter(|_| !nobits) {
+            moek_arm(q, arm)?;
+            for (wi, wdw) in [0usize, 5].into_iter().enumerate() {
+                unsafe { s.memcpy_htod(resb.ptr(), &res0.iter().map(|&v| to_bf(v)).collect::<Vec<u16>>())? };
+                for l in 0..NL {
+                    unsafe {
+                        q.moe(s, &ws, &layer_w(l), xs[wdw].ptr(), D, resb.ptr(), rows, Some(mo.ptr().add::<f32>(l * nt)),
+                            Some(oo.ptr().add::<f32>(l * nt)))?;
+                    }
+                    s.memcpy_any(ab.ptr().add::<f32>(l * ni * F), ws.a.ptr(), ni * F * 4)?;
+                    s.memcpy_any(yb.ptr().add::<f32>(l * ni * D), ws.y.ptr(), ni * D * 4)?;
+                }
+                s.sync()?;
+                let got = (mo.to_vec()?, oo.to_vec()?, ab.to_vec()?, yb.to_vec()?, resb.to_vec()?[..rows * HCD].to_vec());
+                if ref_out[wi].is_none() {
+                    ref_out[wi] = Some(got);
+                    continue;
+                }
+                {
+                    let r = ref_out[wi].as_ref().unwrap();
+                    let tag = format!("moek {cname} w{wdw} arm {arm} vs {}", arms[0]);
+                    rep.exact(&format!("{tag}: routed sum x {NL} layers"), &got.0, &r.0);
+                    rep.exact(&format!("{tag}: block out x {NL} layers"), &got.1, &r.1);
+                    rep.exact(&format!("{tag}: act a x {NL} layers"), &got.2, &r.2);
+                    rep.exact(&format!("{tag}: down y x {NL} layers"), &got.3, &r.3);
+                    rep.flag(got.4 == r.4, &format!("{tag}: final bf16 streams differ"));
+                }
+            }
+        }
+        if bitsonly {
+            continue;
+        }
+        // timing: graphs per (arm, window)
+        let mut graphs = vec![];
+        for arm in &arms {
+            moek_arm(q, arm)?;
+            let mut gs = vec![];
+            for wdw in 0..NW {
+                s.sync()?;
+                s.begin_capture()?;
+                for l in 0..NL {
+                    unsafe { q.moe(s, &ws, &layer_w(l), xs[wdw].ptr(), D, resb.ptr(), rows, None, None)? };
+                }
+                gs.push(s.end_capture()?);
+            }
+            graphs.push(gs);
+        }
+        for gs in &graphs {
+            for g in gs {
+                g.launch(s)?;
+            }
+        }
+        s.sync()?;
+        let mut tm: Vec<Vec<f64>> = vec![vec![]; arms.len()];
+        for _ in 0..reps {
+            let order: Vec<usize> = (0..arms.len()).chain((0..arms.len()).rev()).collect();
+            for &a in &order {
+                let ms = timed(s, NW, |w| Ok(graphs[a][w].launch(s)?))?;
+                tm[a].push(ms * 1000.0 / NW as f64);
+            }
+        }
+        let mut line = format!("  {cname:9} rows {rows:2} ({:.1} MB unique experts + dense a chain):", chain_bytes / 1e6);
+        for (a, arm) in arms.iter().enumerate() {
+            let mut v = tm[a].clone();
+            v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let med = v[v.len() / 2];
+            line += &format!("  {arm} {med:.0} us [{:.0} {:.0}] {:.0} GB/s;", v[0], v[v.len() - 1], chain_bytes / (med * 1e3));
+        }
+        println!("{line}");
+        let med0 = { let mut v = tm[0].clone(); v.sort_by(|x, y| x.partial_cmp(y).unwrap()); v[v.len() / 2] };
+        println!("    per layer: {}", arms.iter().enumerate().map(|(a, arm)| {
+            let mut v = tm[a].clone();
+            v.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            format!("{arm} {:.1} us ({:+.1}%)", v[v.len() / 2] / NL as f64, 100.0 * (v[v.len() / 2] / med0 - 1.0))
+        }).collect::<Vec<_>>().join(", "));
+    }
+    moek_arm(q, "base")?;
+    q.hc_bf16.set(saved.0);
+    q.res_bf16.set(saved.1);
+    q.sact_dec.set(saved.2);
     Ok(())
 }

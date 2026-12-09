@@ -606,6 +606,12 @@ pub struct Model {
     /// sampled requests' rows); taken by the next trunk logits_out, the copies land in `last_logits`
     copy_rows: Vec<usize>,
     last_logits: Vec<f32>,
+    /// Q4_LMSCREEN: the certified lm_head screen (fe_q4f::LmScreen, on card lms_dev) for greedy steps with no logit
+    /// copies and <= LMS_ROWS logit rows; lms_now: this step's head runs it (part of the graph key)
+    pub(crate) lms: Option<fe_q4f::LmScreen>,
+    pub(crate) lms_dev: usize,
+    lms_now: bool,
+    lms_st: LmsStats,
     /// prompt kind: the after-attention hc combine waits for the next mix's norm (fused)
     comb_pending: std::cell::Cell<bool>,
     /// greedy MTP drafts (mtp_draft_ids) score only the first draft_vocab tokens (Q4_DRAFT_VOCAB, default 32768; draft-only, verify keeps exact output)
@@ -686,6 +692,9 @@ pub struct Model {
     rconv: DeviceBuffer<f32>,
     /// per card: a replay on that card's stream not yet joined by its main stream
     rpend: Vec<bool>,
+    /// Q4_REPLAY_LAY (default on, one card, fe-q4f kernels): the commit replay of all GDN layers in two launches; its
+    /// layer table (8 addresses a layer) and per-layer conv rows, made at the first commit
+    rlay: Option<(DeviceBuffer<u64>, DeviceBuffer<f32>, usize)>,
     /// PLE gather source of the step (table, ids): set by ple_upload, read by ple_dev
     ple_src: (DevPtr, DevPtr),
     // Field order is drop order. The CUDA graphs hold kernels of these modules and the context holds everything: graphs,
@@ -757,7 +766,40 @@ impl Drop for StepGraphs {
     }
 }
 
-fn env_flag(k: &str, d: bool) -> bool {
+/// Q4_LMSCREEN counters: one stderr line every Q4_LMSCREEN_LOG screened steps (default 1000; 0 = never).
+#[derive(Default)]
+struct LmsStats {
+    steps: u64,
+    rows: u64,
+    fall: u64,
+    over: u64,
+    err: u64,
+    max: u32,
+    recent: Vec<u32>,
+}
+
+impl LmsStats {
+    fn note(&mut self, nl: usize, cnt: u32, err: u32, cap: u32, ok: bool) {
+        self.steps += 1;
+        self.rows += nl as u64;
+        self.fall += (!ok) as u64;
+        self.over += (cnt > cap) as u64;
+        self.err += (err != 0) as u64;
+        self.max = self.max.max(cnt);
+        self.recent.push(cnt);
+        let every: usize = std::env::var("Q4_LMSCREEN_LOG").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+        if every > 0 && self.recent.len() >= every {
+            let mut v = std::mem::take(&mut self.recent);
+            v.sort_unstable();
+            let q = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
+            eprintln!("q4 lmscreen: {} steps ({} rows), not certified {} (over cap {}, non-finite {}); candidates a step over the \
+                last {}: median {} p90 {} p99 {} max {}; all-time max {}", self.steps, self.rows, self.fall, self.over, self.err,
+                v.len(), q(0.5), q(0.9), q(0.99), v[v.len() - 1], self.max);
+        }
+    }
+}
+
+pub(crate) fn env_flag(k: &str, d: bool) -> bool {
     std::env::var(k).map(|v| v != "0").unwrap_or(d)
 }
 
@@ -1077,6 +1119,10 @@ impl Model {
             ids_only: false,
             copy_rows: vec![],
             last_logits: vec![],
+            lms: None,
+            lms_dev: 0,
+            lms_now: false,
+            lms_st: LmsStats::default(),
             comb_pending: std::cell::Cell::new(false),
             draft_vocab: std::env::var("Q4_DRAFT_VOCAB").ok().and_then(|v| v.parse().ok()).unwrap_or(32768),
             last_ids: vec![],
@@ -1085,10 +1131,73 @@ impl Model {
             pin: None, xpin: None, ypin: None, x_queued: false, lt: None, adapt_ev: None, adapt_pend: None,
             ple_idx: vec![], ple_src: (DevPtr::NULL, DevPtr::NULL), graphs: StepGraphs::new(), gdn_pre: env_flag("Q4_GDN_PRE", true),
             pre: vec![false; slots],
-            gdn_ovl, rs: s0.rs, rev: s0.rev, rconv: s0.rconv, rpend: vec![false; nd] };
+            gdn_ovl, rs: s0.rs, rev: s0.rev, rconv: s0.rconv, rpend: vec![false; nd], rlay: None };
         let mut m = m;
+        m.lms_init()?;
         m.stage_guard()?;
         Ok(m)
+    }
+
+    /// Q4_LMSCREEN (default on; 0 = off): the certified lm_head screen on the head's card (an e4m3 copy of lm_head, 0.5 GB,
+    /// shared with the DFlash2 drafter). Needs the q4f kernels with the tensor-core head (the screen recomputes its
+    /// candidates with q4f_gemv_tc's arithmetic). Q4_LMSCREEN_CAP: candidates a step (8192); Q4_LMSCREEN_FAULT=bound:
+    /// the planted fault (bound x 0.01, must turn the exactness checks red).
+    fn lms_init(&mut self) -> Result<()> {
+        if !env_flag("Q4_LMSCREEN", true) {
+            return Ok(());
+        }
+        let cur = self.cur;
+        let hd = self.ldev[self.n_trunk - 1];
+        self.to_dev(hd)?;
+        let (n, k) = (self.c.vocab, self.c.d);
+        let r = match &self.kn.fast {
+            None => {
+                eprintln!("q4: lm screen off: it needs the q4f kernels");
+                None
+            }
+            Some(q) if q.tc_min_n > n => {
+                eprintln!("q4: lm screen off: the head is not the tensor-core GEMV (Q4F_TC_MIN_N {})", q.tc_min_n);
+                None
+            }
+            Some(q) => {
+                let cap = std::env::var("Q4_LMSCREEN_CAP").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(8192).max(16)
+                    .div_ceil(16) * 16;
+                let fault = if std::env::var("Q4_LMSCREEN_FAULT").is_ok_and(|v| v == "bound") {
+                    eprintln!("q4: PLANTED FAULT lmscreen-bound: the screen bound x 0.01");
+                    0.01
+                } else {
+                    1.0
+                };
+                let t = std::time::Instant::now();
+                let l = fe_q4f::LmScreen::new(q, &self.s, self.lm_head.w.ptr(), n, k, cap, fault)?;
+                eprintln!("q4: lm screen on: e4m3 copy of lm_head {:.2} GB, <= {cap} candidates a step, ks {} ({:.1} s)",
+                    (n * k + 8 * n) as f64 / 1e9, l.ks, t.elapsed().as_secs_f64());
+                self.weight_bytes += n * k + 8 * n;
+                Some(l)
+            }
+        };
+        self.lms = r;
+        self.lms_dev = hd;
+        self.to_dev(cur)?;
+        Ok(())
+    }
+
+    /// A screened step's ids: true when every row is certified (last_ids set), false: run the full head.
+    fn lms_take(&mut self, nl: usize) -> Result<bool> {
+        let l = self.lms.as_ref().unwrap();
+        self.s.sync()?;
+        let mut v = vec![0u32; nl + 2];
+        fe_cuda::memcpy_dtoh(&mut v, l.ids.ptr())?;
+        let ok = v[..nl].iter().all(|&i| i != u32::MAX);
+        let cap = l.cap as u32;
+        self.lms_st.note(nl, v[nl], v[nl + 1], cap, ok);
+        if ok {
+            self.last_ids.clear();
+            self.last_ids.extend_from_slice(&v[..nl]);
+            self.copy_rows.clear();
+            self.last_logits.clear();
+        }
+        Ok(ok)
     }
 
     /// Q4_STAGE free-memory floor: with the staging buffers in place the card must keep Q4_STAGE_MIN_FREE_MB (default
@@ -1245,6 +1354,69 @@ impl Model {
         Ok(())
     }
 
+    /// The commit replay of every GDN layer in two launches (q4f_gdn_conv_lay + q4f_gdn_rec_lay, the seg kernels'
+    /// arithmetic: same bits) plus the PLE conv shifts, on the replay stream with Q4_GDN_OVL. None: not this
+    /// machine's form (several cards, no fe-q4f kernels, Q4_REPLAY_LAY=0, more than 8 slots or rows past the table).
+    fn replay_lay(&mut self, keep: &[(usize, usize)]) -> Result<Option<()>> {
+        let c = self.c.clone();
+        let one_card = self.ldev.iter().all(|&d| d == self.ldev[0]) && self.ldev.first() == Some(&self.cur);
+        if !one_card || self.kn.fast.is_none() || !env_flag("Q4_REPLAY_LAY", true) || keep.is_empty() || keep.len() > 8
+            || keep.iter().any(|&(s, n)| s * VMAX + n > 1023 || s > 255) {
+            return Ok(None);
+        }
+        let (cd, ldp, vd) = (c.conv_dim(), c.gdn_proj(), c.value_dim());
+        let (cn, sn) = ((c.conv_k - 1) * cd, c.gv * c.ghd * c.ghd);
+        let hd = c.hc_dim();
+        if self.rlay.is_none() {
+            let gl: Vec<usize> = (0..self.layers.len()).filter(|&i| matches!(self.layers[i].mix, Mixer::Gdn(_))).collect();
+            let rows = self.slots * VMAX;
+            let conv = DeviceBuffer::<f32>::zeroed(gl.len() * rows * cd)?;
+            let mut t = Vec::with_capacity(gl.len() * 8);
+            for (k, &i) in gl.iter().enumerate() {
+                let Mixer::Gdn(gd) = &self.layers[i].mix else { unreachable!() };
+                let out = conv.ptr().add::<f32>(k * rows * cd);
+                t.extend([gd.vgp.ptr().0, gd.conv_w.ptr().0, gd.conv_state.ptr().0, out.0, gd.vgp.ptr().add::<f32>(cd + vd).0,
+                    gd.dt.ptr().0, gd.a.ptr().0, gd.ssm.ptr().0]);
+            }
+            let tab = DeviceBuffer::from_slice(&t)?;
+            self.rlay = Some((tab, conv, gl.len()));
+        }
+        for &(s, n) in keep {
+            ensure!(n >= 1 && n <= self.pending[s].len(), "commit: {n} of {} pending rows", self.pending[s].len());
+        }
+        let sv: Vec<(usize, usize, usize, bool)> = keep.iter().map(|&(s, n)| (s * VMAX, n, s, false)).collect();
+        let ovl = self.gdn_ovl;
+        unsafe {
+            if ovl {
+                self.s.record(&self.ev_fork)?;
+                self.rs.wait(&self.ev_fork)?;
+            }
+            let s = if ovl { &self.rs } else { &self.s };
+            let (tab, _, nl) = self.rlay.as_ref().unwrap();
+            let q = self.kn.fast.as_ref().unwrap();
+            q.gdn_replay_lays(s, tab.ptr(), *nl, ldp, cn, sn, cd, c.gk, c.gv, c.eps, &sv)?;
+            for l in &self.layers {
+                if let Some(p) = &l.ple {
+                    let hl = (c.ple_conv - 1) * c.ngram;
+                    for &(slot, n) in keep {
+                        s.launch(&self.kn.conv_shift, g256(hd), 256, 0, (p.hist.ptr().add::<f32>(slot * hl * hd),
+                            p.vcn.ptr().add::<f32>(slot * VMAX * hd), hd as u32, n as u32, hd as u32, hl as u32))?;
+                    }
+                }
+            }
+            if ovl {
+                self.rs.record(&self.rev)?;
+                self.rpend[self.cur] = true;
+            } else {
+                self.s.sync()?;
+            }
+        }
+        for &(s, n) in keep {
+            self.commit_rest(s, n)?;
+        }
+        Ok(Some(()))
+    }
+
     /// Keep the first n rows of the slot's last verify item: replay the GDN conv + recurrence and the PLE conv history
     /// over those rows (from the saved inputs), append the tokens. KV / indexer cells past them are overwritten later.
     pub fn commit(&mut self, slot: usize, n: usize) -> Result<()> {
@@ -1253,6 +1425,9 @@ impl Model {
         if std::mem::take(&mut self.pre[slot]) {
             // the forward already advanced the states over its one row
             return self.commit_rest(slot, n);
+        }
+        if self.replay_lay(&[(slot, n)])?.is_some() {
+            return Ok(());
         }
         let (cd, ldp, vd) = (c.conv_dim(), c.gdn_proj(), c.value_dim());
         let (cn, sn) = ((c.conv_k - 1) * cd, c.gv * c.ghd * c.ghd);
@@ -1322,6 +1497,13 @@ impl Model {
                 self.pre[s] = false;
                 self.commit_rest(s, n)?;
             }
+            return Ok(());
+        }
+        for (i, &(s, n)) in keep.iter().enumerate() {
+            ensure!(!keep[..i].iter().any(|k| k.0 == s), "commit_many: slot {s} twice");
+            ensure!(n >= 1 && n <= self.pending[s].len(), "commit: {n} of {} pending rows", self.pending[s].len());
+        }
+        if self.replay_lay(keep)?.is_some() {
             return Ok(());
         }
         let c = self.c.clone();
@@ -1611,6 +1793,15 @@ impl Model {
     /// The logit rows of the last lm_head GEMM: to the host (lg), or with `ids_only` their argmax ids only
     /// (self.last_ids, first index among equal maxima).
     fn logits_out(&mut self, lg: &mut [f32], nl: usize, n: usize) -> Result<()> {
+        if std::mem::take(&mut self.lms_now) {
+            if self.lms_take(nl)? {
+                return Ok(());
+            }
+            // not certified: the full head over the same rows, then the plain argmax
+            let pf = self.kn.pf.replace(false);
+            unsafe { self.kn.lin(&self.s, &self.lm_head, self.w.lrows.ptr(), self.w.logits.ptr(), nl, 1.0, false)? };
+            self.kn.pf.set(pf);
+        }
         if self.ids_only {
             unsafe {
                 match &self.kn.fast {
@@ -2959,8 +3150,11 @@ impl Model {
                 self.pre[g.slot] = true;
             }
         }
+        self.lms_now = self.lms.is_some() && self.ids_only && self.copy_rows.is_empty() && !logit_rows.is_empty()
+            && logit_rows.len() <= fe_q4f::LMS_ROWS && !self.kn.pf.get();
         let gk = self.graph_key(&tsegs, logit_rows);
         let r = unsafe { self.forward_trunk(&tsegs, &toks, rows, logit_rows, gk) };
+        self.lms_now = false;
         if r.is_err() && self.graphs.capturing {
             // a failed span capture: end it (the partial graph is dropped) so the stream works again
             self.graphs.capturing = false;
@@ -3007,7 +3201,7 @@ impl Model {
             (sg.slot, sg.r0, sg.n, sg.ro).hash(&mut h);
         }
         logit_rows.hash(&mut h);
-        (self.ids_only, self.dfl.is_some()).hash(&mut h);
+        (self.ids_only, self.dfl.is_some(), self.lms_now).hash(&mut h);
         Some(h.finish())
     }
 
@@ -3250,7 +3444,13 @@ impl Model {
             if nl > 0 {
                 // the lm_head of the few logit rows always runs the GEMV (a 128-row GEMM tile for 1 row costs more)
                 let pf = self.kn.pf.replace(false);
-                self.kn.lin(&self.s, &self.lm_head, self.w.lrows.ptr(), self.w.logits.ptr(), nl, 1.0, false)?;
+                if self.lms_now {
+                    // the certified screen: ids only (w.logits holds the screen values); logits_out checks them
+                    let (q, l) = (self.kn.fast.as_ref().unwrap(), self.lms.as_ref().unwrap());
+                    l.run(q, &self.s, self.w.lrows.ptr(), c.d, nl, self.lm_head.w.ptr(), self.w.logits.ptr())?;
+                } else {
+                    self.kn.lin(&self.s, &self.lm_head, self.w.lrows.ptr(), self.w.logits.ptr(), nl, 1.0, false)?;
+                }
                 self.kn.pf.set(pf);
             }
         }
@@ -3296,7 +3496,9 @@ fn dev_side(c: &Config, rows_max: usize, logit_rows_max: usize, ctx: usize, rcs:
         q.gdn_bf16.set(kn.gconv);
         q.attn_bf16.set(kn.atbf != 0);
     }
-    let s = Stream::new()?;
+    // Q4_HIPRI (default on with Q4_GDN_OVL): the engine stream at the context's highest priority, so the drafter's blocks
+    // are scheduled ahead of the overlapped commit replay's (the replay stream keeps the default, lowest priority)
+    let s = if env_flag("Q4_HIPRI", true) && env_flag("Q4_GDN_OVL", true) { Stream::new_high()? } else { Stream::new()? };
         let r = rows_max;
         let a = |n: usize| DeviceBuffer::<f32>::zeroed(n);
         let hd = c.hc_dim();

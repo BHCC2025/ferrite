@@ -32,20 +32,20 @@
 #   --dflash2      download the DFlash2 drafter without asking (you accept its terms; read its model card first)
 #   --no-dflash2   never download it
 #   --service      run the server as a systemd user service (ferrite-qwen4) instead of ferritectl
-#   --version V    install release V (e.g. 0.13.0) instead of the latest one
+#   --version V    install release V (e.g. 0.13.1) instead of the latest one
 #   --no-serve     stop after the model download (step 4)
 #   -h, --help     this text
 # Environment:
 #   FERRITE_HOME         where it installs when not run from a checkout [~/ferrite]
 #   FERRITE_MODELS       the model folder [/var/tmp/models]
 #   FERRITE_PORT         [8000]; FERRITE_HOST [0.0.0.0]; the other launcher settings apply (tools/serve-q4.sh --help)
-#   FERRITE_VERSION      the release to install [the latest published release; 0.13.0 when GitHub cannot be asked]
+#   FERRITE_VERSION      the release to install [the latest published release; 0.13.1 when GitHub cannot be asked]
 #   FERRITE_REPO_URL     the repository to clone [https://github.com/BHCC2025/ferrite.git]
 #   Q4_CARD / Q4_CARDS   the card(s) to use (nvidia-smi index or UUID), as the launchers take them
 set -euo pipefail
 
 REPO=BHCC2025/ferrite
-DEFAULT_VERSION=0.13.0   # the release this installer comes with: used when GitHub cannot be asked for the latest one
+DEFAULT_VERSION=0.13.1   # the release this installer comes with: used when GitHub cannot be asked for the latest one
 REPO_URL=${FERRITE_REPO_URL:-https://github.com/$REPO.git}
 CKPT=RadixArk/Qwen4-35B-A3B-NVFP4
 CKPT_REV=7d83fac3c8f038eebf69d6373e332853fb5001a7
@@ -64,7 +64,7 @@ while [ $# -gt 0 ]; do
     --no-dflash2) dfl=no ;;
     --service) service=1 ;;
     --no-serve) serve=0 ;;
-    --version) VERSION=${2:-}; [ -n "$VERSION" ] || { echo "install-qwen4: --version needs a version (e.g. 0.13.0)" >&2; exit 1; }; shift ;;
+    --version) VERSION=${2:-}; [ -n "$VERSION" ] || { echo "install-qwen4: --version needs a version (e.g. 0.13.1)" >&2; exit 1; }; shift ;;
     --version=*) VERSION=${1#--version=} ;;
     -h|--help)
       if [ -f "${BASH_SOURCE[0]:-}" ]; then sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'

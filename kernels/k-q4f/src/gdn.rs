@@ -490,8 +490,29 @@ pub unsafe extern "ptx-kernel" fn q4f_gdn_conv_seg(out: *mut f32, x: *const f32,
     // PDL: nothing before this reads what earlier kernels wrote or writes anything (kcommon::pdl_wait)
     kcommon::pdl_wait();
     kcommon::pdl_trigger();
-    let (r0, rows, slot, ro) = seg_unpack(seg_pick(bid_y(), [s0, s1, s2, s3, s4, s5, s6, s7]));
-    let c = bid_x() * 256 + tid_x();
+    gdn_conv_seg_body(out, x, ldx, w, state, sn, ch, seg_pick(bid_y(), [s0, s1, s2, s3, s4, s5, s6, s7]), fl, bid_x());
+}
+
+/// The commit replay's conv of every GDN layer in one launch (q4f_gdn_conv_seg's per-thread arithmetic, same bits):
+/// grid = (ceil(C / 256), nl nseg), block 256; grid.y = layer nseg + segment. tab: per layer 8 addresses (u64): x (vgp),
+/// conv weights, conv state, conv out, ab (vgp + conv | z columns), dt bias, ssm a, ssm state.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_gdn_conv_lay(tab: *const u64, ldx: u32, sn: u32, ch: u32, nseg: u32, s0: u32, s1: u32,
+    s2: u32, s3: u32, s4: u32, s5: u32, s6: u32, s7: u32, fl: u32) {
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
+    let (l, z) = (bid_y() / nseg, bid_y() % nseg);
+    let e = tab.add(l as usize * 8);
+    gdn_conv_seg_body(*e.add(3) as *mut f32, *e as *const f32, ldx, *e.add(1) as *const f32, *e.add(2) as *mut f32, sn, ch,
+        seg_pick(z, [s0, s1, s2, s3, s4, s5, s6, s7]), fl, bid_x());
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gdn_conv_seg_body(out: *mut f32, x: *const f32, ldx: u32, w: *const f32, state: *mut f32, sn: u32, ch: u32, seg: u32,
+    fl: u32, bx: u32) {
+    let (r0, rows, slot, ro) = seg_unpack(seg);
+    let c = bx * 256 + tid_x();
     if c >= ch {
         return;
     }
@@ -534,10 +555,35 @@ pub unsafe extern "ptx-kernel" fn q4f_gdn_rec_seg(o: *mut f32, conv: *const f32,
     let qs: Shared<f32> = kcommon::static_shared!(q4f_grs_q, f32, 128 * 4);
     let ks: Shared<f32> = kcommon::static_shared!(q4f_grs_k, f32, 128 * 4);
     let red: Shared<f32> = kcommon::static_shared!(q4f_grs_red, f32, 16 * 4);
-    let (r0, rows, slot, ro) = seg_unpack(seg_pick(bid_z(), [s0, s1, s2, s3, s4, s5, s6, s7]));
-    let h = bid_x();
+    gdn_rec_seg_body(qs, ks, red, o, conv, ab, ldab, dt_bias, ssm_a, state, sn, nkh, nvh, eps,
+        seg_pick(bid_z(), [s0, s1, s2, s3, s4, s5, s6, s7]), fl, bid_x(), bid_y());
+}
+
+/// The commit replay's recurrence of every GDN layer in one launch (q4f_gdn_rec_seg's per-thread arithmetic, same
+/// bits, no output rows): grid = (nvh, 4, nl nseg), block 128; grid.z = layer nseg + segment; tab as q4f_gdn_conv_lay.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_gdn_rec_lay(tab: *const u64, ldab: u32, sn: u32, nkh: u32, nvh: u32, eps: f32, nseg: u32,
+    s0: u32, s1: u32, s2: u32, s3: u32, s4: u32, s5: u32, s6: u32, s7: u32, fl: u32) {
+    kcommon::pdl_wait();
+    kcommon::pdl_trigger();
+    let qs: Shared<f32> = kcommon::static_shared!(q4f_grl_q, f32, 128 * 4);
+    let ks: Shared<f32> = kcommon::static_shared!(q4f_grl_k, f32, 128 * 4);
+    let red: Shared<f32> = kcommon::static_shared!(q4f_grl_red, f32, 16 * 4);
+    let (l, z) = (bid_z() / nseg, bid_z() % nseg);
+    let e = tab.add(l as usize * 8);
+    gdn_rec_seg_body(qs, ks, red, core::ptr::null_mut(), *e.add(3) as *const f32, *e.add(4) as *const f32, ldab,
+        *e.add(5) as *const f32, *e.add(6) as *const f32, *e.add(7) as *mut f32, sn, nkh, nvh, eps,
+        seg_pick(z, [s0, s1, s2, s3, s4, s5, s6, s7]), fl, bid_x(), bid_y());
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gdn_rec_seg_body(qs: Shared<f32>, ks: Shared<f32>, red: Shared<f32>, o: *mut f32, conv: *const f32, ab: *const f32,
+    ldab: u32, dt_bias: *const f32, ssm_a: *const f32, state: *mut f32, sn: u32, nkh: u32, nvh: u32, eps: f32, seg: u32, fl: u32,
+    h: u32, by: u32) {
+    let (r0, rows, slot, ro) = seg_unpack(seg);
     let t = tid_x();
-    let j = bid_y() * 32 + (t >> 2);
+    let j = by * 32 + (t >> 2);
     let part = t & 3;
     let kh = h / (nvh / nkh);
     let ch = 2 * nkh * 128 + nvh * 128;

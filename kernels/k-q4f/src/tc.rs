@@ -40,8 +40,19 @@ pub(crate) unsafe fn gemv_tc_body(y: *mut f32, ldy: u32, x: *const f32, ldx: u32
     w0: *const u16, n0: u32, w1: *const u16, n1: u32, w2: *const u16, n2: u32, w3: *const u16, n3: u32, ks: u32,
     mode: u32, scale: f32, aux: *const f32, ldi: u32, bx: u32, by: u32) {
     let red: Shared<f32> = static_shared!(q4f_tc_red, f32, 8 * 8 * 32 * 4);
-    gemv_tc_core(red, warp_id(), 8 / ks, y, ldy, x, ldx, rows, k, w0, n0, w1, n1, w2, n2, w3, n3, ks, mode, scale, aux, ldi,
+    gemv_tc_core::<false>(red, warp_id(), 8 / ks, y, ldy, x, ldx, rows, k, w0, n0, w1, n1, w2, n2, w3, n3, ks, mode, scale, aux, ldi,
         bx, by);
+}
+
+/// gemv_tc_body with x = the shared-expert act of router-logit rows: x points at lg (row stride ldx), element k of a
+/// row is q4f_moe_route's sact_one(row, k, mode bit 16) (the same arithmetic as the stored sact, so the same bits).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn gemv_tc_body_sact(y: *mut f32, ldy: u32, lg: *const f32, ldx: u32, rows: u32, k: u32,
+    w0: *const u16, n0: u32, ks: u32, mode: u32, bx: u32, by: u32) {
+    let red: Shared<f32> = static_shared!(q4f_tc_red, f32, 8 * 8 * 32 * 4);
+    gemv_tc_core::<true>(red, warp_id(), 8 / ks, y, ldy, lg, ldx, rows, k, w0, n0, core::ptr::null(), 0, core::ptr::null(), 0,
+        core::ptr::null(), 0, ks, mode, 1.0, core::ptr::null(), 0, bx, by);
 }
 
 /// q4f_gemv_tc with one 16-column group a block (block = 32 ks threads, grid = (ceil(N / 16), ceil(rows / 16))):
@@ -55,7 +66,7 @@ macro_rules! gemv_tc_group_kernel {
             w0: *const u16, n0: u32, w1: *const u16, n1: u32, w2: *const u16, n2: u32, w3: *const u16, n3: u32,
             mode: u32, scale: f32, aux: *const f32, ldi: u32) {
             let red: Shared<f32> = static_shared!($red, f32, $ks * 8 * 32 * 4);
-            gemv_tc_core(red, warp_id(), 1, y, ldy, x, ldx, rows, k, w0, n0, w1, n1, w2, n2, w3, n3, $ks, mode, scale, aux,
+            gemv_tc_core::<false>(red, warp_id(), 1, y, ldy, x, ldx, rows, k, w0, n0, w1, n1, w2, n2, w3, n3, $ks, mode, scale, aux,
                 ldi, bid_x(), bid_y());
         }
     };
@@ -69,11 +80,12 @@ gemv_tc_group_kernel!(q4f_gemv_tc_g8, 8, q4f_tcg8_red);
 /// red: ks KB per group (warps 0 .. gpb ks).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gemv_tc_core(red: Shared<f32>, wid: u32, gpb: u32, y: *mut f32, ldy: u32, x: *const f32, ldx: u32, rows: u32,
+unsafe fn gemv_tc_core<const SA: bool>(red: Shared<f32>, wid: u32, gpb: u32, y: *mut f32, ldy: u32, x: *const f32, ldx: u32, rows: u32,
     k: u32, w0: *const u16, n0: u32, w1: *const u16, n1: u32, w2: *const u16, n2: u32, w3: *const u16, n3: u32, ks: u32,
     mode: u32, scale: f32, aux: *const f32, ldi: u32, bx: u32, by: u32) {
     // mode bits 8..15: 64-k weight steps to prefetch into L2 before the PDL wait (0 = none); bits 0..7 the epilogue
     let pf = (mode >> 8) & 0xff;
+    let safl = (mode >> 16) & 1;
     let mode = mode & 0xff;
     let l = lane();
     let g = l / 4;
@@ -99,6 +111,7 @@ unsafe fn gemv_tc_core(red: Shared<f32>, wid: u32, gpb: u32, y: *mut f32, ldy: u
     let (va, vb) = (ca < n, cb < n);
     let x0 = x.add(g as usize * ldx as usize + k0 as usize);
     let x1 = x.add((g + 8) as usize * ldx as usize + k0 as usize);
+    let (xr0, xr1) = (x.add(g as usize * ldx as usize), x.add((g + 8) as usize * ldx as usize));
     let (vx0, vx1) = (g < m, g + 8 < m);
     let mut d = [[0.0f32; 4]; 2];
     let ldw = |p: *const u32, va: bool, kk: u32| -> [u32; 8] {
@@ -138,7 +151,14 @@ unsafe fn gemv_tc_core(red: Shared<f32>, wid: u32, gpb: u32, y: *mut f32, ldy: u
             if nt == 0 || two {
                 let (xp, vx) = if nt == 0 { (x0, vx0) } else { (x1, vx1) };
                 let mut xf = [0.0f32; 16];
-                if vx {
+                if SA {
+                    if vx {
+                        let xr = if nt == 0 { xr0 } else { xr1 };
+                        kcommon::unroll!(j in 16 => {
+                            xf[j] = crate::moe::sact_one::<false>(xr, k0 + kk + j as u32, safl);
+                        });
+                    }
+                } else if vx {
                     let a = ld8f(xp.add(kk as usize));
                     let b = ld8f(xp.add(kk as usize + 8));
                     kcommon::unroll!(j in 8 => {

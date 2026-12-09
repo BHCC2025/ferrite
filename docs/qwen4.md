@@ -39,9 +39,9 @@ The sections below are the same steps by hand.
 
 | Setup | Launcher | Context and requests | Code / prose, 1 request (tok/s) | Measured on |
 |---|---|---|---|---|
-| One DGX Spark | `tools/serve-q4.sh` | 4 requests x 131,072 tokens | 125.8 / 52.8 | this release (0.12.1) |
-| Several Blackwell RTX cards (sm_120), tested on three RTX PRO 4000 24 GB | `tools/serve-q4-3x-rtxpro4000.sh` | 4 requests x 131,072 tokens | 280.2 / 114.1 | this release (code), build `4eac66a` (prose) |
-| One RTX 5060 Ti 16 GB + an x86_64 CPU with AVX2 and host memory | `tools/serve-q4-16gb-ram.sh` | one of 1 x 131,072 (default), 2 x 65,536, 4 x 32,768 | 149.2 / 64.8 | build `7fb8082` |
+| One DGX Spark | `tools/serve-q4.sh` | 4 requests x 131,072 tokens | 138.7 / 58.0 | this release (0.13.1) |
+| Several Blackwell RTX cards (sm_120), tested on three RTX PRO 4000 24 GB | `tools/serve-q4-3x-rtxpro4000.sh` | 4 requests x 131,072 tokens | 290.0 / 114.1 | this release (0.13.1, code), build `4eac66a` (prose) |
+| One RTX 5060 Ti 16 GB + an x86_64 CPU with AVX2 and host memory | `tools/serve-q4-16gb-ram.sh` | one of 1 x 131,072 (default), 2 x 65,536, 4 x 32,768 | 152.9 / 64.8 | this release (0.13.1, code), build `7fb8082` (prose) |
 
 Speeds are one request, a short prompt, 256 generated tokens, DFlash2 drafting, prompt cache off, served through the
 API and timed A B B A (warm-up, then 3 runs a leg; median with min-max in the tables below). Each figure is labelled
@@ -172,30 +172,31 @@ changes code and explains it, the drafter gets 2.9 tokens a step instead of 6.2,
 "8K other text" rows are a different unrelated document (7,397 tokens) followed by the short essay task. Both kinds are
 correct speeds of their task. Every reply is checked for repetition: a reply that repeats itself would make drafting
 look far faster than it is, and the test suite fails such a measurement (`tools/gate`, more than 10% of a reply's
-8-word sequences repeated; the replies here repeat none). The "8K source file" and "8K other text" rows: 0.12.2,
-A B B A with drafting on, off, off, on, a fresh server a leg, 3 runs a leg (6 a side); greedy output identical with
-drafting on and off.
+8-word sequences repeated; the replies here repeat none). The DGX Spark 1-request rows of 0.13.1:
+A B B A against 0.12.1 (A = 0.12.1, B = 0.13.1), drafting on and off, a fresh server a leg, warm-up then 3 runs a leg
+(6 a side); every reply of 0.13.1 is identical to 0.12.1's, and greedy output is identical with drafting on and off.
 
-### One DGX Spark (0.12.1; rows marked 0.12.0 are build `887429b`)
+### One DGX Spark (0.13.1; rows marked 0.12.0 are build `887429b`, rows marked 0.12.1 / 0.12.2 those releases)
 
 | | tok/s |
 |---|---|
-| code, 1 request, short prompt | 125.8 (125.1-126.0) |
-| prose, 1 request, short prompt | 52.8 (52.6-52.8) |
-| code / prose, 1 request, no drafting (0.12.0) | 36.2 / 36.2 |
-| code / prose, 1 request, 8K prompt (unrelated document + the short task) | 130.4 (129.8-130.7) / 51.7 (51.6-51.8); no drafting 36.6 / 36.5 |
-| code, 1 request, 8K source file + a task about it (0.12.2) | 66.7 (66.5-66.8); no drafting 36.6; first token 2.0 s |
-| prose, 1 request, 8K other text + the short essay task (0.12.2) | 47.2 (46.9-47.3); no drafting 36.5; first token 2.0 s |
-| code, 4 requests at once, total | 200.2 (199.7-201.1) |
-| prose, 4 requests at once, total | 122.2 (122.0-122.4) |
-| code / prose, 4 requests at once on 8K prompts, total with prompt reading | 72.0 / 55.4 (0.12.0: 45.8 / 38.9); the last first token after 10.0 / 10.4 s (0.12.0: 19.6 / 19.0 s) |
-| prompt reading, 8K / 100K prompt | about 3,690 / 3,480 tokens/s (first token 1.8-2.0 s at 8K, 28.7 s at 100K) |
+| code, 1 request, short prompt | 138.7 (138.0-139.9); 0.12.1 125.7 |
+| prose, 1 request, short prompt | 58.0 (57.9-58.0); 0.12.1 52.7 |
+| code / prose, 1 request, no drafting | 40.4 (39.8-40.4) / 40.3 (40.3-40.4); 0.12.1 37.1 / 37.0 |
+| code / prose, 1 request, 8K prompt (unrelated document + the short task) (0.12.2) | 130.4 (129.8-130.7) / 51.7 (51.6-51.8); no drafting 36.6 / 36.5 |
+| code, 1 request, 8K source file + a task about it | 73.1 (72.8-73.3); no drafting 39.6; first token 2.0 s; 0.12.1 66.7 |
+| prose, 1 request, 8K other text + the short essay task | 51.3 (50.4-51.4); no drafting 39.6; first token 2.0 s; 0.12.1 47.1 |
+| code, 4 requests at once, total (0.12.1) | 200.2 (199.7-201.1) |
+| prose, 4 requests at once, total (0.12.1) | 122.2 (122.0-122.4) |
+| code / prose, 4 requests at once on 8K prompts, total with prompt reading (0.12.1) | 72.0 / 55.4 (0.12.0: 45.8 / 38.9); the last first token after 10.0 / 10.4 s (0.12.0: 19.6 / 19.0 s) |
+| prompt reading, 8K / 100K prompt (0.12.1) | about 3,690 / 3,480 tokens/s (first token 1.8-2.0 s at 8K, 28.7 s at 100K) |
 
 ### Several cards: three RTX PRO 4000 Blackwell 24 GB, PCIe 4.0, layers 0-14 / 15-29 / 30-39
 
-This release, with the settings of `tools/serve-q4-3x-rtxpro4000.sh`: one request, short code prompt, 256 tokens,
-DFlash2: 280.2 tok/s (275.2-281.3), against 279.9 (278.8-282.1) for build `4eac66a` in the same A B B A run. Four
-requests at once on short code: about 420 tok/s in total.
+This release (0.13.1), with the settings of `tools/serve-q4-3x-rtxpro4000.sh`: one request, short code prompt, 256
+tokens, DFlash2: 290.0 tok/s (288.1-290.4), against 278.1 (276.9-278.6) for 0.12.1 in the same A B B A run (a fresh
+server a leg). 0.12.1 in its own release run: 280.2 (275.2-281.3). Four requests at once on short code (0.12.1): about
+420 tok/s in total.
 
 Build `4eac66a` (the same engine settings): no drafting 86.9 code / 87.1 prose; prompt reading at 8K 6,190-6,640
 tokens/s (first token 1.04-1.17 s). Prose with DFlash2, requests at once (total): 1: 114.1 (109.3-116.8), 2: 176.0
@@ -210,6 +211,7 @@ Measured with two AMD EPYC 7313 (16 cores each, 8 NUMA nodes), 256 GB DDR4, the 
 
 | | tok/s |
 |---|---|
+| code, 1 request, short prompt, DFlash2 (0.13.1, A B B A against 0.12.1) | 152.9 (152.6-153.3); 0.12.1 147.9 (147.8-148.2) |
 | code / prose, 1 request, short prompt, DFlash2 | 149.2 (147.4-151.0) / 64.8 (64.3-65.3) |
 | code / prose, 1 request, no drafting | 54.2 (54.2-54.2) / 53.6 (53.4-53.6) |
 | code / prose, 1 request, short prompt, DFlash2 (0.12.2) | 146.6 (146.1-147.1) / 63.5 (63.3-63.7) |

@@ -4,6 +4,30 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] - 2026-12-09
+
+### Changed
+
+- **Qwen4-35B-A3B decodes about 10% faster on one DGX Spark, with the same output bit for bit.** One request, 256
+  tokens, DFlash2 drafting, A B B A against 0.12.1 (6 runs a side; every reply identical to 0.12.1's): short code
+  138.7 tok/s (0.12.1: 125.7), short prose 58.0 (52.7), an 8K source file with a task about it 73.1 (66.7), 8K other
+  text with a short essay task 51.3 (47.1); no drafting 40.4 (37.1). The weights are unchanged. What changed:
+  - **Certified FP8 screen of the output layer** (`Q4_LMSCREEN`, on by default): a greedy step first reads an FP8
+    (e4m3) copy of the output layer (0.51 GB more memory) with a strict bound on each score's error, then recomputes
+    only the tokens that could still win with the full bf16 arithmetic. The chosen token is the same as without the
+    screen; a step where the bound cannot settle it uses the full layer. Sampled requests read the full layer as
+    before.
+  - **Decode expert kernels that work a run of experts at a time** (`Q4F_MOE_GUR`, `Q4F_MOE_DNR`): gate/up and down
+    in fewer launches, packed scale loads, the shared expert folded into the same grids. DGX Spark only; the
+    discrete-card launchers keep the 0.12.1 expert path until it is timed there.
+  - **Drafter and commit replay overlap**: the DFlash2 drafter's uploads are ordered on the engine stream instead of
+    waiting for the whole device, no host syncs around its context write (`Q4_DFL_HSYNC`), the linear-attention
+    commit replay of all layers in two launches (`Q4_REPLAY_LAY`) and the engine stream at high priority (`Q4_HIPRI`).
+- **The other setups gain 3-4%** from the FP8 screen and the drafter overlap (their expert kernels are unchanged):
+  short code, one request, DFlash2, A B B A against 0.12.1: three RTX PRO 4000 290.0 tok/s (0.12.1: 278.1), an RTX
+  5060 Ti with the CPU 152.9 (147.9). Their exact-output tests match the same references as 0.12.1.
+- Version 0.13.1.
+
 ## [0.13.0] - 2026-12-07
 
 ### Added

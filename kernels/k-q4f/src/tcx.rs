@@ -30,7 +30,7 @@ fn split3(a: f32, b: f32) -> (u32, u32, u32) {
 
 /// Exact e4m3 byte -> f32 (subnormals included: the magnitude bits as an f32 times 2^120).
 #[inline(always)]
-fn e4m3f(b: u32) -> f32 {
+pub(crate) fn e4m3f(b: u32) -> f32 {
     let v = f32::from_bits((b & 0x7f) << 20) * f32::from_bits((120 + 127) << 23);
     if b & 0x80 != 0 { -v } else { v }
 }

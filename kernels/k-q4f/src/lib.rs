@@ -16,6 +16,7 @@ pub mod gdn;
 pub mod gemv;
 pub mod hc;
 pub mod hcup;
+pub mod lms;
 pub mod moe;
 pub mod moep;
 pub mod pdl;

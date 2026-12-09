@@ -1,0 +1,5 @@
+# per-entry PTX directives (fe-kbuild ptx_directives)
+# q4f_moe_gur / dnr register caps (same arithmetic, more blocks a SM): 80 -> 3 blocks, 64 -> 4, 48 -> 5
+q4f_moe_gur_r80 .maxnreg 80
+q4f_moe_gur_r64 .maxnreg 64
+q4f_moe_dnr_r48 .maxnreg 48
