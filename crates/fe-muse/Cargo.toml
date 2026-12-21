@@ -1,0 +1,16 @@
+[package]
+name = "fe-muse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Muse-Glimmer-1.5-30B (ModelOpt NVFP4) on one card: weights, K / V, forward (kernels/k-muse)"
+
+[dependencies]
+fe-cuda.workspace = true
+fe-fp4 = { path = "../fe-fp4" }
+fe-q4f = { path = "../fe-q4f" }
+anyhow.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+fe-kbuild.workspace = true

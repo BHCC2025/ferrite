@@ -76,6 +76,20 @@ impl Lin {
     pub fn one(ck: &Checkpoint, name: &str) -> Result<Lin> {
         Self::stacked(ck, &[(name, None)])
     }
+    /// Columns a .. b of a matrix (tensor parallel: the input slice of an out projection); k = b - a.
+    pub fn cols(ck: &Checkpoint, name: &str, a: usize, b: usize) -> Result<Lin> {
+        let t = ck.get(name)?;
+        ensure!(t.shape.len() == 2 && a < b && b <= t.shape[1], "{name}: columns {a}..{b} of {:?}", t.shape);
+        let (n, k0) = (t.shape[0], t.shape[1]);
+        let v = read_bf16(ck, name)?;
+        let k = b - a;
+        let mut rows: Vec<u16> = Vec::with_capacity(n.next_multiple_of(64) * k);
+        for r in 0..n {
+            rows.extend_from_slice(&v[r * k0 + a..r * k0 + b]);
+        }
+        rows.resize(n.next_multiple_of(64) * k, 0);
+        Ok(Lin { w: DeviceBuffer::from_slice(&rows)?, k, n })
+    }
     pub fn bytes(&self) -> usize {
         self.w.bytes()
     }
@@ -242,7 +256,8 @@ impl Experts {
 /// pinned too), so the rows reach the card over PCIe and the result has the same bits as a table on the card. Both
 /// pinned buffers are portable: any card of the process can read them.
 pub struct HostRows {
-    pub tab: Vec<u8>,
+    /// shared between the Models of one process that read the same table (Q4_TP ranks: one PLE copy, not one a rank)
+    pub tab: std::sync::Arc<Vec<u8>>,
     /// bytes a row
     pub rb: usize,
     stage: HostBuffer<u8>,
@@ -250,7 +265,8 @@ pub struct HostRows {
 }
 
 impl HostRows {
-    pub fn new(tab: Vec<u8>, rb: usize, max_rows: usize) -> Result<HostRows> {
+    pub fn new(tab: impl Into<std::sync::Arc<Vec<u8>>>, rb: usize, max_rows: usize) -> Result<HostRows> {
+        let tab = tab.into();
         let mut iota = HostBuffer::<u32>::alloc(max_rows)?;
         for (i, v) in iota.as_mut_slice().iter_mut().enumerate() {
             *v = i as u32;
@@ -342,11 +358,25 @@ impl PleTable {
         let rows: usize = shards.iter().map(|s| ck.get(s).map(|t| t.shape[0]).unwrap_or(0)).sum();
         let on_host = std::env::var("Q4_PLE_HOST").map_or(false, |v| v != "0");
         let (buf, host) = if on_host {
-            let mut tab = Vec::with_capacity(rows * dd);
-            for s in &shards {
-                tab.extend_from_slice(&ck.read(s)?);
-            }
-            ensure!(tab.len() == rows * dd, "PLE table size");
+            // one host copy a process (Q4_TP ranks load the same table at once: the first reads it, the others wait and
+            // share it); kept while a Model holds it
+            static SHARED: std::sync::Mutex<Option<(String, std::sync::Weak<Vec<u8>>)>> = std::sync::Mutex::new(None);
+            let key = format!("{}|{pre}|{rows}x{dd}", ck.dir.display());
+            let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let tab = match g.as_ref().filter(|(k, _)| *k == key).and_then(|(_, w)| w.upgrade()) {
+                Some(t) => t,
+                None => {
+                    let mut tab = Vec::with_capacity(rows * dd);
+                    for s in &shards {
+                        tab.extend_from_slice(&ck.read(s)?);
+                    }
+                    ensure!(tab.len() == rows * dd, "PLE table size");
+                    let t = std::sync::Arc::new(tab);
+                    *g = Some((key, std::sync::Arc::downgrade(&t)));
+                    t
+                }
+            };
+            drop(g);
             (DeviceBuffer::<u8>::alloc(1)?, Some(HostRows::new(tab, dd, max_idx)?))
         } else {
             let buf = DeviceBuffer::<u8>::alloc(rows * dd)?;

@@ -269,6 +269,64 @@ def streams(ctx, cell, srv):
     return ok, s, {"table": table, "rows": rows, "repeat_max": worst, "degenerate": degenerate}
 
 
+# ------------------------------------------------------------------ runaway: real tasks with the model's own defaults end
+
+RUNAWAY_EXTRA = ["A bat and a ball cost 1.10 in total. The bat costs 1.00 more than the ball. How much does the ball cost?",
+                 "How many times does the letter r occur in the word strawberry? Explain briefly.",
+                 "Is 221 a prime number? Show your reasoning briefly.",
+                 "Plan a three-day trip to Lisbon for someone who likes museums and food."]
+
+
+def _parts(text):
+    """(reasoning, answer, tool calls) of a streamed text (client.stream markers)"""
+    out = {"\x01": "", "\x02": "", "\x03": ""}
+    cur = None
+    for ch in text or "":
+        if ch in out:
+            cur = ch
+        elif cur:
+            out[cur] += ch
+    return out["\x01"], out["\x02"], out["\x03"]
+
+
+def runaway(ctx, cell, srv):
+    """`n` real tasks (code, prose, short reasoning) sent `conc` at once with the request the profile names (`request`, default
+    the model's own sampling and reasoning defaults) and a `max_tokens` budget. Passes when every reply ends by itself (finish
+    stop or tool_calls, not length), has an answer, and neither its reasoning nor its answer loops (8-gram repeat share at most
+    DEGEN_MAX). A cell with a small max_tokens and "expect": "red" checks that the check sees a reply that does not end."""
+    c = srv.client
+    tasks = (PR.BENCH_SHORT["code"][:3] + PR.BENCH_SHORT["prose"][:3] + RUNAWAY_EXTRA)[:cell.get("n", 8)]
+    req = ctx.prof.req(cell.get("request", "runaway"))
+    maxt, conc = cell.get("max_tokens", 8192), cell.get("conc", 4)
+    bodies = [(CHAT, dict(req, messages=PR.user(t), max_tokens=maxt)) for t in tasks]
+    res = []
+    for i in range(0, len(bodies), conc):
+        res += together(lambda j: c.stream(*bodies[j]), [(j,) for j in range(i, min(len(bodies), i + conc))])
+    bad, toks, rtoks = [], [], []
+    for t, r in zip(tasks, res):
+        rs, ans, calls = _parts(r["text"])
+        u = r["usage"] or {}
+        toks.append(u.get("completion_tokens") or 0)
+        rtoks.append((u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
+        why = []
+        if r["finish"] not in ("stop", "tool_calls"):
+            why.append(f"finish {r['finish']}")
+        if not ans.strip() and not calls:
+            why.append("no answer")
+        for name, part in (("reasoning", rs), ("answer", ans)):
+            rep = self_repeat(part)
+            if rep > DEGEN_MAX:
+                why.append(f"{name} loops ({rep * 100:.0f}% of its 8-grams repeat)")
+        if why:
+            bad.append(f"'{t[:40]}': " + ", ".join(why))
+    ok = not bad
+    s = (f"{len(tasks) - len(bad)}/{len(tasks)} replies ended by themselves within {maxt} tokens; completion tokens median "
+         f"{fmt(med(toks), 0)} (max {max(toks)}), reasoning median {fmt(med(rtoks), 0)} (max {max(rtoks)})")
+    if bad:
+        s += "; " + "; ".join(bad)
+    return ok, s, {"tokens": toks, "reasoning_tokens": rtoks, "bad": bad}
+
+
 # ------------------------------------------------------------------ multi-turn chat at depth (prompt cache)
 
 TOOLS = [{"type": "function", "function": {"name": "read_file", "description": "Read a text file of the project.",

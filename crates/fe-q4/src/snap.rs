@@ -43,11 +43,13 @@ pub struct Snap {
     pub toks_hash: u64,
     pub mtp_len: usize,
     buf: Store,
+    /// Q4_TP rank 0: the worker ranks' snapshots of the same slot (rank 1 ..)
+    pub(crate) ranks: Vec<Snap>,
 }
 
 impl Snap {
     pub fn bytes(&self) -> usize {
-        self.buf.bytes()
+        self.buf.bytes() + self.ranks.iter().map(|r| r.bytes()).sum::<usize>()
     }
 }
 
@@ -113,6 +115,10 @@ impl Model {
 
     /// Snapshots / parks in pinned host memory: Q4_SNAP_HOST, default on for discrete cards
     fn snap_host(&self) -> bool {
+        // Q4_TP: always host memory (portable pinned: rank 0's thread frees the worker ranks' copies)
+        if self.tp.is_some() {
+            return true;
+        }
         // CU_DEVICE_ATTRIBUTE_INTEGRATED = 18
         std::env::var("Q4_SNAP_HOST").map(|v| v != "0").unwrap_or_else(|_| self.cu.attribute(18).map_or(true, |i| i == 0))
     }
@@ -121,13 +127,39 @@ impl Model {
         true
     }
 
-    /// Bytes of one snapshot.
-    pub fn snap_bytes(&self) -> usize {
-        self.snap_parts(0, 0).iter().map(|p| p.2).sum()
+    /// Q4_TP rank 0: the worker ranks' byte counts (snapshot: None, park of pos positions: Some(pos)).
+    fn tp_bytes(&self, pos: Option<usize>) -> usize {
+        if !self.tp_lead() {
+            return 0;
+        }
+        let tp = self.tp.as_ref().unwrap();
+        if tp.send(|| crate::tp::Cmd::Bytes(pos)).is_err() {
+            return 0;
+        }
+        tp.collect().map_or(0, |o| o.iter().map(|x| x.bytes).sum())
     }
 
-    /// The slot's state at its current length (no verify pending).
+    /// Bytes of one snapshot (every rank's under Q4_TP).
+    pub fn snap_bytes(&self) -> usize {
+        self.snap_parts(0, 0).iter().map(|p| p.2).sum::<usize>() + self.tp_bytes(None)
+    }
+
+    /// The slot's state at its current length (no verify pending). Q4_TP: every rank saves its own; rank 0's Snap
+    /// holds the others'.
     pub fn snap_save(&mut self, slot: usize) -> Result<Snap> {
+        if self.tp_lead() {
+            self.tp.as_ref().unwrap().send(|| crate::tp::Cmd::SnapSave(slot))?;
+            let r = self.snap_save_local(slot);
+            let o = self.tp.as_ref().unwrap().collect();
+            let mut sn = r?;
+            sn.ranks = o?.into_iter().map(|x| x.snap.ok_or_else(|| anyhow::anyhow!("Q4_TP: a rank returned no snapshot")))
+                .collect::<Result<_>>()?;
+            return Ok(sn);
+        }
+        self.snap_save_local(slot)
+    }
+
+    fn snap_save_local(&mut self, slot: usize) -> Result<Snap> {
         self.join_replay()?;
         ensure!(slot < self.slots, "snap_save: slot {slot}");
         ensure!(self.pending[slot].is_empty(), "snap_save: slot {slot} has an uncommitted verify");
@@ -136,11 +168,24 @@ impl Model {
         let n: usize = parts.iter().map(|p| p.2).sum();
         let buf = Store::alloc(n, self.snap_host())?;
         copy_parts(self, &parts, buf.ptr(), true)?;
-        Ok(Snap { slot, pos, toks_hash: hash(&self.tokens[slot]), mtp_len: self.mtp_len[slot], buf })
+        Ok(Snap { slot, pos, toks_hash: hash(&self.tokens[slot]), mtp_len: self.mtp_len[slot], buf, ranks: vec![] })
     }
 
     /// Back to `sn` on the slot it was taken from, whose tokens 0..pos must be unchanged since.
     pub fn snap_restore(&mut self, slot: usize, sn: &Snap) -> Result<()> {
+        if self.tp_lead() {
+            let tp = self.tp.as_ref().unwrap();
+            ensure!(sn.ranks.len() == tp.workers.len(), "snap_restore: a snapshot without every rank's state");
+            tp.send_each(|i| crate::tp::Cmd::SnapRestore(slot, crate::tp::Ptr(&sn.ranks[i])))?;
+            let r = self.snap_restore_local(slot, sn);
+            let o = self.tp.as_ref().unwrap().collect();
+            r?;
+            return o.map(|_| ());
+        }
+        self.snap_restore_local(slot, sn)
+    }
+
+    fn snap_restore_local(&mut self, slot: usize, sn: &Snap) -> Result<()> {
         self.join_replay()?;
         ensure!(sn.slot == slot, "snap_restore: a snapshot of slot {} on slot {slot}", sn.slot);
         ensure!(self.tokens[slot].len() >= sn.pos && hash(&self.tokens[slot][..sn.pos]) == sn.toks_hash,
@@ -168,11 +213,13 @@ pub struct Park {
     pub mtp_len: usize,
     state: Store,
     cells: Store,
+    /// Q4_TP rank 0: the worker ranks' parks of the same conversation (rank 1 ..)
+    pub(crate) ranks: Vec<Park>,
 }
 
 impl Park {
     pub fn bytes(&self) -> usize {
-        self.state.bytes() + self.cells.bytes()
+        self.state.bytes() + self.cells.bytes() + self.ranks.iter().map(|r| r.bytes()).sum::<usize>()
     }
 }
 
@@ -208,11 +255,28 @@ impl Model {
 
     /// Bytes a conversation of `pos` positions takes parked.
     pub fn park_bytes(&self, pos: usize) -> usize {
-        self.snap_bytes() + self.cell_parts(0, pos).iter().map(|p| p.2).sum::<usize>()
+        self.snap_parts(0, 0).iter().map(|p| p.2).sum::<usize>() + self.cell_parts(0, pos).iter().map(|p| p.2).sum::<usize>()
+            + self.tp_bytes(Some(pos))
     }
 
-    /// Park the conversation of `slot` at its snapshot `sn` (the slot must still hold the snapshot's tokens).
+    /// Park the conversation of `slot` at its snapshot `sn` (the slot must still hold the snapshot's tokens). Q4_TP:
+    /// every rank parks its own part; rank 0's Park holds the others'.
     pub fn park(&mut self, slot: usize, sn: &Snap) -> Result<Park> {
+        if self.tp_lead() {
+            let tp = self.tp.as_ref().unwrap();
+            ensure!(sn.ranks.len() == tp.workers.len(), "park: a snapshot without every rank's state");
+            tp.send_each(|i| crate::tp::Cmd::Park(slot, crate::tp::Ptr(&sn.ranks[i])))?;
+            let r = self.park_local(slot, sn);
+            let o = self.tp.as_ref().unwrap().collect();
+            let mut pk = r?;
+            pk.ranks = o?.into_iter().map(|x| x.park.ok_or_else(|| anyhow::anyhow!("Q4_TP: a rank returned no park")))
+                .collect::<Result<_>>()?;
+            return Ok(pk);
+        }
+        self.park_local(slot, sn)
+    }
+
+    fn park_local(&mut self, slot: usize, sn: &Snap) -> Result<Park> {
         self.join_replay()?;
         ensure!(sn.slot == slot, "park: a snapshot of slot {} on slot {slot}", sn.slot);
         ensure!(self.tokens[slot].len() >= sn.pos && hash(&self.tokens[slot][..sn.pos]) == sn.toks_hash,
@@ -226,11 +290,25 @@ impl Model {
         let state = Store::alloc(sn.buf.bytes(), host)?;
         self.s.memcpy_any(state.ptr(), sn.buf.ptr(), sn.buf.bytes())?;
         copy_parts(self, &parts, cells.ptr(), true)?;
-        Ok(Park { pos: sn.pos, cells_pos, toks: self.tokens[slot][..sn.pos].to_vec(), mtp_len: sn.mtp_len, state, cells })
+        Ok(Park { pos: sn.pos, cells_pos, toks: self.tokens[slot][..sn.pos].to_vec(), mtp_len: sn.mtp_len, state, cells,
+            ranks: vec![] })
     }
 
     /// Put a parked conversation on `slot` (any slot; its own conversation is dropped).
     pub fn unpark(&mut self, slot: usize, pk: &Park) -> Result<()> {
+        if self.tp_lead() {
+            let tp = self.tp.as_ref().unwrap();
+            ensure!(pk.ranks.len() == tp.workers.len(), "unpark: a park without every rank's part");
+            tp.send_each(|i| crate::tp::Cmd::Unpark(slot, crate::tp::Ptr(&pk.ranks[i])))?;
+            let r = self.unpark_local(slot, pk);
+            let o = self.tp.as_ref().unwrap().collect();
+            r?;
+            return o.map(|_| ());
+        }
+        self.unpark_local(slot, pk)
+    }
+
+    fn unpark_local(&mut self, slot: usize, pk: &Park) -> Result<()> {
         self.join_replay()?;
         ensure!(slot < self.slots && pk.pos < self.ctx, "unpark: slot {slot}, {} positions", pk.pos);
         if let Some(kv) = self.kv.as_mut() {

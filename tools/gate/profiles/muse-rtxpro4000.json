@@ -1,0 +1,640 @@
+{
+  "name": "muse-rtxpro4000",
+  "model": "muse-glimmer-1.5-30b",
+  "hardware": "one RTX PRO 4000 Blackwell 24 GB (sm_120), everything on the card; host RAM for prompt-cache snapshots and the park pool, tools/serve-muse-rtxpro4000.sh defaults",
+  "tested": false,
+  "untested_note": "built with the engine (2026-12-20): references from the first green run of the muse-glimmer branch (no release of this engine exists); muse-base2 (2026-12-20): new decode kernels (k-muse W4A4 MLP GEMV, W4A16 GEMV) change the decode bits, checked against the CPU oracle first; the reference server drafts nothing (MUSE_DFLASH=0) so every drafted cell is held to the undrafted tokens; muse-base3 (2026-12-20): NVFP4 K / V of the global layers is the default (88c42f97, merged from muse-vision), which changes the bits; KL vs the CPU oracle with it: code 0.0065, prose 0.057, agent 0.171 (bf16 KV 0.141, 1-ulp control 0.137), long_4k 0.270 (bf16 0.260); muse-base4 (2026-12-20): gatelib client.answer() left out the first character of every answer piece (p[1:]), so later turns of the multi-turn scenarios were built from cut replies; fixed, which changes those prompts; the Muse template writes today's date into every prompt, so the launch pins FE_TEMPLATE_DATE to the day muse-base4 was made (2026-12-20). plant-cache-cut is not run here: Q4_FAULT=cache-cut only drops the next snapshot point of a resumed prompt, and Muse prompt rows are the same bits wherever a prompt is cut, so the fault cannot change a reply (NOT-RED on muse-rtxpro4000, muse-rtxpro4000-tp2 and muse-gb10 in the 0.14.0 release tiers); plant-cache-pos covers restores.",
+  "refs": "muse-base4",
+  "port": 8041,
+  "context": 262144,
+  "paths": {
+    "model_dir": "{model_dir}",
+    "bin": "{build}/target/release/fe-server",
+    "card": "1"
+  },
+  "binaries": [
+    "{bin}"
+  ],
+  "launch": {
+    "cmd": [
+      "{root}/tools/serve-muse-rtxpro4000.sh"
+    ],
+    "unset": [
+      "MUSE_LANES",
+      "MUSE_KV_POSITIONS",
+      "MUSE_CARD",
+      "MUSE_STAGE",
+      "Q4_CACHE",
+      "Q4_CACHE_RESTORE",
+      "Q4_PIECE",
+      "Q4_PIECE_BUSY",
+      "Q4_SNAPS_PER_LANE",
+      "Q4_FAULT",
+      "Q4_LOG_STEPS",
+      "CUDA_VISIBLE_DEVICES",
+      "CUDA_DEVICE_ORDER",
+      "Q4_PARK_GB",
+      "Q4_PARK_RESERVE_GB",
+      "Q4_COPY",
+      "Q4_COPY_MIN",
+      "Q4_DRAFT",
+      "Q4_DRAFTS",
+      "Q4_VERIFY_ROWS",
+      "FERRITE_CTX",
+      "MUSE_DFLASH",
+      "MUSE_DFLASH_DIR",
+      "MUSE_DRAFTS",
+      "MUSE_DFLASH_TAPS",
+      "MUSE_DFLASH_EMBNORM",
+      "MUSE_GEMV_CTAS",
+      "MUSE_GEMV_CHECK",
+      "MUSE_DRAFT_LANES",
+      "Q4_DRAFT_LANES",
+      "MUSE_VISION",
+      "MUSE_GLOBAL_KV",
+      "MUSEV_MAX_PATCHES",
+      "MUSE_DRAFT_EMA",
+      "Q4_DRAFT_EMA",
+      "MUSE_DECG",
+      "MUSE_DECG_CHECK"
+    ],
+    "env": {
+      "FERRITE_BIN": "{bin}",
+      "MUSE_DIR": "{model_dir}",
+      "MUSE_CARD": "{card}",
+      "FERRITE_HOST": "127.0.0.1",
+      "FERRITE_PORT": "{port}",
+      "FE_TEMPLATE_DATE": "2026-12-20"
+    },
+    "ready_timeout_s": 600,
+    "stop_signal": "TERM",
+    "stop_timeout_s": 60,
+    "settle_s": 3,
+    "min_mem_available_gb": 32,
+    "startup_log": [
+      "serve-muse-rtxpro4000: Muse[^\\n]*",
+      "muse: loaded in [^\\n]*",
+      "\\d+ lanes x \\d+ positions; prompt pieces of \\d+ rows",
+      "drafting \\w+",
+      "park pool [\\d.]+ GiB",
+      "PLANTED FAULT [^\\n]*"
+    ]
+  },
+  "request": {
+    "exact": {
+      "reasoning_effort": "low"
+    },
+    "thinking_off": {
+      "reasoning_effort": "low"
+    },
+    "thinking_low": {
+      "reasoning_effort": "low"
+    },
+    "thinking_none": {
+      "reasoning_effort": "low"
+    },
+    "runaway": {}
+  },
+  "variants": {
+    "default": {},
+    "ref": {
+      "MUSE_LANES": "1",
+      "Q4_CACHE_RESTORE": "0",
+      "MUSE_DFLASH": "0"
+    },
+    "lanes1": {
+      "MUSE_LANES": "1"
+    },
+    "noresume": {
+      "Q4_CACHE_RESTORE": "0"
+    },
+    "cold": {
+      "Q4_CACHE": "0"
+    },
+    "nocopy": {
+      "Q4_COPY": "0"
+    },
+    "pooloff": {
+      "Q4_PARK_GB": "0"
+    },
+    "plant_cache_cut": {
+      "Q4_FAULT": "cache-cut"
+    },
+    "plant_cache_pos": {
+      "Q4_FAULT": "cache-pos"
+    },
+    "nodraft": {
+      "MUSE_DFLASH": "0"
+    },
+    "plant_draft_commit": {
+      "Q4_FAULT": "draft-commit"
+    },
+    "plant_draft_accept": {
+      "Q4_FAULT": "draft-accept"
+    },
+    "alldraft": {
+      "MUSE_DRAFT_LANES": "0"
+    },
+    "plant_novision": {
+      "MUSE_VISION": "0"
+    },
+    "ema1": {
+      "MUSE_DRAFT_EMA": "1.0"
+    },
+    "gated": {
+      "MUSE_DRAFT_LANES": "2"
+    },
+    "nodecg": {
+      "MUSE_DECG": "0"
+    },
+    "decgcheck": {
+      "MUSE_DECG_CHECK": "1"
+    }
+  },
+  "refs_make": {
+    "greedy": "ref",
+    "sampled": "ref"
+  },
+  "engine": {
+    "checks": []
+  },
+  "cells": [
+    {
+      "name": "exact-greedy-quick",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "default",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 300
+    },
+    {
+      "name": "exact-greedy-quick-decgcheck",
+      "check": "exact",
+      "tier": "full",
+      "variant": "decgcheck",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 300
+    },
+    {
+      "name": "exact-greedy-quick-nodecg",
+      "check": "exact",
+      "tier": "full",
+      "variant": "nodecg",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 300
+    },
+    {
+      "name": "runaway-quick",
+      "check": "runaway",
+      "tier": "quick",
+      "variant": "default",
+      "n": 8,
+      "conc": 4,
+      "max_tokens": 8192,
+      "est_s": 300
+    },
+    {
+      "name": "runaway-plant-short-budget",
+      "check": "runaway",
+      "tier": "quick",
+      "variant": "default",
+      "n": 4,
+      "conc": 4,
+      "max_tokens": 48,
+      "expect": "red",
+      "est_s": 30
+    },
+    {
+      "name": "streams-short-code-quick",
+      "check": "streams",
+      "tier": "quick",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 1,
+      "est_s": 120
+    },
+    {
+      "name": "streams-short-code-quick-nodraft",
+      "check": "streams",
+      "tier": "quick",
+      "variant": "nodraft",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 1,
+      "est_s": 120
+    },
+    {
+      "name": "plant-draft-commit",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "plant_draft_commit",
+      "mode": "greedy",
+      "expect": "red",
+      "scenarios": [
+        "diff4"
+      ],
+      "est_s": 60
+    },
+    {
+      "name": "plant-draft-accept",
+      "check": "exact",
+      "tier": "quick",
+      "variant": "plant_draft_accept",
+      "mode": "greedy",
+      "expect": "red",
+      "scenarios": [
+        "diff4"
+      ],
+      "est_s": 60
+    },
+    {
+      "check": "vision",
+      "name": "vision-images",
+      "variant": "default",
+      "tier": "quick",
+      "est_s": 150,
+      "items": [
+        {
+          "file": "{suite}/vision/cat.jpg",
+          "as": "data",
+          "prompt": "What animal is in this photo? Answer in one word.",
+          "expect": [
+            "\\b(cat|kitten)s?\\b"
+          ],
+          "max_tokens": 256
+        },
+        {
+          "file": "{suite}/vision/cat.jpg",
+          "as": "url",
+          "prompt": "Describe this photo in one sentence.",
+          "expect": [
+            "\\b(cat|kitten)s?\\b"
+          ],
+          "reject": [
+            "\\bdog\\b"
+          ],
+          "max_tokens": 128
+        },
+        {
+          "file": "{suite}/vision/screenshot.png",
+          "as": "data",
+          "prompt": "What is the total due on this invoice, and who is it billed to?",
+          "expect": [
+            "422(\\.00)?",
+            "Harbor Street Bakery"
+          ],
+          "max_tokens": 256
+        },
+        {
+          "file": "{suite}/vision/screenshot.png",
+          "as": "url",
+          "prompt": "What is the invoice number? Reply with the number only.",
+          "expect": [
+            "INV-?\\s?4821"
+          ],
+          "max_tokens": 256
+        },
+        {
+          "file": "{suite}/vision/chart.png",
+          "as": "data",
+          "prompt": "In this bar chart, which month has the highest bar, and what is its value?",
+          "expect": [
+            "\\bJun(e)?\\b",
+            "\\b90\\b"
+          ],
+          "max_tokens": 256
+        },
+        {
+          "file": "{suite}/vision/ball.gif",
+          "as": "data",
+          "kind": "video",
+          "prompt": "What color is the ball, which way does it move, and what word does the sign show at the start and at the end?",
+          "expect": [
+            "\\bred\\b",
+            "\\bright\\b",
+            "STOP",
+            "\\bGO\\b"
+          ],
+          "max_tokens": 256
+        },
+        {
+          "file": "{suite}/vision/cat.jpg",
+          "as": "data",
+          "text_first": true,
+          "stream": false,
+          "model_defaults": true,
+          "prompt": "Describe this image in one or two sentences, including any text or numbers you can read.",
+          "expect": [
+            "\\b(cat|kitten)s?\\b"
+          ],
+          "max_tokens": 600
+        }
+      ]
+    },
+    {
+      "name": "vision-plant-off",
+      "check": "vision",
+      "variant": "plant_novision",
+      "tier": "quick",
+      "expect": "red",
+      "est_s": 40,
+      "items": [
+        {
+          "file": "{suite}/vision/cat.jpg",
+          "as": "data",
+          "prompt": "What animal is in this photo? Answer in one word.",
+          "expect": [
+            "\\b(cat|kitten)s?\\b"
+          ],
+          "max_tokens": 256
+        }
+      ]
+    },
+    {
+      "name": "streams-short-code",
+      "check": "streams",
+      "tier": "release",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 3,
+      "est_s": 300
+    },
+    {
+      "name": "streams-short-prose",
+      "check": "streams",
+      "tier": "release",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 3,
+      "est_s": 300
+    },
+    {
+      "name": "streams-short-code-nodraft",
+      "check": "streams",
+      "tier": "release",
+      "variant": "nodraft",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 3,
+      "est_s": 300
+    },
+    {
+      "name": "streams-short-prose-nodraft",
+      "check": "streams",
+      "tier": "release",
+      "variant": "nodraft",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 3,
+      "est_s": 300
+    },
+    {
+      "name": "streams-short-code-23-alldraft",
+      "check": "streams",
+      "tier": "full",
+      "variant": "alldraft",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        2,
+        3
+      ],
+      "runs": 3,
+      "est_s": 300
+    },
+    {
+      "name": "streams-short-code-23-nodraft",
+      "check": "streams",
+      "tier": "full",
+      "variant": "nodraft",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        2,
+        3
+      ],
+      "runs": 3,
+      "est_s": 300
+    },
+    {
+      "name": "streams-short-prose-23-alldraft",
+      "check": "streams",
+      "tier": "full",
+      "variant": "alldraft",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        2,
+        3
+      ],
+      "runs": 3,
+      "est_s": 300
+    },
+    {
+      "name": "streams-short-prose-23-nodraft",
+      "check": "streams",
+      "tier": "full",
+      "variant": "nodraft",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        2,
+        3
+      ],
+      "runs": 3,
+      "est_s": 300
+    },
+    {
+      "name": "streams-short-code-234",
+      "check": "streams",
+      "tier": "full",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        2,
+        3,
+        4
+      ],
+      "runs": 3,
+      "est_s": 400
+    },
+    {
+      "name": "streams-short-prose-234",
+      "check": "streams",
+      "tier": "full",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        2,
+        3,
+        4
+      ],
+      "runs": 3,
+      "est_s": 400
+    },
+    {
+      "name": "streams-1234-code-default",
+      "check": "streams",
+      "tier": "full",
+      "variant": "default",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "runs": 3,
+      "est_s": 400
+    },
+    {
+      "name": "streams-1234-prose-default",
+      "check": "streams",
+      "tier": "full",
+      "variant": "default",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "runs": 3,
+      "est_s": 400
+    },
+    {
+      "name": "streams-1234-code-alldraft",
+      "check": "streams",
+      "tier": "full",
+      "variant": "alldraft",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "runs": 3,
+      "est_s": 400
+    },
+    {
+      "name": "streams-1234-prose-alldraft",
+      "check": "streams",
+      "tier": "full",
+      "variant": "alldraft",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "runs": 3,
+      "est_s": 400
+    },
+    {
+      "name": "streams-1234-code-ema1",
+      "check": "streams",
+      "tier": "full",
+      "variant": "ema1",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "runs": 3,
+      "est_s": 400
+    },
+    {
+      "name": "streams-1234-prose-ema1",
+      "check": "streams",
+      "tier": "full",
+      "variant": "ema1",
+      "cell": "short",
+      "kind": "prose",
+      "conc": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "runs": 3,
+      "est_s": 400
+    },
+    {
+      "name": "exact-greedy",
+      "check": "exact",
+      "tier": "release",
+      "variant": "default",
+      "mode": "greedy",
+      "est_s": 900
+    },
+    {
+      "name": "plant-cache-pos",
+      "check": "exact",
+      "tier": "release",
+      "variant": "plant_cache_pos",
+      "mode": "greedy",
+      "scenarios": [
+        "evict",
+        "park8"
+      ],
+      "expect": "red",
+      "est_s": 300
+    }
+  ]
+}

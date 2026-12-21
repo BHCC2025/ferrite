@@ -49,11 +49,18 @@ and each guide has the full tables, the long-context figures and how they were m
 | **Qwen4-35B-A3B** | One NVIDIA DGX Spark | 121; 197 in total with 4 requests | 4 | [docs/qwen4.md](docs/qwen4.md) |
 | Qwen4-35B-A3B | Three RTX PRO 4000 Blackwell (24 GB) | 280 | 4 | [docs/qwen4.md](docs/qwen4.md) |
 | Qwen4-35B-A3B | One RTX 5060 Ti (16 GB) and the CPU, x86_64 with AVX2 and 34 GB or more of host memory | 149 | 1, or 2 / 4 at 64K / 32K | [docs/qwen4.md](docs/qwen4.md) |
+| **Muse-Glimmer-1.5-30B** (text, pictures, short video) | One RTX PRO 4000 Blackwell (24 GB) | 85; 169 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
+| Muse-Glimmer-1.5-30B | Two RTX PRO 4000 Blackwell (24 GB), tensor parallel | 113; 197 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
+| Muse-Glimmer-1.5-30B | One NVIDIA DGX Spark | 39.5; 83.9 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
+| Muse-Glimmer-1.5-30B | Two NVIDIA DGX Spark, tensor parallel | 47.1; 103.3 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
 
 - **The Intel Arc Pro B70 row is no longer maintained.** The test card is gone, so that engine is not built or tested
   on later versions; the last one run on the card is 0.7.1. Its code, guide and model stay available
   ([docs/arc-b70.md](docs/arc-b70.md)).
-- Every row serves a context of up to 128K tokens (131,072).
+- Every row serves a context of up to 128K tokens (131,072); Muse-Glimmer-1.5-30B 256K (262,144).
+- **Muse-Glimmer-1.5-30B is not part of Ferrite.** Its checkpoint and DFlash2 drafter are downloaded from their own
+  Hugging Face repositories and come under their own terms (Apache 2.0 and the Muse Glimmer Usage Policy); its guide
+  has the commands.
 - **Qwen4-35B-A3B drafts fastest with the DFlash2 drafter, whose licence is unstated.** It is a separate download that
   Ferrite does not ship; without it Ferrite drafts with the MTP block inside the model (Apache-2.0). Its guide has both.
 - **Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash Coder are run from quants made for code.** They are for coding work and
@@ -104,6 +111,7 @@ Each guide has the commands for its row, with the folder to set and the disk spa
 | DeepSeek-V4.1-Flash Coder | `cargo build --release -p fe-server --features dsc -p fe-dsc` | `scripts/fetch-deepseek.sh` | `tools/serve-dsc.sh` |
 | Inkling-2-Mini | `FE_KARCH=sm_120a cargo build --release -p fe-server --features ink -p fe-ink` (on a DGX Spark without `FE_KARCH`) | `scripts/fetch-inkling.sh` | `tools/serve-ink.sh` |
 | Qwen4-35B-A3B | `cargo build --release -p fe-server --features q4` (RTX cards: with `FE_KARCH=sm_120a`) | the `hf download` commands in [docs/qwen4.md](docs/qwen4.md#getting-the-model) | `tools/serve-q4.sh` (DGX Spark), `tools/serve-q4-3x-rtxpro4000.sh` (several RTX cards), `tools/serve-q4-16gb-ram.sh` (one 16 GB card + CPU) |
+| Muse-Glimmer-1.5-30B | `cargo build --release -p fe-server --features muse` (RTX cards: with `FE_KARCH=sm_120a`; two cards: `--features muse-tp`; two DGX Sparks: `--features muse-tp -p fe-musetp --bins` on both) | the `hf download` commands in [docs/muse.md](docs/muse.md#getting-the-model) | `tools/serve-muse-rtxpro4000.sh` (one card), `tools/serve-muse-rtxpro4000-tp3.sh` (two cards), `tools/serve-muse-gb10.sh` (DGX Spark), `tools/serve-muse-gb10-tp2.sh` (two DGX Sparks) |
 | GLM-5.3 (model not published) | `cargo build --release -p fe-server --features glm -p fe-glm` | none: no published model folder | `fe-server --engine glm` with the settings in [docs/glm.md](docs/glm.md#start) |
 
 - `FE_KARCH` names the card the GPU kernels are built for. It is needed only when the build machine does not hold
@@ -137,6 +145,7 @@ Point any OpenAI-compatible client at `http://<your machine>:8000/v1`.
 | Inkling-2-Mini on one RTX PRO 4000 Blackwell 24 GB, one RTX 5060 Ti 16 GB or one DGX Spark (experimental; text only) | Linux; tested on Ubuntu 24.04 and DGX OS | x86_64, or aarch64 on a DGX Spark | 16 GB or 24 GB card or a GB10, NVIDIA driver 580 or later (tested 595.99, 580.178 on a DGX Spark), CUDA 13 `ptxas`; 32 GB of host memory on the 16 GB card | From source: [docs/inkling-2-mini.md](docs/inkling-2-mini.md) |
 | Inkling-2-Small on two DGX Sparks (experimental) | DGX OS (Ubuntu 24.04) | aarch64 | two GB10 nodes with their direct RoCE link, 110 GB available on each, NVIDIA driver 580+, CUDA 13 `ptxas` | From source: [docs/inkling-2-small.md](docs/inkling-2-small.md) |
 | Qwen4-35B-A3B on one DGX Spark, several Blackwell RTX cards, or one RTX 5060 Ti 16 GB with CPU experts (experimental; text only) | DGX OS, or Linux (tested on Ubuntu 24.04) | aarch64 on a DGX Spark, x86_64 (with AVX2 for CPU experts) | GB10, or sm_120 cards (tested: three RTX PRO 4000 Blackwell; one RTX 5060 Ti), NVIDIA driver 580 or later, CUDA 13 `ptxas`; 80 GB free on a DGX Spark, about 30 GB of host memory with several cards, 34-135 GB with CPU experts | From source: [docs/qwen4.md](docs/qwen4.md) |
+| Muse-Glimmer-1.5-30B on one or two RTX PRO 4000 Blackwell 24 GB, or one or two DGX Sparks (experimental) | DGX OS, or Linux (tested on Ubuntu 24.04) | aarch64 on a DGX Spark, x86_64 | sm_120 RTX PRO 4000 Blackwell or GB10, NVIDIA driver 580 or later, CUDA 13 `ptxas`; 40 GB available on a DGX Spark; two DGX Sparks with their direct RoCE link | From source: [docs/muse.md](docs/muse.md) |
 | Intel Arc Pro B70 (no longer maintained, last tested with 0.7.1) | Linux with the `xe` kernel driver; tested on Arch Linux | x86_64 | 32 GB, Level Zero loader 1.32+ | From source: [docs/arc-b70.md](docs/arc-b70.md) |
 
 ## Results
@@ -207,7 +216,7 @@ again (finished steps are skipped):
 curl -fsSL https://raw.githubusercontent.com/BHCC2025/ferrite/main/scripts/install.sh | bash
 ```
 
-It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.13.1` pins one; a few minutes
+It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.14.0` pins one; a few minutes
 the first time: rustup, the pinned toolchains, `cargo build`) and puts the models into
 `/var/tmp/models` (`FERRITE_MODELS`). It starts the server in the background (log `~/ferrite/logs/server-8000.log`;
 stop it with `~/ferrite/scripts/ferritectl.sh stop`) and sends it a test request. `--no-serve` stops after the

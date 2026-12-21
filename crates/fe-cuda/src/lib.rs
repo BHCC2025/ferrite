@@ -111,6 +111,8 @@ pub fn check_arch(built: &str, use_n: Option<usize>, build_cmd: &str) -> std::re
 pub struct Context {
     ctx: CUcontext,
     dev: CUdevice,
+    /// a context of its own (new_private), destroyed on drop; else the device's primary context, released
+    own: bool,
 }
 unsafe impl Send for Context {}
 unsafe impl Sync for Context {}
@@ -126,7 +128,20 @@ impl Context {
         cu!(cuDeviceGet(&mut dev, ordinal))?;
         let mut ctx = std::ptr::null_mut();
         cu!(cuDevicePrimaryCtxRetain(&mut ctx, dev))?;
-        let c = Arc::new(Context { ctx, dev });
+        let c = Arc::new(Context { ctx, dev, own: false });
+        c.bind()?;
+        Ok(c)
+    }
+    /// A new context of its own on the device (not the primary one), current on this thread: several users of one
+    /// card whose context-wide synchronisations must not wait for each other (fe-q4 Q4_TP ranks sharing a card in a
+    /// development run).
+    pub fn new_private(ordinal: i32) -> Result<Arc<Context>> {
+        cu!(cuInit(0))?;
+        let mut dev = 0;
+        cu!(cuDeviceGet(&mut dev, ordinal))?;
+        let mut ctx = std::ptr::null_mut();
+        cu!(cuCtxCreate_v2(&mut ctx, 0, dev))?;
+        let c = Arc::new(Context { ctx, dev, own: true });
         c.bind()?;
         Ok(c)
     }
@@ -190,7 +205,13 @@ impl Context {
 }
 impl Drop for Context {
     fn drop(&mut self) {
-        unsafe { cuDevicePrimaryCtxRelease_v2(self.dev) };
+        unsafe {
+            if self.own {
+                cuCtxDestroy_v2(self.ctx);
+            } else {
+                cuDevicePrimaryCtxRelease_v2(self.dev);
+            }
+        }
     }
 }
 
@@ -216,6 +237,18 @@ impl DevPtr {
     }
 }
 
+/// SMs of the current context's device (0 without a context).
+pub fn current_sm_count() -> i32 {
+    let mut d: CUdevice = 0;
+    let mut v = 0;
+    unsafe {
+        if cuCtxGetDevice(&mut d) != 0 || cuDeviceGetAttribute(&mut v, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, d) != 0 {
+            return 0;
+        }
+    }
+    v
+}
+
 /// The calling thread's current context (raw handle; null when none), for code that switches contexts and restores them.
 pub fn current_ctx_raw() -> CUcontext {
     let mut c: CUcontext = std::ptr::null_mut();
@@ -229,30 +262,48 @@ pub fn set_current_ctx_raw(c: CUcontext) {
 
 /// Device allocation log (Q4_MEM_T=3 or FE_MEM_LOG=1): every cuMemAlloc / cuMemCreate of at least FE_MEM_LOG_MIN
 /// bytes (default 1 MiB) and its free, with the caller, the live total this process allocated and the card's free.
+/// Q4_MEM_LOG=1: the same, but only a thread's allocations after its [`mark`] (the engine marks each card thread at
+/// its "after the load" line: what the drafter, the first steps, graphs and grown buffers take on top of the load).
 pub mod memlog {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static LIVE: AtomicUsize = AtomicUsize::new(0);
-    fn cfg() -> (bool, usize) {
-        static C: std::sync::OnceLock<(bool, usize)> = std::sync::OnceLock::new();
+    std::thread_local! {
+        static MARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    /// (every allocation, allocations after the thread's mark, the smallest logged)
+    fn cfg() -> (bool, bool, usize) {
+        static C: std::sync::OnceLock<(bool, bool, usize)> = std::sync::OnceLock::new();
         *C.get_or_init(|| {
             let on = std::env::var("FE_MEM_LOG").is_ok_and(|v| v == "1")
                 || std::env::var("Q4_MEM_T").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 3);
-            (on, std::env::var("FE_MEM_LOG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20))
+            (on, std::env::var("Q4_MEM_LOG").is_ok_and(|v| v == "1"),
+                std::env::var("FE_MEM_LOG_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1 << 20))
         })
+    }
+    /// Q4_MEM_LOG=1 is set
+    pub fn after_load() -> bool {
+        cfg().1
+    }
+    /// From now on this thread's allocations are logged under Q4_MEM_LOG=1.
+    pub fn mark() {
+        MARK.with(|m| m.set(true));
+    }
+    fn logged(bytes: usize) -> bool {
+        let (on, after, min) = cfg();
+        bytes >= min && (on || (after && MARK.with(|m| m.get())))
     }
     pub fn alloc(bytes: usize, what: &str, at: &std::panic::Location) {
         let live = LIVE.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        let (on, min) = cfg();
-        if on && bytes >= min {
+        if logged(bytes) {
             let f = crate::mem_info().map_or(0, |x| x.0);
-            eprintln!("fe-cuda mem: {what} {:.1} MiB at {}:{} (live {:.1} MiB, card free {} MiB)", bytes as f64 / 1048576.0,
-                at.file(), at.line(), live as f64 / 1048576.0, f >> 20);
+            let t = std::thread::current();
+            eprintln!("fe-cuda mem: {what} {:.1} MiB at {}:{} (thread {}, live {:.1} MiB, card free {} MiB)",
+                bytes as f64 / 1048576.0, at.file(), at.line(), t.name().unwrap_or("?"), live as f64 / 1048576.0, f >> 20);
         }
     }
     pub fn free(bytes: usize, what: &str) {
         let live = LIVE.fetch_sub(bytes, Ordering::Relaxed) - bytes;
-        let (on, min) = cfg();
-        if on && bytes >= min {
+        if logged(bytes) {
             eprintln!("fe-cuda mem: {what} freed {:.1} MiB (live {:.1} MiB)", bytes as f64 / 1048576.0, live as f64 / 1048576.0);
         }
     }

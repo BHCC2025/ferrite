@@ -28,8 +28,11 @@ pub struct Plan {
 impl Plan {
     /// None: Q4_KV_PAGED off (the old layout).
     pub fn from_env(slots: usize, ctx: usize) -> Result<Option<Plan>> {
+        // Q4_KV_PAGES=auto: as many pages as the cards hold after the load (crate::engine sizes it, Model::load_with);
+        // the plan starts with every page
+        let auto = std::env::var("Q4_KV_PAGES").is_ok_and(|v| v.trim() == "auto");
         let pages_env = std::env::var("Q4_KV_PAGES").ok().and_then(|v| v.trim().parse::<usize>().ok());
-        let on = std::env::var("Q4_KV_PAGED").is_ok_and(|v| v != "0") || pages_env.is_some();
+        let on = std::env::var("Q4_KV_PAGED").is_ok_and(|v| v != "0") || pages_env.is_some() || auto;
         if !on {
             return Ok(None);
         }

@@ -1,0 +1,14 @@
+[package]
+name = "fe-musetp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Muse-Glimmer-1.5-30B tensor parallel over fe-fabric (two DGX Sparks): the transport, the follower rank, the TP KL dump"
+
+[dependencies]
+fe-cuda.workspace = true
+fe-muse = { path = "../fe-muse" }
+fe-fabric = { path = "../fe-fabric" }
+anyhow.workspace = true
+serde_json.workspace = true
+libc = "0.2"

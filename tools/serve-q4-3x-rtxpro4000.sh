@@ -83,6 +83,9 @@ export Q4_DRAFT_VOCAB=${Q4_DRAFT_VOCAB:-32768}
 # 0.12.0 release settings (each can be overridden from the environment): the engine's single-card memory layout
 # (raw indexer key ring, DFlash2 window ring, one workspace arena, indexer scores in 256-row pieces) and its
 # stream-ordered prompt uploads are not used on this machine yet; these are the settings this recipe was measured with
+# Q4_TP_SKEW=1: the second half side (1.4 GiB a card) leaves rank 0 too little room for the drafter's K / V over every
+# position (2.5 GiB at 4 x 131072): with it the drafter keeps its window ring (same tokens, same drafts)
+if [ "${Q4_TP_SKEW:-0}" = 1 ]; then Q4_DFLASH_RING=${Q4_DFLASH_RING:-1}; fi
 export Q4_RAW_RING=${Q4_RAW_RING:-0} Q4_DFLASH_RING=${Q4_DFLASH_RING:-0} Q4_WS_UNION=${Q4_WS_UNION:-0}
 export Q4_ASYNC_UP=${Q4_ASYNC_UP:-0} Q4_SCORE_ROWS=${Q4_SCORE_ROWS:-65536}
 # 0.12.0 release settings: the drafter-step graph, the one-launch drafter q / k / v, the two-pass argmax and the e4m3

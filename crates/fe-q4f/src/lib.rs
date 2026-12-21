@@ -231,6 +231,10 @@ pub struct Q4f {
     /// decode MoE: quantize each item's x once in the route kernel (env Q4F_XQ_ONCE=0 turns it off)
     pub xq_once: bool,
     pub gdn_chunk: Function,
+    /// q4f_gdn_chunk of a Q4_TP slice: 8 / 6 / 5 key heads
+    pub gdn_chunk_k: [(usize, Function); 3],
+    /// the card's SMs (the GDN prompt scan's value-column parts)
+    pub sms: usize,
     pub ple_post: Function,
     pub gdn_rec: Function,
     pub idx_score: Function,
@@ -399,6 +403,14 @@ pub struct Q4f {
     pub dn: Function,
     pub comb: Function,
     pub off_items: Function,
+    /// tensor parallel (fe-q4 Q4_TP, tp.rs of k-q4f): the LL all-reduce, the MoE finish after it, the argmax value
+    /// gather; tp_partial: the MoE comb writes only this rank routed sum to moe_out (q4f_moe_comb fl & 8)
+    pub tp_ar: Function,
+    pub tp_fin: Function,
+    pub tp_take: Function,
+    pub tp_bulk: Function,
+    pub tp_rs: Function,
+    pub tp_partial: std::cell::Cell<bool>,
 }
 
 const NULL: DevPtr = DevPtr(0);
@@ -548,6 +560,15 @@ impl Q4f {
                 k.set_max_dynamic_smem(GDN_TC_SMEM)?;
                 k
             },
+            sms: fe_cuda::current_sm_count().max(1) as usize,
+            gdn_chunk_k: {
+                let g = |n: usize| -> Result<(usize, Function)> {
+                    let k = f(&format!("q4f_gdn_chunk_k{n}"))?;
+                    k.set_max_dynamic_smem(GDN_TC_SMEM)?;
+                    Ok((n, k))
+                };
+                [g(8)?, g(6)?, g(5)?]
+            },
             attn: f("q4f_attn")?,
             attn_merge: f("q4f_attn_merge")?,
             tc_min_n: std::env::var("Q4F_TC_MIN_N").ok().and_then(|v| v.parse().ok()).unwrap_or(1024),
@@ -604,6 +625,12 @@ impl Q4f {
             dn: f("q4f_moe_dn")?,
             comb: f("q4f_moe_comb")?,
             off_items: f("q4f_off_items")?,
+            tp_ar: f("q4t_ar_ll")?,
+            tp_fin: f("q4t_moe_fin")?,
+            tp_take: f("q4t_take")?,
+            tp_bulk: f("q4t_ar_bulk")?,
+            tp_rs: f("q4t_ar_rs")?,
+            tp_partial: std::cell::Cell::new(false),
             module,
         })
     }
@@ -873,6 +900,10 @@ impl Q4f {
         ensure!(off.is_none() || self.res_fl() & 1 != 0, "CPU experts need the bf16 combine (Q4F_HC_BF16 / Q4F_RES_BF16)");
         let segs = [(w.router, E), (w.sh_gate, 1), (w.sh_gu, 2 * F)];
         let items = (rows * TOPK) as u32;
+        // tensor-parallel partials: the plain gu / dn / comb path only (a rank always has an expert map, which turns
+        // the expert-run, tail and fused-route forms off) and an acc buffer
+        ensure!(!self.tp_partial.get() || (!w.emap.is_null() && off.is_none() && moe_out.is_some() && self.moe_skip.get() == 0
+            && !self.moe_group.get()), "moe: tensor-parallel partial needs the plain path and moe_out");
         // expert-run kernels: card experts only (no CPU experts / resident subset), x codes from the route
         let runs_on = (self.moe_gur.get() || self.moe_dnr.get() || self.moe_gup.get() || self.moe_dnp.get()) && off.is_none() && w.emap.is_null() && self.xq_once
             && !self.moe_group.get() && !self.lg_route_on.get();
@@ -1000,9 +1031,10 @@ impl Q4f {
                 NULL
             };
             if self.moe_skip.get() & 16 == 0 {
+            let tpf = if self.tp_partial.get() { 8 } else { 0 };
             self.go(s, &self.comb, ((D / 256) as u32, rows as u32), 256, 0, (res, ws.y.ptr(), ws.ids.ptr(), ws.wts.ptr(),
                 ws.sh.ptr(), ws.lg.ptr(), LG_LD as u32, ws.lo.ptr().add::<f32>(LOWRANK), LO_LD as u32,
-                moe_out.unwrap_or(NULL), out_out.unwrap_or(NULL), NULL, self.res_fl(), yc))?;
+                moe_out.unwrap_or(NULL), out_out.unwrap_or(NULL), NULL, self.res_fl() | tpf, yc))?;
             }
         }
         Ok(())
@@ -1014,8 +1046,24 @@ impl Q4f {
     /// multiples of 32 positions for chunk-invariant bits).
     pub unsafe fn gdn_prompt(&self, s: &Stream, o: DevPtr, conv: DevPtr, ab: DevPtr, ldab: usize, ssm_a: DevPtr,
         dt_bias: DevPtr, state: DevPtr, rows: usize) -> Result<()> {
+        unsafe { self.gdn_prompt_k(s, 16, o, conv, ab, ldab, ssm_a, dt_bias, state, rows) }
+    }
+
+    /// gdn_prompt over nkh key heads (16: the whole model; 8 / 6 / 5: a Q4_TP rank slice, 2 nkh value heads).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gdn_prompt_k(&self, s: &Stream, nkh: usize, o: DevPtr, conv: DevPtr, ab: DevPtr, ldab: usize, ssm_a: DevPtr,
+        dt_bias: DevPtr, state: DevPtr, rows: usize) -> Result<()> {
+        let k = if nkh == 16 {
+            &self.gdn_chunk
+        } else {
+            &self.gdn_chunk_k.iter().find(|x| x.0 == nkh).ok_or_else(|| anyhow::anyhow!("gdn_prompt: {nkh} key heads"))?.1
+        };
+        // Q4_GDN_PARTS: value-column parts a head (1 / 2 / 4 / 8, the same bits at any count); default the most whose
+        // blocks (one an SM: the scan's shared memory) all run at once: 2 x heads x parts <= SMs
+        let parts = std::env::var("Q4_GDN_PARTS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|p| [1, 2, 4, 8].contains(p))
+            .unwrap_or_else(|| [8u32, 4, 2, 1].into_iter().find(|&p| 2 * nkh * p as usize <= self.sms).unwrap_or(1));
         unsafe {
-            s.launch(&self.gdn_chunk, 32, 256, GDN_TC_SMEM, (o, conv, ab, ldab as u32, ssm_a, dt_bias, state, rows as u32,
+            s.launch(k, ((2 * nkh) as u32, parts), 256, GDN_TC_SMEM, (o, conv, ab, ldab as u32, ssm_a, dt_bias, state, rows as u32,
                 self.gdn_bf16.get() & 4))?;
         }
         Ok(())

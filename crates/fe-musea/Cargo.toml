@@ -1,0 +1,13 @@
+[package]
+name = "fe-musea"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Muse Glimmer 1.5 text-model attention (qk-norm, RoPE / NoPE, SWA-2048 / global causal, output gate, bf16 KV cache) on Ferrite"
+
+[dependencies]
+fe-cuda.workspace = true
+anyhow.workspace = true
+
+[build-dependencies]
+fe-kbuild.workspace = true

@@ -111,6 +111,12 @@ pub fn dump_prompt(m: &mut Model, name: &str, ids: &[u32], dir: &Path, chunk: us
     let mtp = m.has_mtp() && short;
     m.mtp_collect = if mtp { Some(vec![]) } else { None };
     m.idx_cap = if short { None } else { Some((t_n.saturating_sub(256), BTreeMap::new())) };
+    // Q4_TP: the attention layers (and their indexers) sit on the ranks that hold their KV groups: every rank captures
+    if let (Some(tp), Some((from, _))) = (m.tp.as_ref(), m.idx_cap.as_ref()) {
+        let from = *from;
+        tp.send(|| crate::tp::Cmd::IdxCap(Some(from)))?;
+        tp.collect()?;
+    }
     let mut lg_rows = Rows::default();
     let mut taps: BTreeMap<String, Vec<f32>> = BTreeMap::new();
     let mut last = vec![];
@@ -136,7 +142,22 @@ pub fn dump_prompt(m: &mut Model, name: &str, ids: &[u32], dir: &Path, chunk: us
     }
     m.taps.on = false;
     let prefill_s = t0.elapsed().as_secs_f64();
-    if let Some((_, map)) = m.idx_cap.take() {
+    let mut cap = m.idx_cap.take();
+    if let (Some(tp), Some((_, map))) = (m.tp.as_ref(), cap.as_mut()) {
+        // the workers' picks; a layer two ranks hold must have the same picks on both
+        tp.send(|| crate::tp::Cmd::IdxCap(None))?;
+        for (i, o) in tp.collect()?.into_iter().enumerate() {
+            for (l, v) in o.idx.unwrap_or_default() {
+                match map.get(&l) {
+                    None => {
+                        map.insert(l, v);
+                    }
+                    Some(v0) => anyhow::ensure!(*v0 == v, "Q4_TP: the indexer picks of layer {l} differ between rank {} and an earlier rank", i + 1),
+                }
+            }
+        }
+    }
+    if let Some((_, map)) = cap {
         let mut ts = BTreeMap::new();
         for (l, v) in map {
             let pos: Vec<i32> = v.iter().map(|x| x.0 as i32).collect();

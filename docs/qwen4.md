@@ -144,6 +144,17 @@ Every launcher starts the engine with the settings its setup was measured with; 
 not been measured with yet is off in its launcher and can be turned on from the environment (the launcher's
 "release settings" lines name them).
 
+**Tensor parallel over three cards (experimental, off by default).** The three-card launcher splits the layers over
+the cards. Splitting every layer over three equal cards instead is:
+
+```bash
+Q4_TP=3 Q4_TP_SKEW=1 Q4_ASYNC_UP=1 Q4_TP_ARB=16 tools/serve-q4-3x-rtxpro4000.sh
+```
+
+`Q4_ASYNC_UP=1` must be given: the launcher sets it to 0 otherwise. `Q4_TP_SKEW=1` also turns on the drafter's window
+ring, and skew turns itself off when the MTP drafter is loaded (use DFlash2). This mode's tokens differ from the layer
+split's in the last bits (the partial sums are added in another order), and this release's tests do not cover it.
+
 ## How each setup works
 
 - **One DGX Spark:** all weights in the Spark's unified memory. Decode and verify steps run as CUDA graphs; four lanes

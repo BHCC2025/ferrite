@@ -4,6 +4,57 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-21
+
+### Added
+
+- **Muse-Glimmer-1.5-30B (NVFP4) engine** (`--engine muse`, `cargo build -p fe-server --features muse`): text,
+  pictures (JPEG, PNG, WebP, GIF) and short video (animated GIF or WebP) through `image_url` / `video_url` message
+  parts (`data:` or `http(s)` URLs), the DFlash2 drafter (lossless), the 13 global layers' K / V in NVFP4 on RTX
+  cards (`MUSE_GLOBAL_KV`), a 262,144-token context and 4 requests at once, with the prompt cache. The model is not
+  part of Ferrite: the checkpoint and its drafter are downloaded from their own Hugging Face repositories under their
+  own terms (Apache 2.0 and the Muse Glimmer Usage Policy). Guide: [docs/muse.md](docs/muse.md). Four setups, short
+  code / prose tasks, tok/s at 1 / 2 / 3 / 4 requests at once (total):
+  - **One RTX PRO 4000 Blackwell** (`tools/serve-muse-rtxpro4000.sh`): code 85 / 133 / 159 / 169, prose
+    46 / 72 / 98 / 114; a 216K-token prompt's first token after 148 s.
+  - **Two RTX PRO 4000 Blackwell, tensor parallel in one process over P2P** (`tools/serve-muse-rtxpro4000-tp3.sh`,
+    `--features muse-tp`): code 113 / 161 / 190 / 197, prose 63 / 93 / 122 / 134; a 216K-token prompt's first token
+    after 101 s, then 75 tok/s.
+  - **One DGX Spark** (`tools/serve-muse-gb10.sh`): code 39.5 at 1 request, 83.9 at 4; prose 20.2 / 57.6.
+  - **Two DGX Sparks, tensor parallel over the direct link** (`tools/serve-muse-gb10-tp2.sh`, `muse-follow` on the
+    second node): code 47.1 at 1 request, 103.3 at 4; prose 29.6 / 75.4.
+- **Qwen4-35B-A3B tensor parallel over three RTX PRO 4000 Blackwell (experimental, off by default)**: `Q4_TP=3` with
+  `tools/serve-q4-3x-rtxpro4000.sh` splits every layer over the three cards instead of giving each card a run of
+  layers (Gated DeltaNet layers by key heads, attention by K / V group, routed experts by id, the output layer by
+  vocabulary slice; K / V, prompt-cache snapshots and the park pool on every rank), with `Q4_TP_SKEW`, `Q4_ASYNC_UP`
+  and `Q4_TP_ARB` for prompt overlap. Its tokens differ from the layer split's in the last bits (the partial sums
+  are added in another order), and this release's tests do not cover it; the layer split stays the default.
+- `/health` reports the commit the binary was built from (`build`, from `FE_BUILD_ID` at build time; `dev` otherwise).
+- `FE_TEMPLATE_DATE=YYYY-MM-DD` pins the date a chat template writes into the prompt (`strftime_now`), so test
+  references stay valid on other days.
+- Scheduler: `Q4_DRAFT_LANES` / `Q4_DRAFT_EMA` limit drafting to the requests whose drafts are being accepted once more
+  than that many requests decode (default 0: every request drafts, as before; Muse: `MUSE_DRAFT_LANES` /
+  `MUSE_DRAFT_EMA`).
+- Gate suite: profiles `muse-rtxpro4000`, `muse-rtxpro4000-tp2`, `muse-gb10`, `muse-gb10-tp2`; a `vision` check
+  (pictures and video with answer patterns, test pictures made by `tools/gate/vision/make_images.py` and
+  `make_video.py`) and a `runaway` check (real tasks with the model's own settings must end by themselves).
+
+### Fixed
+
+- Gate client: `answer()` dropped the first character of every streamed piece, so the later turns of multi-turn
+  scenarios were built from cut replies. References made before this release carry those prompts; make them again
+  with `--make-refs` before an exact run.
+- Chat templates: every dash form of the `{% generation %}` tags is stripped (`{%- generation %}` too).
+- The prompt-lookup copier no longer proposes picture rows: with the text before a picture, a non-streamed request
+  could send a picture id to the decode step.
+
+### Changed
+
+- Version 0.14.0.
+- Qwen4-35B-A3B on one RTX 5060 Ti 16 GB + RAM: about 2% slower than 0.13.1 in this release's speed check (one
+  request, short code: 150.2 tok/s, runs 149.7-150.7, against 152.9, runs 152.2-153.2). The other Qwen4 setups
+  measured level with 0.13.1 (DGX Spark -0.1%, three RTX PRO 4000 -0.4%).
+
 ## [0.13.1] - 2026-12-09
 
 ### Changed

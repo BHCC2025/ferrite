@@ -1,0 +1,166 @@
+# Muse Glimmer 1.5 on Ferrite
+
+**Muse-Glimmer-1.5-30B** is a 52-layer model with vision: 39 sliding-window attention layers (2,048 tokens) and 13
+global layers, a perception encoder for pictures and short video, and a 262,144-token context. Ferrite serves the
+NVFP4 checkpoint [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
+**as shipped** (nothing is re-quantised), with its DFlash2 drafter
+[`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
+for lossless drafting.
+
+**The model is not part of Ferrite.** Ferrite contains no Muse Glimmer weights, tokenizer or chat template. You
+download the checkpoint and the drafter from their own Hugging Face repositories, and they come under their own terms:
+the **Apache License 2.0** and the **Muse Glimmer Usage Policy** (`LICENSE` and `USAGE_POLICY.md` in each repository).
+Read both before you use the model.
+
+> **Status: experimental.** Text, pictures (JPEG, PNG, WebP, GIF) and short video (animated GIF or WebP) in, text
+> out. Four setups, each measured on one machine: **one RTX PRO 4000 Blackwell** (24 GB), **two RTX PRO 4000
+> Blackwell** cards in one process (tensor parallel over P2P), **one DGX Spark** and **two DGX Sparks** (tensor
+> parallel over their direct link). Every setup serves 4 requests at once and a 262,144-token context, has a prompt
+> cache, and drafts losslessly with DFlash2.
+
+## Which setup
+
+| Setup | Launcher | Weights and K / V | Code, 1 / 4 requests (tok/s) |
+|---|---|---|---|
+| One RTX PRO 4000 Blackwell 24 GB | `tools/serve-muse-rtxpro4000.sh` | everything on the card; global layers' K / V in NVFP4 | 85 / 169 |
+| Two RTX PRO 4000 Blackwell 24 GB | `tools/serve-muse-rtxpro4000-tp3.sh` (`MUSE_CARDS=0,1`) | each card half of every layer | 113 / 197 |
+| One DGX Spark | `tools/serve-muse-gb10.sh` | everything on the GPU; global K / V in bf16 | 39.5 / 83.9 |
+| Two DGX Sparks | `tools/serve-muse-gb10-tp2.sh` | each node half of every layer; global K / V in bf16 | 47.1 / 103.3 |
+
+The numbers are from [Measured](#measured) below: one request is a short code task with drafting; "4 requests" is the
+total of four at once.
+
+## Requirements
+
+- **RTX PRO 4000 Blackwell** (sm_120): Linux (tested on Ubuntu 24.04), x86_64, NVIDIA driver 580 or later (tested
+  595.99), CUDA 13 `ptxas`. The launchers want 90% of each card's memory free. The prompt cache's snapshots and park
+  pool live in host memory.
+- **DGX Spark** (GB10, sm_121): DGX OS, NVIDIA driver 580+, CUDA 13 `ptxas`; 40 GB of memory available before the
+  start (`MUSE_MIN_AVAIL_GB`). Two Sparks need their direct RoCE link, the same checkout and checkpoint at the same
+  paths on both, and `tools/site.local.sh` naming the other node (`FERRITE_PEER`, `FERRITE_TP_HOST`; see
+  [TP2.md](../TP2.md)).
+- About 19 GB of disk: 17 GB for the checkpoint, 1.8 GB for the drafter.
+
+## Getting the model
+
+```bash
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --local-dir "$FERRITE_MODELS/meta-models-Muse-Glimmer-1.5-30B-NVFP4"
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --local-dir "$FERRITE_MODELS/meta-models-Muse-Glimmer-1.5-30B-NVFP4-assistant"
+```
+
+`FERRITE_MODELS` is the models folder of Ferrite's launchers (default `/var/tmp/models`); `MUSE_DIR` points the
+launchers at a checkpoint anywhere else (the RTX launchers' default folder name is `Muse-Glimmer-1.5-30B-NVFP4`, the
+DGX Spark launchers' `meta-models-Muse-Glimmer-1.5-30B-NVFP4`: set `MUSE_DIR` to be sure). The drafter is read from
+the folder beside the checkpoint with `-assistant` appended (`MUSE_DFLASH_DIR` names another); without it the server
+runs without drafting, at about half the single-request speed.
+
+## Build
+
+```bash
+# one RTX PRO 4000
+FE_KARCH=sm_120a cargo build --release -p fe-server --features muse
+# two RTX PRO 4000 (tensor parallel in one process)
+FE_KARCH=sm_120a cargo build --release -p fe-server --features muse-tp
+# one DGX Spark
+FE_KARCH=sm_121a cargo build --release -p fe-server --features muse
+# two DGX Sparks: the server and the second node's follower, built on both nodes from the same checkout
+FE_KARCH=sm_121a cargo build --release -p fe-server --features muse-tp -p fe-musetp --bins
+```
+
+`--features muse-tp` includes `muse`, so one binary serves every setup of its GPU family.
+
+## Start
+
+```bash
+MUSE_DIR=/var/tmp/models/meta-models-Muse-Glimmer-1.5-30B-NVFP4 tools/serve-muse-rtxpro4000.sh         # one card
+MUSE_DIR=... MUSE_CARDS=0,1 tools/serve-muse-rtxpro4000-tp3.sh                                         # two cards
+tools/serve-muse-gb10.sh                                                                               # one DGX Spark
+tools/serve-muse-gb10-tp2.sh                                                                           # two DGX Sparks
+```
+
+Each serves an OpenAI-compatible API on port 8000 (model id `muse-glimmer-1.5-30b`) and runs in the foreground;
+`--help` prints its settings. Pictures and video go in as `image_url` / `video_url` message parts, either `data:` URLs
+or `http(s)` URLs the server fetches:
+
+```bash
+curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "muse-glimmer-1.5-30b",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "https://example.com/photo.jpg"}},
+    {"type": "text", "text": "What is in this picture?"}]}]}'
+```
+
+### Settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MUSE_DIR` | see [Getting the model](#getting-the-model) | the checkpoint folder |
+| `MUSE_LANES` | 4 | requests served at once (each with the full context) |
+| `FERRITE_CTX` | 262144 | context a request, in tokens |
+| `MUSE_KV_POSITIONS` | the context | positions of the global layers' shared K / V page pool |
+| `MUSE_GLOBAL_KV` | `nvfp4` on RTX cards, `bf16` on DGX Spark | the 13 global layers' K / V: NVFP4 (e2m1 with an e4m3 scale per 16 values, 3.5x smaller) or bf16. Tensor parallel on two DGX Sparks needs `bf16` |
+| `MUSE_VISION` | 1 | 0 leaves the vision encoder out (text only, less memory) |
+| `MUSE_DFLASH` | 1 | 0 turns the DFlash2 drafter off; `MUSE_DFLASH_DIR` names its folder |
+| `MUSE_DRAFT_LANES` | 0 | 0: every decoding request drafts. N > 0: above N decoding requests, only requests whose recent drafts were accepted at least `MUSE_DRAFT_EMA` (2.0) tokens a step draft |
+| `MUSE_CARD` | the first RTX PRO 4000 Blackwell with nothing on it | one-card launcher: the card, nvidia-smi index or UUID |
+| `MUSE_CARDS` | the first `MUSE_TP_WORLD` (3) free RTX PRO 4000 cards | multi-card launcher: two or three cards, rank order; the rank count is the number of cards |
+| `MUSE_TP_CPUS`, `MUSE_TP_IDLE_FF`, `MUSE_TP_PUSH_MIN` | set by the launcher | the CPUs each rank's thread is pinned to (its card's NUMA node), the MLP blocks of a rank without attention in a layer, the size from which a collective pushes instead of pulls |
+| `MUSE_MIN_AVAIL_GB` | 40 | DGX Spark: refuse to start below this much available memory |
+| `Q4_CACHE`, `Q4_PIECE`, `Q4_PARK_GB`, ... | | the scheduler's prompt-cache and prompt-piece settings (`crates/fe-server/src/q4.rs`), shared with Qwen4 |
+| `FE_TEMPLATE_DATE` | today | `YYYY-MM-DD`: the date the chat template writes into every prompt (tests pin it so references stay valid across days) |
+
+## How each setup works
+
+- **One card / one DGX Spark**: the whole model on one GPU. The 39 sliding layers keep a 3,072-cell ring a request;
+  the 13 global layers share a paged pool of `MUSE_KV_POSITIONS` positions. Decode and drafted-verify steps use
+  small-row GEMVs that read the NVFP4 weights once for up to 8 rows (bit-identical to one row at a time); prompts use a
+  tiled tensor-core GEMM. On a DGX Spark the launcher turns proactive memory compaction off while the server runs (it
+  would stall decode) and restores it after.
+- **Two RTX PRO 4000 (TP2, one process)**: each card holds one of the two K / V heads of every layer with its query
+  heads, half of the MLP features and half of the vocabulary; two reductions a layer over P2P. Rank 0 also runs the
+  scheduler, the DFlash2 drafter and the vision encoder. Tokens are not bit-identical to one card (the partial sums
+  are added in another order); the tests compare TP2 with references made by TP2.
+- **Two DGX Sparks (TP2)**: the same split over the RoCE link; rank 0 runs the server, rank 1 (`muse-follow`) replays
+  its model calls.
+- **Vision**: the picture processor runs on the CPU, the encoder on the engine's GPU, and the encoded rows are spliced
+  in at the picture's prompt rows; video is sampled at 2 frames a second and encoded two frames a group. Pictures
+  carry ids in the prompt, so the prompt cache works for prompts with pictures.
+- **Drafting**: DFlash2 proposes a block of 16 tokens a step from the target's hidden states; the target verifies them
+  and keeps the longest correct prefix, so the output is the same as without drafting.
+
+## Measured
+
+Ferrite 0.14.0, the gate suite's streams cells: short code and prose tasks, greedy, DFlash2 drafting, 1 to 4 requests
+started together (total tok/s, the median of the runs; the 1 and 4 request columns are the 0.14.0 release tests, the
+2 and 3 request columns the same engine code measured just before them). One request varies with how many drafts a task
+accepts: one RTX PRO 4000 code 72.8-101.6 tok/s over its runs, two cards 105.4-128.8, one DGX Spark 33.3-42.5, two
+DGX Sparks 42.8-52.4. Without drafting: one RTX PRO 4000 32 / 122 tok/s at 1 / 4 requests, two cards 47 / 176, one
+DGX Spark 12.7 / 48.7, two DGX Sparks 20.2 / 76.6. One request's decode rate at longer prompts (drafting on, code /
+prose): one DGX Spark 55.8 / 19.6 at 8K and 46.1 / 20.1 at 32K, prompt reading about 1,800 tok/s; two DGX Sparks
+58.7 / 26.6 at 8K and 63.6 / 26.9 at 32K, prompt reading about 2,000 tok/s.
+The long-prompt column is one request with a 216K-token prompt. RTX PRO 4000 Blackwell: an AMD EPYC host, PCIe 4.0;
+DGX Spark: DGX OS, driver 580.
+
+| Setup | Code, 1 / 2 / 3 / 4 requests | Prose, 1 / 2 / 3 / 4 requests | Long prompt |
+|---|---|---|---|
+| One RTX PRO 4000 | 85 / 133 / 159 / 169 | 46 / 72 / 98 / 114 | 216K-token prompt: first token after 148 s |
+| Two RTX PRO 4000 (TP2) | 113 / 161 / 190 / 197 | 63 / 93 / 122 / 134 | 216K-token prompt: first token after 101 s, then 75 tok/s |
+| One DGX Spark | 39.5 / - / - / 83.9 | 20.2 / - / - / 57.6 | |
+| Two DGX Sparks (TP2) | 47.1 / - / - / 103.3 | 29.6 / - / - / 75.4 | |
+
+## Accuracy and tests
+
+The gate suite (`tools/gate/`) has a profile per setup: `muse-rtxpro4000`, `muse-rtxpro4000-tp2`, `muse-gb10` and
+`muse-gb10-tp2`. Their release tier checks that every stream of many requests at once equals the same request alone
+(37 streams), that drafting and the prompt cache change nothing (with planted faults that must be caught), that real
+tasks end by themselves without looping, and the vision answers (pictures, a chart, an invoice screenshot, a short
+video), and measures 1 to 4 requests at once. The test pictures are made by `tools/gate/vision/make_images.py` and
+`make_video.py`.
+
+## Known limits
+
+- Video is animated GIF or WebP only (or frames the caller sends as pictures).
+- Two DGX Sparks need `MUSE_GLOBAL_KV=bf16` (the launcher sets it).
+- Three RTX PRO 4000 cards start but are not covered by this release's tests.

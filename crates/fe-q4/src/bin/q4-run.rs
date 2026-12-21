@@ -6,6 +6,9 @@
 //!          [--taps DIR [--taps-only a,b]]   capture named intermediates of the prefill into DIR (index.json + .f32)
 //!          [--chunk-check C2]               prefill again in chunks of C2 on slot 1: final logits must be bit-equal
 //!          [--slots-check]                  decode the same prompt on every slot at once: tokens must equal slot 0 alone
+//!          [--snap-check]                   prompt cache: slot 1 snapshots the prompt's first half, runs on, restores,
+//!                                           reads the rest and decodes; then parks that snapshot and continues the
+//!                                           conversation on slot 2: last prompt logits and tokens must equal slot 0's
 //!          [--logits FILE]                  write the last prompt row's logits (f32 LE)
 use anyhow::{bail, Context, Result};
 use fe_q4::engine::Model;
@@ -115,7 +118,7 @@ fn main() -> Result<()> {
     fe_q4::check_arch().map_err(anyhow::Error::msg)?;
     let ngen = num("--gen", 16);
     let chunk = num("--chunk", 256);
-    let slots = num("--slots", if has("--chunk-check") || has("--slots-check") || has("--verify-check") { 4 } else { 1 });
+    let slots = num("--slots", if has("--chunk-check") || has("--slots-check") || has("--verify-check") || has("--snap-check") { 4 } else { 1 });
     let ctx = num("--ctx", (ids.len() + ngen + 64).next_multiple_of(1024));
     let rows = num("--rows", chunk.max(slots).max(8));
     let t = Instant::now();
@@ -462,6 +465,46 @@ fn main() -> Result<()> {
         }
         let same_c = outs[0].iter().flatten().zip(outs[1].iter().flatten()).all(|(x, y)| x.to_bits() == y.to_bits());
         println!("step-bench: 6 verify + commit steps, commit_many vs per-slot commit: {}", if same_c { "BIT-EQUAL" } else { "DIFFERENT" });
+    }
+    if has("--snap-check") {
+        // the cut on the 32-row grid (prompt-kind GDN chunks): a snapshot at k, the rest read after the restore
+        let k = ((ids.len() / 2) / 32 * 32).max(32).min(ids.len() - 1);
+        let greedy = |m: &mut Model, slot: usize, first: u32| -> Result<Vec<u32>> {
+            let mut o = vec![first];
+            for _ in 1..ngen {
+                let id = m.forward_ids(&[(slot, &[*o.last().unwrap()], false)], &[0])?;
+                o.push(id[0]);
+            }
+            Ok(o)
+        };
+        let bits = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+        for s in 1..3 {
+            m.reset_slot(s)?;
+        }
+        prefill(&mut m, 1, &ids[..k], chunk)?;
+        let sn = m.snap_save(1)?;
+        // run on past the snapshot (the states it must undo), then back
+        let lj = prefill(&mut m, 1, &ids[k..], chunk)?;
+        greedy(&mut m, 1, argmax(&lj))?;
+        m.snap_restore(1, &sn)?;
+        let l1 = prefill(&mut m, 1, &ids[k..], chunk)?;
+        let o1 = greedy(&mut m, 1, argmax(&l1))?;
+        let ok1 = bits(&l1, &lg) && o1 == out;
+        // park the conversation at the snapshot, drop the slot, continue it on slot 2
+        let pk = m.park(1, &sn)?;
+        m.reset_slot(1)?;
+        m.unpark(2, &pk)?;
+        let l2 = prefill(&mut m, 2, &ids[k..], chunk)?;
+        let o2 = greedy(&mut m, 2, argmax(&l2))?;
+        let ok2 = bits(&l2, &lg) && o2 == out;
+        println!("snap-check: snapshot at {k} of {} ({:.1} MB), restore {}, park ({:.1} MB) + unpark on another slot {}", ids.len(),
+            sn.bytes() as f64 / 1e6, if ok1 { "EQUAL" } else { "DIFFERENT" }, pk.bytes() as f64 / 1e6, if ok2 { "EQUAL" } else { "DIFFERENT" });
+        if !ok1 || !ok2 {
+            println!("  restore: {:?}\n  park:    {:?}", o1, o2);
+        }
+        for s in 1..3 {
+            m.reset_slot(s)?;
+        }
     }
     if has("--slots-check") {
         for s in 0..m.slots {

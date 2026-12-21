@@ -167,6 +167,11 @@ pub struct Cfg {
     pub auto_up: f32,
     pub auto_dwell: u32,
     pub auto_flip: u32,
+    /// Q4_DRAFT_LANES (0: no limit): above this many decoding lanes only a lane whose recent acceptance (the adapt
+    /// average) is at least Q4_DRAFT_EMA drafts (engines whose drafter costs more than it brings back at a full batch
+    /// of low-acceptance streams; the drafter keeps its context either way)
+    pub draft_lanes: usize,
+    pub draft_ema: f32,
 }
 
 /// Drafter switches of Q4_DRAFT=both streams since start (tests read it).
@@ -187,6 +192,8 @@ impl Cfg {
             auto_up: envf("Q4_AUTO_UP", 2.6) as f32,
             auto_dwell: envu("Q4_AUTO_DWELL", 16) as u32,
             auto_flip: envu("Q4_AUTO_FLIP", 0) as u32,
+            draft_lanes: envu("Q4_DRAFT_LANES", 0),
+            draft_ema: envf("Q4_DRAFT_EMA", 2.0) as f32,
             cache: env_on("Q4_CACHE", true),
             restore: env_on("Q4_CACHE_RESTORE", true),
             snaps_per_lane: envu("Q4_SNAPS_PER_LANE", 4).max(2),
@@ -209,7 +216,7 @@ impl Cfg {
 
 impl Default for Cfg {
     fn default() -> Cfg {
-        Cfg { piece: 2048, piece_busy: 256, draft: true, drafter: "mtp".into(), drafts: 3, cache: true, restore: true, snaps_per_lane: 4, park: 1 << 30, park_reserve: 0, copy: true, copy_min: 12, adapt: false, verify_rows: 0, fault: None, log_steps: false, commit_many: true, both: false, drafts_mtp: 3, auto_down: 2.0, auto_up: 2.6, auto_dwell: 16, auto_flip: 0 }
+        Cfg { piece: 2048, piece_busy: 256, draft: true, drafter: "mtp".into(), drafts: 3, cache: true, restore: true, snaps_per_lane: 4, park: 1 << 30, park_reserve: 0, copy: true, copy_min: 12, adapt: false, verify_rows: 0, fault: None, log_steps: false, commit_many: true, both: false, drafts_mtp: 3, auto_down: 2.0, auto_up: 2.6, auto_dwell: 16, auto_flip: 0, draft_lanes: 0, draft_ema: 2.0 }
     }
 }
 
@@ -868,16 +875,23 @@ impl<S, P> Sched<S, P> {
         let mut want = vec![];
         let mut ds = vec![];
         for &l in &live {
-            let a = self.lanes[l].act.as_ref().unwrap();
+            let nl = live.len();
+            let a = self.lanes[l].act.as_mut().unwrap();
             // drafts: room in the slot (the item's rows must fit) and in the token budget
             let room = self.ctx.saturating_sub(a.len + 1).min(a.job.req.params.max_tokens.saturating_sub(a.produced + 1));
             // no drafts while a forced token is pending: the first row's pick is the forced token, not the model's
             let dmax = if a.on_mtp { self.cfg.drafts_mtp } else { self.cfg.drafts };
             let mut k = if self.cfg.adapt { (a.ema.ceil() as usize + 2).min(dmax) } else { dmax };
             if self.cfg.verify_rows > 0 {
-                k = k.min((self.cfg.verify_rows / live.len()).saturating_sub(1).max(1));
+                k = k.min((self.cfg.verify_rows / nl).saturating_sub(1).max(1));
             }
-            ds.push(if a.spec && a.force.is_none() { k.min(room) } else { 0 });
+            let busy = self.cfg.draft_lanes > 0 && nl > self.cfg.draft_lanes && a.ema < self.cfg.draft_ema;
+            if busy && a.spec {
+                // the average comes back up while the lane does not draft, so a stream whose text turned easier (a
+                // reply after its reasoning) tries again after a few steps
+                a.ema += 0.03;
+            }
+            ds.push(if a.spec && a.force.is_none() && !busy { k.min(room) } else { 0 });
             want.push(a.wants_logits());
             rows.push(vec![a.cur]);
         }
@@ -894,7 +908,11 @@ impl<S, P> Sched<S, P> {
                 let room = self.ctx.saturating_sub(a.len + 1).min(a.job.req.params.max_tokens.saturating_sub(a.produced + 1)).min(max_rows);
                 let Some(c) = a.copier.as_mut() else { continue };
                 c.sync(&a.job.req.prompt_ids, &a.hist);
-                let (toks, mlen) = c.propose(room);
+                let (mut toks, mlen) = c.propose(room);
+                // never a copied prompt id outside the vocabulary (bit 31: a picture row of crate::musevis)
+                if let Some(i) = toks.iter().position(|&t| t & 0x8000_0000 != 0) {
+                    toks.truncate(i);
+                }
                 if mlen >= copy_min && toks.len() > ds[k] {
                     rows[k].extend(toks);
                     copied[k] = true;

@@ -11,6 +11,7 @@ pub mod engine;
 pub mod kvpool;
 pub mod snap;
 pub mod stage;
+pub mod tp;
 pub mod weights;
 
 pub static K_Q4S_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/k_q4s.cubin"));

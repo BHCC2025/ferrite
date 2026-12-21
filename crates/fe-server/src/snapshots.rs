@@ -31,6 +31,13 @@ impl Marks {
             tok.encode("<|im_end|>\n")?))
     }
 
+    /// Muse-Glimmer's messages (`<|start|>ROLE<|message|>BODY<|eot|>`, the generation prompt `<|start|>assistant`): after
+    /// each `<|start|>assistant` (a history reply goes on with ` to=..<|message|>`), and after the system message's
+    /// `<|eot|>` when the prompt starts with `<|start|>system<|message|>`.
+    pub fn muse(tok: &Tok) -> Result<Marks> {
+        Ok(Marks::from_ids(tok.encode("<|start|>assistant")?, tok.encode("<|start|>system<|message|>")?, tok.encode("<|eot|>")?))
+    }
+
     pub fn from_ids(reply: Vec<u32>, system: Vec<u32>, end: Vec<u32>) -> Marks {
         Marks { reply, system, end }
     }

@@ -262,6 +262,114 @@
     },
     "kvpool16": {
       "Q4_KV_PAGES": "16"
+    },
+    "cold_tp3": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3"
+    },
+    "cold_split": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "1"
+    },
+    "tp3_prof": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_TP_PROF": "1"
+    },
+    "tp3_prof_numa0": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_TP_PROF": "1",
+      "Q4_TP_NUMA": "0"
+    },
+    "tp3_prof_rs": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_TP_PROF": "1",
+      "Q4_TP_RS": "1"
+    },
+    "tp3_prof3": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_TP_PROF": "3"
+    },
+    "skew": {
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1",
+      "Q4_MEM_LOG": "1"
+    },
+    "tp3_skew": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1"
+    },
+    "tp3_ring": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_DFLASH_RING": "1"
+    },
+    "tp3_skew_async": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1",
+      "Q4_ASYNC_UP": "1"
+    },
+    "skew_async": {
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1",
+      "Q4_MEM_LOG": "1",
+      "Q4_ASYNC_UP": "1"
+    },
+    "tp3_skew_async_arb16": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1",
+      "Q4_ASYNC_UP": "1",
+      "Q4_TP_ARB": "16"
+    },
+    "skew_async_arb16": {
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1",
+      "Q4_MEM_LOG": "1",
+      "Q4_ASYNC_UP": "1",
+      "Q4_TP_ARB": "16"
+    },
+    "tp3_skew_async_arb16_pre": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1",
+      "Q4_ASYNC_UP": "1",
+      "Q4_TP_ARB": "16",
+      "Q4_TP_SKEW_ISSUE": "pre"
+    },
+    "skew_async_arb16_pre": {
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1",
+      "Q4_MEM_LOG": "1",
+      "Q4_ASYNC_UP": "1",
+      "Q4_TP_ARB": "16",
+      "Q4_TP_SKEW_ISSUE": "pre"
+    },
+    "tp3_skew_async_arb8_pre": {
+      "Q4_CACHE": "0",
+      "Q4_TP": "3",
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1",
+      "Q4_ASYNC_UP": "1",
+      "Q4_TP_ARB": "8",
+      "Q4_TP_SKEW_ISSUE": "pre"
+    },
+    "skew_async_arb8_pre": {
+      "Q4_TP_SKEW": "1",
+      "Q4_DFLASH_RING": "1",
+      "Q4_MEM_LOG": "1",
+      "Q4_ASYNC_UP": "1",
+      "Q4_TP_ARB": "8",
+      "Q4_TP_SKEW_ISSUE": "pre"
     }
   },
   "refs_make": {
@@ -435,6 +543,121 @@
         ],
         "timeout_s": 600,
         "est_s": 120
+      },
+      {
+        "name": "q4run-snap",
+        "tier": "quick",
+        "requires": [
+          "{tool}"
+        ],
+        "cmd": [
+          "{tool}",
+          "--ids-file",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt",
+          "--gen",
+          "32",
+          "--chunk",
+          "1024",
+          "--ctx",
+          "8192",
+          "--snap-check"
+        ],
+        "pass": "^snap-check: .* restore EQUAL, park .* EQUAL$",
+        "fail": "DIFFERENT",
+        "show": [
+          "^snap-check: .*"
+        ],
+        "est_s": 90,
+        "note": "prompt cache at the engine: snapshot at half the prompt, run on, restore, read the rest: last prompt logits bit-equal and tokens equal to the plain run; then park that snapshot and continue on another slot (works under Q4_TP: every rank saves its own state)"
+      },
+      {
+        "name": "q4run-snap-fault-park",
+        "tier": "quick",
+        "expect": "red",
+        "requires": [
+          "{tool}"
+        ],
+        "env": {
+          "Q4_FAULT": "park-cells"
+        },
+        "cmd": [
+          "{tool}",
+          "--ids-file",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt",
+          "--gen",
+          "32",
+          "--chunk",
+          "1024",
+          "--ctx",
+          "8192",
+          "--snap-check"
+        ],
+        "pass": "^snap-check: .* restore EQUAL, park .* EQUAL$",
+        "fail": "DIFFERENT",
+        "show": [
+          "^snap-check: .*"
+        ],
+        "est_s": 90,
+        "note": "PLANTED FAULT: the last position's cells are not parked: q4run-snap must turn red"
+      },
+      {
+        "name": "q4run-snap-kvshuf",
+        "tier": "quick",
+        "requires": [
+          "{tool}"
+        ],
+        "cmd": [
+          "{tool}",
+          "--ids-file",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt",
+          "--gen",
+          "32",
+          "--chunk",
+          "1024",
+          "--ctx",
+          "8192",
+          "--snap-check"
+        ],
+        "pass": "^snap-check: .* restore EQUAL, park .* EQUAL$",
+        "fail": "DIFFERENT",
+        "show": [
+          "^snap-check: .*"
+        ],
+        "est_s": 90,
+        "note": "q4run-snap on shuffled K/V pages (Q4_KV_PAGED=1, Q4_KV_SHUFFLE=7): the prompt cache stays exact when the pages are out of order (under Q4_TP each rank holds its own rotated KV groups)",
+        "env": {
+          "Q4_KV_PAGED": "1",
+          "Q4_KV_SHUFFLE": "7"
+        }
+      },
+      {
+        "name": "q4run-snap-kvauto",
+        "tier": "quick",
+        "requires": [
+          "{tool}"
+        ],
+        "cmd": [
+          "{tool}",
+          "--ids-file",
+          "{suite}/../q4ref/prompts/long_4k.ids.txt",
+          "--gen",
+          "32",
+          "--chunk",
+          "1024",
+          "--ctx",
+          "131072",
+          "--snap-check"
+        ],
+        "pass": "^snap-check: .* restore EQUAL, park .* EQUAL$",
+        "fail": "DIFFERENT",
+        "show": [
+          "^snap-check: .*"
+        ],
+        "est_s": 90,
+        "note": "q4run-snap with the K/V pool sized from free memory (Q4_KV_PAGES=auto) at ctx 131072: usually a partial pool whose pages are handed out as positions grow; the prompt cache stays exact",
+        "env": {
+          "Q4_KV_PAGES": "auto"
+        }
       }
     ]
   },
@@ -452,6 +675,51 @@
         "park8"
       ],
       "est_s": 120
+    },
+    {
+      "name": "exact-greedy-skew",
+      "check": "exact",
+      "tier": "full",
+      "variant": "skew",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 120,
+      "note": "as exact-greedy-quick with Q4_TP_SKEW=1 (prompt pieces as two skewed halves): the same references, the same bits"
+    },
+    {
+      "name": "exact-greedy-skew-async",
+      "check": "exact",
+      "tier": "full",
+      "variant": "skew_async",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 120,
+      "note": "as exact-greedy-quick with Q4_TP_SKEW=1 and Q4_ASYNC_UP=1 (stream-ordered prompt-MoE uploads) (prompt pieces as two skewed halves): the same references, the same bits"
+    },
+    {
+      "name": "exact-greedy-skew-arb16",
+      "check": "exact",
+      "tier": "full",
+      "variant": "skew_async_arb16",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 120,
+      "note": "as exact-greedy-quick with Q4_TP_SKEW=1 Q4_ASYNC_UP=1 and Q4_TP_ARB=16 (exchange kernels on 16 blocks) (prompt pieces as two skewed halves): the same references, the same bits"
     },
     {
       "name": "seeded-quick",
@@ -478,6 +746,166 @@
       "est_s": 60
     },
     {
+      "name": "streams-short-code-skew",
+      "check": "streams",
+      "tier": "full",
+      "variant": "skew",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 1,
+      "est_s": 60,
+      "note": "as streams-short-code-quick with Q4_TP_SKEW=1 (prompt pieces as two skewed halves): the same references, the same bits"
+    },
+    {
+      "name": "streams-short-code-skew-async",
+      "check": "streams",
+      "tier": "full",
+      "variant": "skew_async",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 1,
+      "est_s": 60,
+      "note": "as streams-short-code-quick with Q4_TP_SKEW=1 and Q4_ASYNC_UP=1 (stream-ordered prompt-MoE uploads) (prompt pieces as two skewed halves): the same references, the same bits"
+    },
+    {
+      "name": "streams-short-code-skew-arb16",
+      "check": "streams",
+      "tier": "full",
+      "variant": "skew_async_arb16",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 1,
+      "est_s": 60,
+      "note": "as streams-short-code-quick with Q4_TP_SKEW=1 Q4_ASYNC_UP=1 and Q4_TP_ARB=16 (exchange kernels on 16 blocks) (prompt pieces as two skewed halves): the same references, the same bits"
+    },
+    {
+      "name": "speed-tp3-f4",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "ref",
+          "variant": "tp3_skew_async_arb16"
+        },
+        "B": {
+          "build": "test",
+          "variant": "tp3_skew_async_arb16_pre"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 480,
+      "note": "Q4_TP=3, Q4_TP_SKEW=1, Q4_ASYNC_UP=1, Q4_TP_ARB=16: A = the reference build (one half's layer at a time: the host waits on half A's routing before it queues half B), B = this build with Q4_TP_SKEW_ISSUE=pre (both halves' layer l queued up to the routing before either host wait). Same bits. A B B A, 8k + 32k, code + prose, decode too; run with --ref-build."
+    },
+    {
+      "name": "exact-greedy-skew-f4",
+      "check": "exact",
+      "tier": "full",
+      "variant": "skew_async_arb16_pre",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 120,
+      "note": "as exact-greedy-skew-arb16 with Q4_TP_SKEW_ISSUE=pre (both skewed halves queued up to the routing before the host waits): the same references, the same bits"
+    },
+    {
+      "name": "streams-short-code-skew-f4",
+      "check": "streams",
+      "tier": "full",
+      "variant": "skew_async_arb16_pre",
+      "cell": "short",
+      "kind": "code",
+      "conc": [
+        1,
+        4
+      ],
+      "runs": 1,
+      "est_s": 60,
+      "note": "as streams-short-code-skew-arb16 with Q4_TP_SKEW_ISSUE=pre: the same references, the same bits"
+    },
+    {
+      "name": "speed-tp3-arb8-f4",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "tp3_skew_async_arb16_pre"
+        },
+        "B": {
+          "build": "test",
+          "variant": "tp3_skew_async_arb8_pre"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 480,
+      "note": "Q4_TP=3, Q4_TP_SKEW=1, Q4_ASYNC_UP=1, Q4_TP_SKEW_ISSUE=pre: the exchange kernels on up to 16 blocks (A, Q4_TP_ARB=16) vs 8 (B, Q4_TP_ARB=8; prompt and decode exchanges): does the compute stretch beside an exchange fall further, does the exchange itself slow down, does decode hold. Same bits. A B B A, 8k + 32k, code + prose, decode too."
+    },
+    {
+      "name": "exact-greedy-skew-arb8-f4",
+      "check": "exact",
+      "tier": "full",
+      "variant": "skew_async_arb8_pre",
+      "mode": "greedy",
+      "scenarios": [
+        "diff4",
+        "stagger",
+        "drop",
+        "park8"
+      ],
+      "est_s": 120,
+      "note": "as exact-greedy-skew-f4 with Q4_TP_ARB=8 (exchange kernels on 8 blocks): the same references, the same bits"
+    },
+    {
       "name": "chat16k-quick",
       "check": "pcache_chat",
       "tier": "quick",
@@ -489,6 +917,34 @@
       "est_s": 40,
       "expect_cached_prev": true,
       "cached_grid": 32
+    },
+    {
+      "name": "chat16k-skew",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "skew",
+      "depth": 16000,
+      "turns": 4,
+      "expect_cached": true,
+      "save_as": "chat16-on-skew",
+      "est_s": 40,
+      "expect_cached_prev": true,
+      "cached_grid": 32,
+      "note": "as chat16k-quick with Q4_TP_SKEW=1 (prompt pieces as two skewed halves): the same references, the same bits"
+    },
+    {
+      "name": "chat16k-skew-async",
+      "check": "pcache_chat",
+      "tier": "full",
+      "variant": "skew_async",
+      "depth": 16000,
+      "turns": 4,
+      "expect_cached": true,
+      "save_as": "chat16-on-skew-async",
+      "est_s": 40,
+      "expect_cached_prev": true,
+      "cached_grid": 32,
+      "note": "as chat16k-quick with Q4_TP_SKEW=1 and Q4_ASYNC_UP=1 (stream-ordered prompt-MoE uploads) (prompt pieces as two skewed halves): the same references, the same bits"
     },
     {
       "name": "chat8k-quick",
@@ -610,6 +1066,20 @@
       "drafts_compare_to": "dfl-noring",
       "est_s": 150,
       "note": "the window ring (on in the cell, the launcher pins it off): same tokens AND the same drafts drafted / accepted per request as dfl-ring-off, through snapshot restores and parks"
+    },
+    {
+      "name": "dfl-ring-skew",
+      "check": "exact",
+      "variant": "skew",
+      "mode": "greedy",
+      "scenarios": [
+        "evict",
+        "park8"
+      ],
+      "tier": "quick",
+      "drafts_compare_to": "dfl-noring",
+      "est_s": 150,
+      "note": "Q4_TP_SKEW=1 with the window ring it needs for memory: same tokens AND the same drafts drafted / accepted per request as dfl-ring-off, through snapshot restores and parks"
     },
     {
       "name": "plant-dfl-ring",
@@ -1472,6 +1942,302 @@
         "stagger"
       ],
       "est_s": 120
+    },
+    {
+      "name": "speed-tp3-abba",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "cold_split"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_tp3"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {},
+        "off": {
+          "Q4_DRAFT": "off"
+        }
+      },
+      "contexts": [
+        "short",
+        "8k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 900,
+      "note": "Q4_TP=3 (tensor parallel over cards 1-3: heads, experts and vocabulary split, all-reduce through pinned host memory) vs the layer split, same build and weights. Needs a build with Q4_TP."
+    },
+    {
+      "name": "speed-tp3-prof",
+      "check": "speed",
+      "arms": {
+        "B": {
+          "build": "test",
+          "variant": "tp3_prof"
+        }
+      },
+      "order": [
+        "B"
+      ],
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "short",
+        "32k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 300,
+      "note": "Q4_TP=3 with Q4_TP_PROF=1: the server log has a line a step (prompt steps: card time by part, mixer / exchange / MoE / head; every step: rank 0 own + wait and each worker's forward). One leg, cold, short + 32K code."
+    },
+    {
+      "name": "speed-tp3-numa",
+      "check": "speed",
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "32k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 360,
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "tp3_prof_numa0"
+        },
+        "B": {
+          "build": "test",
+          "variant": "tp3_prof"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "note": "Q4_TP=3 exchange regions all on rank 0's NUMA node (A, Q4_TP_NUMA=0) vs each on its rank's card node (B); Q4_TP_PROF=1 on both (prompt steps: card time by part). 32K code, A B B A."
+    },
+    {
+      "name": "speed-tp3-rs",
+      "check": "speed",
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "32k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 360,
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "tp3_prof"
+        },
+        "B": {
+          "build": "test",
+          "variant": "tp3_prof_rs"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "note": "Q4_TP=3 prompt exchange: bulk all-read (A) vs reduce-scatter + all-gather (B, Q4_TP_RS=1, the same bits); Q4_TP_PROF=1 on both. 32K code, A B B A."
+    },
+    {
+      "name": "speed-tp3-prof3",
+      "check": "speed",
+      "arms": {
+        "B": {
+          "build": "test",
+          "variant": "tp3_prof3"
+        }
+      },
+      "order": [
+        "B"
+      ],
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "32k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 120,
+      "note": "Q4_TP=3 with Q4_TP_PROF=3: prompt steps' card time by part with a barrier before every exchange (skew_mix / skew_moe = the wait for the slowest rank; ar_mix / ar_moe after it = the transfer). One leg, cold, 32K code."
+    },
+    {
+      "name": "speed-tp3-skew",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "tp3_ring"
+        },
+        "B": {
+          "build": "test",
+          "variant": "tp3_skew"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 480,
+      "note": "Q4_TP=3 prompt pieces whole (A) vs as two halves one layer apart on two streams (B, Q4_TP_SKEW=1: one half exchanges while the other computes; the same bits). A B B A, 8k + 32k, code + prose. Both arms keep the DFlash2 window ring (Q4_DFLASH_RING=1, which skew needs for memory), so only the skew differs."
+    },
+    {
+      "name": "speed-tp3-async",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "tp3_skew"
+        },
+        "B": {
+          "build": "test",
+          "variant": "tp3_skew_async"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 480,
+      "note": "Q4_TP=3 with Q4_TP_SKEW=1: the prompt MoE's uploads synchronous (A, Q4_ASYNC_UP=0 as the launcher pins it: a context sync before and after each, which drains both halves' streams) vs stream-ordered from pinned memory (B, Q4_ASYNC_UP=1: the MoE phase of one half can run beside the other half's exchange). Same bits. A B B A, 8k + 32k, code + prose, decode too."
+    },
+    {
+      "name": "speed-tp3-arb16",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "test",
+          "variant": "tp3_skew_async"
+        },
+        "B": {
+          "build": "test",
+          "variant": "tp3_skew_async_arb16"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code",
+        "prose"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 480,
+      "note": "Q4_TP=3, Q4_TP_SKEW=1, Q4_ASYNC_UP=1: the exchange kernels on up to 70 blocks (A, the SM count) vs 16 (B, Q4_TP_ARB=16; prompt and decode exchanges): does compute beside an exchange slow down less, and does decode hold. Same bits (the same sums in the same order). A B B A, 8k + 32k, code + prose, decode too."
+    },
+    {
+      "name": "speed-split-gdn",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "ref",
+          "variant": "cold_split"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold_split"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 256,
+      "est_s": 300,
+      "note": "the layer split (Q4_TP=1): --ref-build (A) vs this build (B), e.g. the GDN prompt scan over value-column parts from the SM count (same bits). A B B A, 8k + 32k code."
     }
   ]
 }

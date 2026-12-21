@@ -520,7 +520,8 @@ unsafe fn dn_body(y: *mut f32, a: *const f32, ids: *const i32, order: *const u32
 
 /// Combine one (row, column): moe = sum_s wts[r][s] * y[r 8 + s][c] (slot order, skipped ids add nothing);
 /// out = moe + sh[r][c] * (1 / (1 + exp(-lg[r][256]))); res[r][s][c] += out * (2 / (1 + exp(-inj[r ldi + s]))).
-/// moe_out / out_out (optional) receive moe and out (taps). grid = (2048 / 256, rows), block = 256.
+/// moe_out / out_out (optional) receive moe and out (taps). fl & 8 (tensor parallel): only moe -> moe_out (this rank
+/// experts), nothing else. grid = (2048 / 256, rows), block = 256.
 /// yc (optional, mapped host memory, [n][2048] bf16): the outputs of the items computed on the CPU (ids 1024 + expert),
 /// compact in row-major item order (the mailbox's dest); summed in the same slot order as the card's items.
 #[unsafe(no_mangle)]
@@ -584,6 +585,22 @@ unsafe fn comb_part<const CG: bool>(res: *mut f32, y: *const f32, ids: *const i3
             acc += *wts.add(i as usize) * if fl & 1 != 0 { bf16::round(yv) } else { yv };
         }
     });
+    if fl & 8 != 0 {
+        // tensor-parallel partial (fe-q4 Q4_TP): only this rank routed sum, to moe_out; q4t_moe_fin finishes after
+        // the all-reduce
+        if s0 == 0 {
+            *moe_out.add((r * D + c) as usize) = acc;
+        }
+        return;
+    }
+    comb_finish::<CG>(res, acc, sh, lg, ldl, inj, ldi, moe_out, out_out, fl, r, c, s0, s1);
+}
+
+/// comb_part after the routed sum acc: out (shared expert, gate) and the stream update of streams s0 .. s1.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn comb_finish<const CG: bool>(res: *mut f32, acc: f32, sh: *const f32, lg: *const f32, ldl: u32,
+    inj: *const f32, ldi: u32, moe_out: *mut f32, out_out: *mut f32, fl: u32, r: u32, c: u32, s0: usize, s1: usize) {
     let gl = *lg.add((r * ldl + LG_SG) as usize);
     let out = if fl & 1 != 0 {
         // y = r(r(routed) + r(r(sigmoid(r(glog))) * r(sh)))

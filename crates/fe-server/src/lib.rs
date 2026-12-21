@@ -28,6 +28,11 @@ pub mod inks;
 pub mod guard;
 pub mod loopdet;
 pub mod mock;
+pub mod muse;
+#[cfg(feature = "muse")]
+pub mod musefe;
+#[cfg(feature = "muse")]
+pub mod musevis;
 pub mod parser;
 pub mod pyjson;
 pub mod q4;

@@ -37,6 +37,8 @@ pub struct ParserConfig {
     /// GLM tool calls (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`, the template's `glm` flag): a
     /// `<tool_call>` body that is not JSON is also read in this form. Off for every other template.
     pub glm: bool,
+    /// Muse-Glimmer messages (`<|start|>assistant to=RECIPIENT<|message|>..<|eom|>`, `<atem:function_calls>` tool calls): see `crate::muse`.
+    pub muse: bool,
 }
 
 /// What the generation prompt was prefilled with to force a tool call (Qwen XML format).
@@ -208,7 +210,7 @@ fn lenient_json(raw: &str) -> Option<serde_json::Value> {
 /// [`typed_value`] for a GLM `<arg_value>`: a value the schema types as a string (and nothing else matched first) keeps its exact
 /// text, leading / trailing whitespace included. The template writes a string value as it is, so the model's own text is what a
 /// later turn renders (and a file written by a tool keeps its last newline); other types are trimmed and parsed as before.
-fn typed_value_glm(raw: &str, types: &[String]) -> serde_json::Value {
+pub(crate) fn typed_value_glm(raw: &str, types: &[String]) -> serde_json::Value {
     match typed_value(raw, types) {
         serde_json::Value::String(_) => serde_json::Value::String(raw.to_string()),
         v => v,
@@ -241,6 +243,8 @@ fn typed_value(raw: &str, types: &[String]) -> serde_json::Value {
 pub struct OutputParser {
     /// the Inkling-2 parser, when the config asks for it (every method below hands over to it)
     ink: Option<Box<crate::inkling::InklingParser>>,
+    /// the Muse-Glimmer parser, when the config asks for it (every method below hands over to it)
+    muse: Option<Box<crate::muse::MuseParser>>,
     inv: Inv,
     /// DSML closing tags met with no call before them: the reply is not a valid tool call (see `malformed`)
     malformed: bool,
@@ -268,6 +272,7 @@ pub struct OutputParser {
 impl OutputParser {
     pub fn new(cfg: ParserConfig) -> Self {
         let ink = cfg.inkling.then(|| Box::new(crate::inkling::InklingParser::new(cfg.tools.clone(), cfg.max_tool_calls)));
+        let muse = cfg.muse.then(|| Box::new(crate::muse::MuseParser::new(cfg.tools.clone(), cfg.max_tool_calls)));
         let mut inv = Inv::default();
         let mut pending = Vec::new();
         let mut calls = 0;
@@ -287,6 +292,7 @@ impl OutputParser {
         };
         let mut this = Self {
             ink,
+            muse,
             reopen: !cfg.dsml && cfg.forced == Some(ForcedCall::Any),
             inv,
             pending,
@@ -315,6 +321,9 @@ impl OutputParser {
     /// True when DSML closing tags came with no call (the model wrote its answer as text and then only the end of a call block): the reply is passed
     /// as content, the server marks it so a client can retry.
     pub fn malformed(&self) -> bool {
+        if let Some(p) = &self.muse {
+            return p.malformed();
+        }
         match &self.ink {
             Some(p) => p.malformed(),
             None => self.malformed,
@@ -323,6 +332,9 @@ impl OutputParser {
 
     /// True while the parser is inside the model's reasoning block.
     pub fn in_reasoning(&self) -> bool {
+        if let Some(p) = &self.muse {
+            return p.in_reasoning();
+        }
         match &self.ink {
             Some(p) => p.in_reasoning(),
             None => self.mode == Mode::Reasoning,
@@ -336,6 +348,9 @@ impl OutputParser {
 
     /// Number of tool calls reported so far.
     pub fn tool_calls(&self) -> usize {
+        if let Some(p) = &self.muse {
+            return p.tool_calls();
+        }
         match &self.ink {
             Some(p) => p.tool_calls(),
             None => self.reported_calls,
@@ -343,6 +358,9 @@ impl OutputParser {
     }
 
     pub fn feed(&mut self, text: &str) -> Vec<Delta> {
+        if let Some(p) = &mut self.muse {
+            return p.feed(text);
+        }
         if let Some(p) = &mut self.ink {
             return p.feed(text);
         }
@@ -354,6 +372,9 @@ impl OutputParser {
 
     /// End of output: flush everything held back.
     pub fn finish(&mut self) -> Vec<Delta> {
+        if let Some(p) = &mut self.muse {
+            return p.finish();
+        }
         if let Some(p) = &mut self.ink {
             return p.finish();
         }
@@ -1193,7 +1214,7 @@ mod tests {
     }
 
     fn cfg(thinking: bool, tools_on: bool) -> ParserConfig {
-        ParserConfig { thinking, tools: tools_on.then(tools), max_tool_calls: None, dsml: false, forced: None, inkling: false, glm: false }
+        ParserConfig { thinking, tools: tools_on.then(tools), max_tool_calls: None, dsml: false, forced: None, inkling: false, glm: false, muse: false }
     }
 
     fn call(name: &str, args: serde_json::Value) -> (String, String, String) {
@@ -1235,7 +1256,7 @@ mod tests {
         // with a schema typing them as strings: a file's last newline and an edit's indentation survive; numbers still parse
         let ts = ToolSet::from_openai(&[json!({"type": "function", "function": {"name": "write", "parameters": {"type": "object",
             "properties": {"content": {"type": "string"}, "path": {"type": "string"}, "n": {"type": "integer"}}}}})]);
-        let c = ParserConfig { thinking: true, tools: Some(ts), max_tool_calls: None, dsml: false, forced: None, inkling: false, glm: true };
+        let c = ParserConfig { thinking: true, tools: Some(ts), max_tool_calls: None, dsml: false, forced: None, inkling: false, glm: true, muse: false };
         let text = "ok</think><tool_call>write<arg_key>content</arg_key><arg_value>    x = 1\n</arg_value><arg_key>path</arg_key><arg_value>a.py</arg_value><arg_key>n</arg_key><arg_value> 3 </arg_value></tool_call>";
         let p = parse(c, text);
         assert_eq!(p.tool_calls.len(), 1);
@@ -1352,7 +1373,7 @@ mod tests {
     #[test]
     fn parallel_calls_off_keeps_first() {
         let text = "<tool_call>\n<function=search>\n<parameter=query>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=search>\n<parameter=query>\nb\n</parameter>\n</function>\n</tool_call>";
-        let p = parse(ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: Some(1), dsml: false, forced: None, inkling: false, glm: false }, text);
+        let p = parse(ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: Some(1), dsml: false, forced: None, inkling: false, glm: false, muse: false }, text);
         assert_eq!(p.tool_calls, vec![call("search", json!({"query": "a"}))]);
     }
 
@@ -1425,7 +1446,7 @@ mod tests {
     }
 
     fn dcfg() -> ParserConfig {
-        ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false, glm: false }
+        ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false, glm: false, muse: false }
     }
 
     fn dcall(name: &str, body: &str) -> String {
@@ -1559,7 +1580,7 @@ mod tests {
     }
 
     fn pcfg() -> ParserConfig {
-        ParserConfig { thinking: false, tools: Some(pi_tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false, glm: false }
+        ParserConfig { thinking: false, tools: Some(pi_tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false, glm: false, muse: false }
     }
 
     fn args_of(p: &Parsed, i: usize) -> serde_json::Value {
@@ -1704,7 +1725,7 @@ mod tests {
     /// DSML, tool_choice required / named: the prompt ended with the calls block opened, the output continues it.
     #[test]
     fn forced_call_openers_dsml() {
-        let base = || ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false, glm: false };
+        let base = || ParserConfig { thinking: false, tools: Some(tools()), max_tool_calls: None, dsml: true, forced: None, inkling: false, glm: false, muse: false };
         assert_eq!(ForcedCall::Any.opener_for(true), "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"");
         assert_eq!(ForcedCall::Named("get_weather".into()).opener_for(true), "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n");
         let p = parse(ParserConfig { forced: Some(ForcedCall::Any), ..base() }, "get_weather\">\n<｜DSML｜ parameter name=\"location\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>");

@@ -22,6 +22,9 @@ pub struct ChatTemplate {
     /// The template writes GLM tool calls (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`) and always opens a
     /// reasoning block (`<|assistant|><think>`)
     pub glm: bool,
+    /// The template writes Muse-Glimmer messages (`<|start|>assistant to=..<|message|>`, `<atem:function_calls>`): the reply is read by
+    /// `crate::muse`
+    pub muse: bool,
     /// Qwen4's own chat protocol (crate::qwen4): chat prompts are rendered and tokenized by the native encoder, not by
     /// this template (which then only serves raw-completion callers that ask for it)
     pub qwen4: Option<std::sync::Arc<crate::qwen4::Q4Chat>>,
@@ -70,8 +73,9 @@ impl ChatTemplate {
 
     pub fn from_source(source: String, special_tokens: Map<String, Json>) -> Result<Self> {
         // HF training-mask tags (`{% generation %}`): they only mark the assistant spans for loss masks and render nothing
-        let source = ["{%- generation -%}", "{%- endgeneration -%}", "{% generation %}", "{% endgeneration %}"]
-            .iter().fold(source, |s, t| s.replace(t, ""));
+        let source = ["generation", "endgeneration"].iter()
+            .flat_map(|t| ["{%", "{%-"].into_iter().flat_map(move |o| ["%}", "-%}"].into_iter().map(move |c| format!("{o} {t} {c}"))))
+            .fold(source, |s, t| s.replace(&t, ""));
         let mut env = Environment::new();
         let syntax = minijinja::syntax::SyntaxConfig::builder()
             .trim_blocks(true)
@@ -87,8 +91,9 @@ impl ChatTemplate {
         let dsml = source.contains("｜DSML｜");
         let inkling = source.contains("<|content_thinking|>") && source.contains("<|content_invoke_tool_json|>");
         let glm = source.contains("<arg_key>") && source.contains("<|assistant|>");
+        let muse = source.contains("<atem:function_calls>") && source.contains("<|start|>assistant");
         env.add_template_owned(TEMPLATE_NAME, source).context("compiling chat template")?;
-        Ok(Self { dsml, inkling, glm, qwen4: None, env, special_tokens })
+        Ok(Self { dsml, inkling, glm, muse, qwen4: None, env, special_tokens })
     }
 
     /// Render a conversation. `messages` / `tools` are OpenAI-format JSON, already normalized
@@ -174,7 +179,18 @@ fn strftime_now(fmt: String) -> Result<Value, Error> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    // FE_TEMPLATE_DATE=YYYY-MM-DD pins the date (tests: references whose prompts carry the day they were made)
+    let pinned = std::env::var("FE_TEMPLATE_DATE").ok().and_then(|v| {
+        let mut it = v.trim().split('-').map(|x| x.parse::<i64>().ok());
+        match (it.next().flatten(), it.next().flatten(), it.next().flatten()) {
+            (Some(y), Some(m), Some(d)) if (1..=12).contains(&m) && (1..=31).contains(&d) => Some((y, m as u32, d as u32)),
+            _ => None,
+        }
+    });
+    let (y, m, d) = match pinned {
+        Some(p) => p,
+        None => civil_from_days(secs.div_euclid(86_400)),
+    };
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     const FULL: [&str; 12] = [
         "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
@@ -236,7 +252,7 @@ pub fn normalize_messages_with(messages: &[Json], keep_images: bool) -> Result<V
             for p in parts.iter_mut() {
                 let ty = p.get("type").and_then(Json::as_str).unwrap_or("");
                 let is_text = p.get("text").is_some_and(Json::is_string) && (ty == "text" || ty.is_empty());
-                if keep_images && ty == "image_url" && p.as_object().is_some_and(|o| o.len() == 1) {
+                if keep_images && (ty == "image_url" || ty == "video_url") && p.as_object().is_some_and(|o| o.len() == 1) {
                     continue;
                 }
                 if !is_text {

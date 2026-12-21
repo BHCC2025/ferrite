@@ -330,6 +330,8 @@ pub(crate) struct Attn {
 pub(crate) enum Mixer {
     Gdn(Gdn),
     Attn(Attn),
+    /// Q4_TP: an attention layer whose heads are all on other ranks (this rank adds a zero partial)
+    None,
 }
 
 pub(crate) struct Ffn {
@@ -445,9 +447,10 @@ pub(crate) fn memt_first(k: usize, n: usize, label: &str) {
 }
 
 pub(crate) fn memt(label: &str) {
-    if std::env::var("Q4_MEM_T").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 1) {
+    if std::env::var("Q4_MEM_T").ok().and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= 1) || fe_cuda::memlog::after_load() {
         if let Ok((f, _)) = fe_cuda::mem_info() {
-            eprintln!("q4 mem: {label}: {} MiB free (stack {} B a thread)", f >> 20, fe_cuda::stack_limit().unwrap_or(0));
+            let rk = crate::tp::RANK.with(|c| c.get()).map_or(String::new(), |r| format!(" (Q4_TP rank {})", r.0));
+            eprintln!("q4 mem{rk}: {label}: {} MiB free (stack {} B a thread)", f >> 20, fe_cuda::stack_limit().unwrap_or(0));
         }
     }
 }
@@ -577,6 +580,18 @@ pub(crate) struct DevSide {
     pfk: Option<fe_fp4::Kernels>,
 }
 
+/// Q4_TP_SKEW: the second half's side (swapped in by Model::skew_swap): its card side (stream, workspace, kernels), its
+/// pending hc combine, its pinned upload arena and its exchange regions; ev orders the halves (the first half's mixer
+/// of a layer before the second half's).
+pub(crate) struct Skew {
+    side: DevSide,
+    comb: bool,
+    pin: Option<PinUp>,
+    bases: [DevPtr; 3],
+    ev: fe_cuda::Event,
+    rows: usize,
+}
+
 /// Q4_SPLIT=a,b,..: the first trunk layer of cards 1, 2, ..; default: even by weight, with the last card's share
 /// lowered by ~5 layers for the head, the MTP layer and the DFlash2 drafter it also holds.
 fn layer_split(nl: usize, nd: usize) -> Result<Vec<usize>> {
@@ -594,6 +609,9 @@ fn layer_split(nl: usize, nd: usize) -> Result<Vec<usize>> {
 }
 
 pub struct Model {
+    /// Q4_TP (tp.rs): this rank slice and exchange; on rank 0 also the worker ranks (dropped first: they stop before
+    /// the exchange memory goes)
+    pub(crate) tp: Option<Box<crate::tp::Tp>>,
     pub c: Config,
     pub s: Stream,
     pub(crate) embed: TokEmbed,
@@ -695,6 +713,11 @@ pub struct Model {
     /// Q4_REPLAY_LAY (default on, one card, fe-q4f kernels): the commit replay of all GDN layers in two launches; its
     /// layer table (8 addresses a layer) and per-layer conv rows, made at the first commit
     rlay: Option<(DeviceBuffer<u64>, DeviceBuffer<f32>, usize)>,
+    /// Q4_TP_SKEW: the second half's side; skew_now: this step runs skewed (rank 0 decides, the workers get it in
+    /// skew_req)
+    pub(crate) skew: Option<Box<Skew>>,
+    skew_now: bool,
+    skew_req: Option<bool>,
     /// PLE gather source of the step (table, ids): set by ple_upload, read by ple_dev
     ple_src: (DevPtr, DevPtr),
     // Field order is drop order. The CUDA graphs hold kernels of these modules and the context holds everything: graphs,
@@ -834,6 +857,12 @@ impl Model {
     /// DFlash2 alone passes `Some(false)`: no MTP weights, no MTP buffers, no BF16-MoE prompt buffers on any card.
     pub fn load_with(dir: &std::path::Path, slots: usize, ctx: usize, rows_max: usize, logit_rows_max: usize,
         mtp: Option<bool>) -> Result<Model> {
+        // Q4_TP=n (tp.rs): rank 0 (this thread) starts ranks 1 .. n on their own threads first; a rank loads one card
+        let tpr = crate::tp::RANK.with(|c| c.get());
+        if tpr.is_none() && crate::tp::ranks() > 1 {
+            return Self::load_tp(dir, slots, ctx, rows_max, logit_rows_max);
+        }
+        let mtp = if tpr.is_some() { Some(false) } else { mtp };
         // Q4_GPUS=a,b,..: the cards (CUDA ordinals) the layers are split over, in layer order [0]
         let gpus: Vec<i32> = match std::env::var("Q4_GPUS") {
             Ok(v) => v.split(',').map(|x| x.trim().parse::<i32>()).collect::<std::result::Result<_, _>>()
@@ -841,7 +870,17 @@ impl Model {
             Err(_) => vec![0],
         };
         ensure!(!gpus.is_empty(), "Q4_GPUS: no cards");
-        let cus: Vec<Arc<fe_cuda::Context>> = gpus.iter().map(|&g| Ok(fe_cuda::Context::new(g)?)).collect::<Result<_>>()?;
+        // Q4_TP: a rank on a card an earlier rank also uses gets a context of its own (development runs on one card:
+        // the engine's context-wide synchronisations must not wait for another rank's exchange)
+        let (gpus, private) = match tpr {
+            Some((r, n, ..)) => {
+                ensure!(gpus.len() == n, "Q4_TP={n}: Q4_GPUS must list {n} cards (one a rank), not {gpus:?}");
+                (vec![gpus[r]], gpus[..r].contains(&gpus[r]))
+            }
+            None => (gpus, false),
+        };
+        let cus: Vec<Arc<fe_cuda::Context>> = gpus.iter().map(|&g| Ok(if private { fe_cuda::Context::new_private(g)? }
+            else { fe_cuda::Context::new(g)? })).collect::<Result<_>>()?;
         let nd = cus.len();
         let mut peers = vec![];
         for a in 0..nd {
@@ -853,7 +892,23 @@ impl Model {
         }
         cus[0].bind()?;
         let cu = cus[0].clone();
-        let c = Config::load(dir)?;
+        let mut c = Config::load(dir)?;
+        // Q4_TP: the rank config holds its own GDN heads / attention heads (every size below follows it), cg the model
+        let cg = c.clone();
+        let tsl = match tpr {
+            Some((r, n, ..)) => Some(crate::tp::Slice::new(r, n, cg.gk, cg.n_head, cg.n_kv, cg.vocab)?),
+            None => None,
+        };
+        if let Some(sl) = tsl {
+            c.gk = sl.k1 - sl.k0;
+            c.gv = c.gk * (cg.gv / cg.gk);
+            c.n_head = cg.n_head / cg.n_kv;
+            c.n_kv = 1;
+            let na = (0..cg.n_layer).filter(|&l| cg.is_attn(l)).count();
+            let held: Vec<String> = (0..na).filter_map(|a| sl.attn(a).map(|(_, _, kv)| format!("{a}:{kv}"))).collect();
+            eprintln!("q4: Q4_TP rank {} of {}: GDN key heads {}..{}, attention layer:KV group {}, vocabulary {}..{}", sl.rank, sl.n,
+                sl.k0, sl.k1, held.join(" "), sl.v0, sl.v1);
+        }
         let ck = Checkpoint::open(dir).with_context(|| format!("checkpoint {}", dir.display()))?;
         for (i, x) in cus.iter().enumerate() {
             eprintln!("q4: card {i} (CUDA {}): {} ({} SMs)", gpus[i], x.name(), x.sm_count()?);
@@ -881,30 +936,49 @@ impl Model {
             }
         }
         let resident = resident_lists(nl, c.n_expert)?;
+        ensure!(tsl.is_none() || resident.is_none(), "Q4_TP and Q4_RESIDENT together");
+        // Q4_TP: rank r holds the routed experts e % n == r (the others map to 1024 + e and are skipped)
+        let tp_ex: Option<Vec<usize>> = tsl.map(|sl| (0..c.n_expert).filter(|e| e % sl.n == sl.rank).collect());
         // raw indexer keys: only the groups a forward can still pool are read (its rows + the open group before them),
         // so a ring of rows_max + kpool positions a slot; Q4_RAW_RING=0: the whole context (the old layout)
         let rring = if env_flag("Q4_RAW_RING", true) { (rows_max + c.kpool).next_multiple_of(c.kpool).min(ctx) } else { ctx };
         // K / V cells of every attention layer: slots x ctx, or the paged pool (crate::kvpool)
-        let kvplan = crate::kvpool::Plan::from_env(slots, ctx)?;
-        let kv_cells = kvplan.map_or(slots * ctx, |p| p.cells());
+        let mut kvplan = crate::kvpool::Plan::from_env(slots, ctx)?;
+        // Q4_KV_PAGES=auto: the pools are allocated after the load, from the memory left (below)
+        let kv_auto = std::env::var("Q4_KV_PAGES").is_ok_and(|v| v.trim() == "auto");
+        let kv_cells = if kv_auto { 0 } else { kvplan.map_or(slots * ctx, |p| p.cells()) };
         let load_one = |p: String, il: usize, wb: &mut usize| -> Result<Layer> {
             let hca = Hc::load(&ck, &format!("{p}.attn_hyper_connection"), true)?;
             let hcf = Hc::load(&ck, &format!("{p}.mlp_hyper_connection"), true)?;
             *wb += hca.bytes() + hcf.bytes();
-            let mix = if c.is_attn(il) {
+            // Q4_TP: this layer's attention heads on this rank (by its index among the attention layers)
+            let ta = tsl.map(|sl| sl.attn((0..il).filter(|&x| c.is_attn(x)).count()));
+            let mix = if c.is_attn(il) && ta.is_some_and(|a| a.is_none()) {
+                Mixer::None
+            } else if c.is_attn(il) {
                 let a = format!("{p}.self_attn");
                 let kvd = c.n_kv * c.head_dim;
+                let (qn, kn, vn, on) = (format!("{a}.q_proj.weight"), format!("{a}.k_proj.weight"), format!("{a}.v_proj.weight"),
+                    format!("{a}.o_proj.weight"));
+                // Q4_TP: heads h0..h1 (q | gate rows of each head) with their KV head, o_proj input columns of those heads
+                let (qkv, wo) = match ta.flatten() {
+                    Some((h0, h1, kv)) => {
+                        let hd = c.head_dim;
+                        (Lin::stacked(&ck, &[(&qn, Some((h0 * 2 * hd, h1 * 2 * hd))), (&kn, Some((kv * hd, (kv + 1) * hd))),
+                            (&vn, Some((kv * hd, (kv + 1) * hd)))])?, Lin::cols(&ck, &on, h0 * hd, h1 * hd)?)
+                    }
+                    None => (Lin::stacked(&ck, &[(&qn, None), (&kn, None), (&vn, None)])?, Lin::one(&ck, &on)?),
+                };
                 let at = Attn {
-                    qkv: Lin::stacked(&ck, &[(&format!("{a}.q_proj.weight"), None), (&format!("{a}.k_proj.weight"), None),
-                        (&format!("{a}.v_proj.weight"), None)])?,
-                    wo: Lin::one(&ck, &format!("{a}.o_proj.weight"))?,
+                    qkv,
+                    wo,
                     qn: vecf(&ck, &format!("{a}.q_norm.weight"), true)?,
                     kn: vecf(&ck, &format!("{a}.k_norm.weight"), true)?,
                     iqk: Lin::one(&ck, &format!("{a}.indexer.index_qk_proj.weight"))?,
                     iqn: vecf(&ck, &format!("{a}.indexer.q_layernorm.weight"), true)?,
                     ikn: vecf(&ck, &format!("{a}.indexer.k_layernorm.weight"), true)?,
-                    kc: DeviceBuffer::zeroed(kv_cells * kvd)?,
-                    vc: DeviceBuffer::zeroed(kv_cells * kvd)?,
+                    kc: DeviceBuffer::zeroed((kv_cells * kvd).max(1))?,
+                    vc: DeviceBuffer::zeroed((kv_cells * kvd).max(1))?,
                     raw: DeviceBuffer::zeroed(slots * rring * c.idx_dim)?,
                     pooled: DeviceBuffer::zeroed(slots * (ctx / c.kpool + 1) * c.idx_dim)?,
                 };
@@ -914,16 +988,37 @@ impl Model {
                 Mixer::Attn(at)
             } else {
                 let g = format!("{p}.linear_attn");
+                // Q4_TP: key heads k0..k1 and their value heads v0..v1 (value head h reads key head h / (gv / gk)): the
+                // q / k / v conv channels of those heads, z / a / b rows, A / dt, out_proj input columns (all heads: the
+                // full ranges, the same values as before)
+                let (hk, rv) = (cg.ghd, cg.gv / cg.gk);
+                let (k0, k1) = tsl.map_or((0, cg.gk), |sl| (sl.k0, sl.k1));
+                let (v0, v1) = (k0 * rv, k1 * rv);
+                let chans = [(k0 * hk, k1 * hk), ((cg.gk + k0) * hk, (cg.gk + k1) * hk), ((2 * cg.gk + v0) * hk, (2 * cg.gk + v1) * hk)];
                 let a_log = read_f32(&ck, &format!("{g}.A_log"))?;
-                let a: Vec<f32> = a_log.iter().map(|v| -v.exp()).collect();
+                let a: Vec<f32> = a_log[v0..v1].iter().map(|v| -v.exp()).collect();
+                let (pq, pz, pa, pb) = (format!("{g}.in_proj_qkv.weight"), format!("{g}.in_proj_z.weight"), format!("{g}.in_proj_a.weight"),
+                    format!("{g}.in_proj_b.weight"));
+                let proj = if tsl.is_some() {
+                    Lin::stacked(&ck, &[(&pq, Some(chans[0])), (&pq, Some(chans[1])), (&pq, Some(chans[2])), (&pz, Some((v0 * hk, v1 * hk))),
+                        (&pa, Some((v0, v1))), (&pb, Some((v0, v1)))])?
+                } else {
+                    Lin::stacked(&ck, &[(&pq, None), (&pz, None), (&pa, None), (&pb, None)])?
+                };
+                let conv_full = read_f32(&ck, &format!("{g}.conv1d.weight"))?;
+                let kk = conv_full.len() / (2 * cg.gk * hk + cg.gv * hk);
+                let conv: Vec<f32> = chans.iter().flat_map(|&(a, b)| conv_full[a * kk..b * kk].iter().copied()).collect();
+                let dt = read_f32(&ck, &format!("{g}.dt_bias"))?;
+                let nw = read_f32(&ck, &format!("{g}.norm.weight"))?;
+                let nw = if nw.len() == cg.gv * hk { nw[v0 * hk..v1 * hk].to_vec() } else { nw };
                 let gd = Gdn {
-                    proj: Lin::stacked(&ck, &[(&format!("{g}.in_proj_qkv.weight"), None), (&format!("{g}.in_proj_z.weight"), None),
-                        (&format!("{g}.in_proj_a.weight"), None), (&format!("{g}.in_proj_b.weight"), None)])?,
-                    conv_w: vecf(&ck, &format!("{g}.conv1d.weight"), false)?,
-                    dt: vecf(&ck, &format!("{g}.dt_bias"), false)?,
+                    proj,
+                    conv_w: DeviceBuffer::from_slice(&conv)?,
+                    dt: DeviceBuffer::from_slice(&dt[v0..v1])?,
                     a: DeviceBuffer::from_slice(&a)?,
-                    norm: vecf(&ck, &format!("{g}.norm.weight"), false)?,
-                    out: Lin::one(&ck, &format!("{g}.out_proj.weight"))?,
+                    norm: DeviceBuffer::from_slice(&nw)?,
+                    out: if tsl.is_some() { Lin::cols(&ck, &format!("{g}.out_proj.weight"), v0 * hk, v1 * hk)? }
+                        else { Lin::one(&ck, &format!("{g}.out_proj.weight"))? },
                     conv_state: DeviceBuffer::zeroed(slots * (c.conv_k - 1) * c.conv_dim())?,
                     ssm: DeviceBuffer::zeroed(slots * c.gv * c.ghd * c.ghd)?,
                     vgp: DeviceBuffer::zeroed(slots * VMAX * c.gdn_proj())?,
@@ -947,7 +1042,7 @@ impl Model {
                     }
                 } else {
                     Ex::Fp4(Experts::load(&ck, &format!("{m}.experts"), c.n_expert, c.d, c.ff,
-                        resident.as_ref().and_then(|v| v.0.get(il)).map(|x| x.as_slice()))?)
+                        resident.as_ref().and_then(|v| v.0.get(il)).map(|x| x.as_slice()).or(tp_ex.as_deref()))?)
                 },
             };
             *wb += ffn.router.bytes() + ffn.sh_gu.bytes() + ffn.sh_down.bytes() + ffn.sh_gate.bytes() + ffn.ex.bytes();
@@ -1017,11 +1112,17 @@ impl Model {
             None
         };
         let head = Hc::load(&ck, &format!("{lm}.hyper_connection_mixer"), false)?;
-        let lm_head = Lin::one(&ck, "lm_head.weight")?;
+        // Q4_TP: ranks 1 .. n hold their vocabulary rows; rank 0 the whole lm_head (its rows 0 .. v1 are its slice, the
+        // rest feeds the DFlash2 drafter)
+        let lm_head = match tsl {
+            Some(sl) if sl.rank > 0 => Lin::stacked(&ck, &[("lm_head.weight", Some((sl.v0, sl.v1)))])?,
+            _ => Lin::one(&ck, "lm_head.weight")?,
+        };
         wb += head.bytes() + lm_head.bytes();
         eprintln!("q4: weights on the card in {:.1} s ({:.2} GB)", t0.elapsed().as_secs_f32(), wb as f64 / 1e9);
         let (rcs, rsn) = rope_tables_c(&c, &(0..ctx).collect::<Vec<_>>());
         let mut sides = vec![];
+        let mut skew_side: Option<(DevSide, usize)> = None;
         // Q4_GDN_OVL: every card replays its own GDN / PLE layers on its own stream (conv rows for every slot's VMAX rows)
         let gdn_ovl = env_flag("Q4_GDN_OVL", true);
         let rconv_n = if gdn_ovl { slots * VMAX * c.conv_dim() } else { 1 };
@@ -1032,15 +1133,65 @@ impl Model {
             // the grouped prompt MoE pads each expert used to 128 rows: at most the card's experts of one layer
             let pad_e = layers.iter().enumerate().filter(|(i, _)| ldev[*i] == d)
                 .map(|(i, ly)| match &ly.ffn.ex {
-                    Ex::Fp4(_) => resident.as_ref().and_then(|v| v.0.get(i)).map_or(c.n_expert, |x| x.len()),
+                    Ex::Fp4(_) => resident.as_ref().and_then(|v| v.0.get(i)).map_or(tp_ex.as_ref().map_or(c.n_expert, |x| x.len()),
+                        |x| x.len()),
                     Ex::Bf16 { .. } => 0,
                 }).max().unwrap_or(0);
             sides.push(Some(dev_side(&c, rows_max, logit_rows_max, ctx, &rcs, &rsn, ple_card, bmoe_card, pad_e, rconv_n)?));
+            if d == 0 && tpr.is_some() && crate::tp::skew() {
+                // Q4_TP_SKEW: the second half's side (half the rows + one 32-row chunk)
+                let (f0, _) = cus[0].mem_info()?;
+                let r2 = (rows_max / 2 + 32).min(rows_max);
+                skew_side = Some((dev_side(&c, r2, logit_rows_max, ctx, &rcs, &rsn, ple_card, bmoe_card, pad_e, rconv_n)?, r2));
+                let (f1, _) = cus[0].mem_info()?;
+                eprintln!("q4: Q4_TP_SKEW: second half side ({r2} rows): {:.2} GiB, {:.2} GiB free", (f0 - f1) as f64 / 1073741824.0,
+                    f1 as f64 / 1073741824.0);
+            }
+        }
+        if kv_auto {
+            // Q4_KV_PAGES=auto: pages from each card's free memory less Q4_KV_RESERVE_GB (2; the steps' own allocations,
+            // graphs), the smallest over the cards (and over the Q4_TP ranks: every rank's pool takes the same pages)
+            let p = kvplan.as_mut().unwrap();
+            let kvd = c.n_kv * c.head_dim;
+            let reserve = (std::env::var("Q4_KV_RESERVE_GB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(2.0) * 1073741824.0) as usize;
+            let mut pages = p.pages;
+            for d in 0..nd {
+                let na = layers.iter().enumerate().filter(|(i, ly)| ldev[*i] == d && matches!(ly.mix, Mixer::Attn(_))).count();
+                if na == 0 {
+                    continue;
+                }
+                cus[d].bind()?;
+                let (f, _) = cus[d].mem_info()?;
+                pages = pages.min(f.saturating_sub(reserve) / (na * 2 * crate::kvpool::P * kvd * 2));
+            }
+            if let Some((_, n, ..)) = tpr {
+                pages = crate::tp::agree_min(n, pages)?;
+            }
+            ensure!(pages >= p.per_slot.min(2), "Q4_KV_PAGES=auto: room for {pages} pages of {} cells only", crate::kvpool::P);
+            p.pages = pages;
+            p.fixed = pages == slots * p.per_slot;
+            for (i, ly) in layers.iter_mut().enumerate() {
+                if let Mixer::Attn(at) = &mut ly.mix {
+                    cus[ldev[i]].bind()?;
+                    at.kc = DeviceBuffer::zeroed(p.cells() * kvd)?;
+                    at.vc = DeviceBuffer::zeroed(p.cells() * kvd)?;
+                }
+            }
+            eprintln!("q4: Q4_KV_PAGES=auto: {pages} pages of {} cells a layer ({:.0}% of {} slots x {ctx}; {:.1} GiB reserve)",
+                crate::kvpool::P, 100.0 * pages as f64 / (slots * p.per_slot) as f64, slots, reserve as f64 / 1073741824.0);
         }
         for (d, x) in cus.iter().enumerate() {
             x.bind()?;
             let (f, t) = x.mem_info()?;
-            eprintln!("q4: card {d}: {:.2} GiB free of {:.2} after the load", f as f64 / 1073741824.0, t as f64 / 1073741824.0);
+            let rk = crate::tp::RANK.with(|c| c.get()).map_or(String::new(), |r| format!(" (Q4_TP rank {})", r.0));
+            eprintln!("q4: card {d}{rk}: {:.2} GiB free of {:.2} after the load", f as f64 / 1073741824.0, t as f64 / 1073741824.0);
+        }
+        // Q4_MEM_LOG=1: this card thread's allocations from here on are logged (fe_cuda::memlog)
+        if fe_cuda::memlog::after_load() {
+            fe_cuda::memlog::mark();
+            let rk = crate::tp::RANK.with(|c| c.get()).map_or(String::new(), |r| format!(" (Q4_TP rank {})", r.0));
+            eprintln!("q4 mem{rk}: Q4_MEM_LOG=1: allocations after the load follow (fe-cuda mem lines, >= FE_MEM_LOG_MIN bytes){}",
+                skew_side.as_ref().map_or(String::new(), |s| format!("; already in the load: the Q4_TP_SKEW second side ({} rows)", s.1)));
         }
         let kv = match kvplan {
             Some(p) => {
@@ -1112,7 +1263,20 @@ impl Model {
             fe_q4cpu::numa::pin(&pin_cpus)?;
             eprintln!("q4: engine thread pinned to cpus {pin_cpus:?}");
         }
-        let m = Model { cu, c, kn: s0.kn, s: s0.s, w: s0.w, wss: s0.wss, pfk: s0.pfk, pfb: s0.pfb, aux: s0.aux,
+        let tp = match (tpr, tsl) {
+            (Some((_, _, bases, nmax)), Some(sl)) => Some(Box::new(crate::tp::Tp::new(sl, bases, nmax, cu.sm_count()? as usize, rows_max, c.d,
+                logit_rows_max)?)),
+            _ => None,
+        };
+        let skew = match (skew_side, tp.as_ref()) {
+            (Some((side, rows)), Some(t)) => {
+                let w = crate::tp::region_words(t.nmax);
+                Some(Box::new(Skew { side, comb: false, pin: None, rows, ev: fe_cuda::Event::new_no_timing()?,
+                    bases: t.bases.map(|b| if b.0 == 0 { b } else { b.add::<u32>(w) }) }))
+            }
+            _ => None,
+        };
+        let m = Model { tp, cu, c, kn: s0.kn, s: s0.s, w: s0.w, wss: s0.wss, pfk: s0.pfk, pfb: s0.pfb, aux: s0.aux,
             ev_fork: s0.ev_fork, wsp: s0.wsp, rope_cs: s0.rope_cs, rope_sn: s0.rope_sn, devs: sides, cur: 0, ldev, cus, kv,
             embed, layers, n_trunk, mtp_on: mtp.is_some(), mtp_collect: None, dfl: None, idx_cap: None,
             prof: if env_flag("Q4_PROF", false) { Some(Default::default()) } else { None }, mtp,
@@ -1131,10 +1295,53 @@ impl Model {
             pin: None, xpin: None, ypin: None, x_queued: false, lt: None, adapt_ev: None, adapt_pend: None,
             ple_idx: vec![], ple_src: (DevPtr::NULL, DevPtr::NULL), graphs: StepGraphs::new(), gdn_pre: env_flag("Q4_GDN_PRE", true),
             pre: vec![false; slots],
-            gdn_ovl, rs: s0.rs, rev: s0.rev, rconv: s0.rconv, rpend: vec![false; nd], rlay: None };
+            gdn_ovl, rs: s0.rs, rev: s0.rev, rconv: s0.rconv, rpend: vec![false; nd], rlay: None,
+            skew, skew_now: false, skew_req: None };
         let mut m = m;
         m.lms_init()?;
         m.stage_guard()?;
+        Ok(m)
+    }
+
+    /// Q4_TP=n: the exchange memory (mapped pinned host memory, every rank reads it), ranks 1 .. n on worker threads,
+    /// rank 0 here; returns rank 0 once every rank is loaded.
+    fn load_tp(dir: &std::path::Path, slots: usize, ctx: usize, rows_max: usize, logit_rows_max: usize) -> Result<Model> {
+        let n = crate::tp::ranks();
+        let g0: i32 = std::env::var("Q4_GPUS").ok().and_then(|v| v.split(',').next().and_then(|x| x.trim().parse().ok())).unwrap_or(0);
+        let cu = fe_cuda::Context::new(g0)?;
+        cu.bind()?;
+        let nmax = rows_max * Config::load(dir)?.d;
+        // the exchange regions (tp::numa): rank r's on the node of rank r's card (pinned while it is allocated and zeroed);
+        // the thread is put back so the load's thread pools spread over every CPU, and pinned for good after the load
+        let keep = crate::tp::affinity();
+        // Q4_TP_SKEW: a second region a rank after the first (the second half's exchanges)
+        let words = crate::tp::region_words(nmax) * if crate::tp::skew() { 2 } else { 1 };
+        let mut host = vec![];
+        let mut bases = [0u64; 3];
+        let mut nodes = vec![];
+        for r in 0..n {
+            crate::tp::pin(if crate::tp::numa() { r } else { 0 });
+            let mut h = fe_cuda::HostBuffer::<u32>::alloc(words)?;
+            h.as_mut_slice().fill(0);
+            nodes.push(crate::tp::page_node(h.as_ptr()));
+            bases[r] = h.dev().0;
+            host.push(h);
+        }
+        if let Some(k) = keep.as_ref() {
+            crate::tp::set_affinity(k);
+        }
+        eprintln!("q4: Q4_TP={n}: tensor parallel over Q4_GPUS, exchange through {n} x {:.0} MB of mapped pinned host memory (rank \
+            regions on NUMA nodes {nodes:?}{})", (words * 4) as f64 / 1e6, if crate::tp::numa() { "" } else { ", Q4_TP_NUMA=0" });
+        let ws = crate::tp::start_workers(n, bases, nmax, dir, slots, ctx, rows_max, logit_rows_max)?;
+        crate::tp::RANK.with(|c| c.set(Some((0, n, bases, nmax))));
+        let r = Self::load_with(dir, slots, ctx, rows_max, logit_rows_max, Some(false));
+        crate::tp::RANK.with(|c| c.set(None));
+        let mut m = r?;
+        crate::tp::wait_loaded(&ws)?;
+        let tp = m.tp.as_mut().unwrap();
+        tp.workers = ws;
+        tp.host = host;
+        crate::tp::pin(0);
         Ok(m)
     }
 
@@ -1143,7 +1350,7 @@ impl Model {
     /// candidates with q4f_gemv_tc's arithmetic). Q4_LMSCREEN_CAP: candidates a step (8192); Q4_LMSCREEN_FAULT=bound:
     /// the planted fault (bound x 0.01, must turn the exactness checks red).
     fn lms_init(&mut self) -> Result<()> {
-        if !env_flag("Q4_LMSCREEN", true) {
+        if !env_flag("Q4_LMSCREEN", true) || self.tp.is_some() {
             return Ok(());
         }
         let cur = self.cur;
@@ -1327,6 +1534,13 @@ impl Model {
     }
 
     pub fn reset_slot(&mut self, slot: usize) -> Result<()> {
+        if self.tp_lead() {
+            return self.tp_mirror(crate::tp::Cmd::Reset(slot), |m| m.reset_slot_local(slot));
+        }
+        self.reset_slot_local(slot)
+    }
+
+    fn reset_slot_local(&mut self, slot: usize) -> Result<()> {
         self.join_replay()?;
         let c = self.c.clone();
         self.s.sync()?;
@@ -1420,6 +1634,13 @@ impl Model {
     /// Keep the first n rows of the slot's last verify item: replay the GDN conv + recurrence and the PLE conv history
     /// over those rows (from the saved inputs), append the tokens. KV / indexer cells past them are overwritten later.
     pub fn commit(&mut self, slot: usize, n: usize) -> Result<()> {
+        if self.tp_lead() {
+            return self.tp_mirror(crate::tp::Cmd::Commit(slot, n), |m| m.commit_local(slot, n));
+        }
+        self.commit_local(slot, n)
+    }
+
+    fn commit_local(&mut self, slot: usize, n: usize) -> Result<()> {
         let c = self.c.clone();
         ensure!(n >= 1 && n <= self.pending[slot].len(), "commit: {n} of {} pending rows", self.pending[slot].len());
         if std::mem::take(&mut self.pre[slot]) {
@@ -1484,6 +1705,14 @@ impl Model {
     /// As [`commit`] for several slots at once (each slot once): the GDN conv + recurrence replay of every slot in one
     /// launch each per layer (fe-q4f's multi-segment kernels, the same bits as the per-slot launches) and one sync.
     pub fn commit_many(&mut self, keep: &[(usize, usize)]) -> Result<()> {
+        if self.tp_lead() {
+            let k = keep.to_vec();
+            return self.tp_mirror(crate::tp::Cmd::CommitMany(k.clone()), |m| m.commit_many_local(&k));
+        }
+        self.commit_many_local(keep)
+    }
+
+    fn commit_many_local(&mut self, keep: &[(usize, usize)]) -> Result<()> {
         if keep.iter().any(|k| self.pre[k.0]) {
             // pre-committed slots need only the token list; the others replay (batched when two or more are left)
             let (pre, rest): (Vec<(usize, usize)>, Vec<(usize, usize)>) = keep.iter().partition(|k| self.pre[k.0]);
@@ -1491,7 +1720,7 @@ impl Model {
                 ensure!(n == 1 && self.pending[s].len() == 1, "commit: {n} of {} pending rows (1-row item)", self.pending[s].len());
             }
             if !rest.is_empty() {
-                self.commit_many(&rest)?;
+                self.commit_many_local(&rest)?;
             }
             for (s, n) in pre {
                 self.pre[s] = false;
@@ -1511,7 +1740,7 @@ impl Model {
             && keep.iter().all(|&(s, n)| s * VMAX + n <= self.rows_max.min(1023));
         if !ok {
             for &(s, n) in keep {
-                self.commit(s, n)?;
+                self.commit_local(s, n)?;
             }
             return Ok(());
         }
@@ -1872,10 +2101,211 @@ impl Model {
         self.kn.fast.is_some() && self.idx_cap.is_none() && env_flag("Q4_QATTN", true)
     }
 
+    /// Q4_TP rank 0 with its workers.
+    pub(crate) fn tp_lead(&self) -> bool {
+        self.tp.as_ref().is_some_and(|t| !t.workers.is_empty())
+    }
+
+    /// Q4_TP rank 0: a state change on every rank (the workers first, then here; every answer is read).
+    fn tp_mirror(&mut self, c: crate::tp::Cmd, f: impl FnOnce(&mut Model) -> Result<()>) -> Result<()> {
+        let mut c = Some(c);
+        self.tp.as_ref().unwrap().send(|| match c.as_ref().unwrap() {
+            crate::tp::Cmd::Commit(s, n) => crate::tp::Cmd::Commit(*s, *n),
+            crate::tp::Cmd::CommitMany(v) => crate::tp::Cmd::CommitMany(v.clone()),
+            crate::tp::Cmd::Reset(s) => crate::tp::Cmd::Reset(*s),
+            _ => crate::tp::Cmd::Stop,
+        })?;
+        c.take();
+        let r = f(self);
+        let o = self.tp.as_ref().unwrap().collect();
+        r?;
+        o.map(|_| ())
+    }
+
+    /// Q4_TP: y = the sum over the ranks of x (rows x d, rank order), exchange j of the step (2 l: the mixer of layer
+    /// l, 2 l + 1: its MoE; parity slots j % 2).
+    unsafe fn tp_ar(&self, y: DevPtr, x: DevPtr, rows: usize, j: usize) -> Result<()> {
+        let tp = self.tp.as_ref().unwrap();
+        let q = self.kn.fast.as_ref().ok_or_else(|| anyhow::anyhow!("Q4_TP needs the q4f kernels"))?;
+        let n = rows * self.c.d;
+        ensure!(n <= tp.nmax && n % 2 == 0 && j + 1 < 128, "Q4_TP exchange: {rows} rows, exchange {j}");
+        self.tp_mark(if j % 2 == 0 { "mixer" } else { "moe" })?;
+        let (p, me) = (j % 2, tp.sl.rank);
+        let rd = |r: usize| if r < tp.sl.n && r != me { tp.slot(r, p) } else { DevPtr::NULL };
+        let rf = |r: usize| if r < tp.sl.n && r != me { tp.fslot(r, p) } else { DevPtr::NULL };
+        if tp.prof == 3 && self.kn.pf.get() && !self.graphs.capturing {
+            // Q4_TP_PROF=3: a barrier first (4 floats, its own words and tags): the wait for the slowest rank
+            let rb = |r: usize| if r < tp.sl.n && r != me { tp.bslot(r, p) } else { DevPtr::NULL };
+            let b = tp.bar.ptr();
+            self.s.launch(&q.tp_ar, 1, 256, 0, (b, b, 4u32, tp.bslot(me, p), DevPtr::NULL, rb(0), rb(1), rb(2), me as u32,
+                tp.sl.n as u32, tp.tag.ptr(), (128 + j + 1) as u32))?;
+            self.tp_mark(if j % 2 == 0 { "skew_mix" } else { "skew_moe" })?;
+        }
+        if rows >= crate::tp::bulk_rows() && n % 4 == 0 && crate::tp::rs() {
+            // prompt rows, Q4_TP_RS: reduce-scatter + all-gather (the same sums in the same order; two blocks an SM at most,
+            // so every block is resident and has stored its chunks before any block waits)
+            let bm = if self.skew_now { tp.sms } else { 2 * tp.sms };
+            self.s.launch(&q.tp_rs, n.div_ceil(4096).min(crate::tp::ar_blocks()).min(bm) as u32, 256, 0, (y, x, n as u32,
+                tp.slot(me, p), tp.fslot(me, p), rd(0), rd(1), rd(2), rf(0), rf(1), rf(2), me as u32, tp.sl.n as u32, tp.tag.ptr(),
+                (j + 1) as u32))?;
+        } else if rows >= crate::tp::bulk_rows() && n % 4 == 0 {
+            // prompt rows: the bulk exchange (plain data + a flag a chunk; the same sums in the same order)
+            let bm = if self.skew_now { tp.sms } else { usize::MAX };
+            self.s.launch(&q.tp_bulk, n.div_ceil(4096).min(crate::tp::ar_blocks()).min(bm) as u32, 256, 0, (y, x, n as u32, tp.slot(me, p),
+                tp.fslot(me, p), rd(0), rd(1), rd(2), rf(0), rf(1), rf(2), me as u32, tp.sl.n as u32, tp.tag.ptr(), (j + 1) as u32))?;
+        } else {
+            self.s.launch(&q.tp_ar, n.div_ceil(512).min(crate::tp::ar_blocks()) as u32, 256, 0, (y, x, n as u32, tp.slot(me, p),
+                DevPtr::NULL, rd(0), rd(1), rd(2), me as u32, tp.sl.n as u32, tp.tag.ptr(), (j + 1) as u32))?;
+        }
+        self.tp_mark(if j % 2 == 0 { "ar_mix" } else { "ar_moe" })?;
+        if crate::tp::debug() && self.graphs.capturing {
+            eprintln!("q4 tp: rank {me} epoch {} exchange {j} ({rows} rows) captured", tp.epoch);
+        } else if crate::tp::debug() {
+            // Q4_TP_DEBUG=1: each exchange waited for (eager steps), with its tag
+            eprintln!("q4 tp: rank {me} epoch {} exchange {j} ({rows} rows) launched", tp.epoch);
+            self.s.sync()?;
+            eprintln!("q4 tp: rank {me} epoch {} exchange {j} done", tp.epoch);
+        }
+        Ok(())
+    }
+
+    /// Q4_TP_PROF (prompt steps at 1, every step at 2): an event at this point of the step; the card time since the
+    /// previous mark counts as `label`.
+    fn tp_mark(&self, label: &'static str) -> Result<()> {
+        if self.skew_now {
+            // two streams: no single sequence of parts
+            return Ok(());
+        }
+        if let Some(tp) = self.tp.as_ref().filter(|t| (t.prof == 2 || (t.prof & 1 == 1 && self.kn.pf.get())) && !self.graphs.capturing) {
+            let mut m = tp.marks.borrow_mut();
+            if m.len() < tp.evs.len() {
+                self.s.record(&tp.evs[m.len()])?;
+                m.push(label);
+            }
+        }
+        Ok(())
+    }
+
+    /// Q4_TP_PROF (after the step's sync): the card time between marks, by label, into tp.parts.
+    fn tp_prof_sum(&mut self) -> Result<()> {
+        let Some(tp) = self.tp.as_mut().filter(|t| t.prof >= 1) else { return Ok(()) };
+        let m = tp.marks.borrow().clone();
+        let mut parts = vec![];
+        for i in 1..m.len() {
+            parts.push((m[i], tp.evs[i].elapsed_since(&tp.evs[i - 1])? as f64));
+        }
+        tp.parts = parts;
+        Ok(())
+    }
+
+    /// Q4_TP: this rank head slice of the step's nl logit rows (in w.logits, [nl][nv]) to tp.out_*: with ids_only the
+    /// argmax (global id) and its value per row and the copy_rows rows, else every row.
+    fn tp_head_out(&mut self, nl: usize) -> Result<()> {
+        let copy = std::mem::take(&mut self.copy_rows);
+        let tp = self.tp.as_mut().unwrap();
+        let (v0, nv) = (tp.sl.v0, tp.sl.v1 - tp.sl.v0);
+        tp.out_ids.clear();
+        tp.out_vals.clear();
+        tp.out_logits.clear();
+        if nl == 0 {
+            return Ok(());
+        }
+        let lgp = self.w.logits.ptr();
+        if self.ids_only {
+            let q = self.kn.fast.as_ref().unwrap();
+            unsafe {
+                if self.w.amax2 {
+                    q.argmax(&self.s, self.w.amax.ptr(), lgp, nv, nv, nl, fe_q4f::Q4f::argmax_parts(nl, nv), self.w.apv.ptr(), self.w.api.ptr())?;
+                } else {
+                    self.s.launch(&self.kn.argmax, nl as u32, 1024, 0, (self.w.amax.ptr(), lgp, nv as u32))?;
+                }
+                self.s.launch(&q.tp_take, 1, 32, 0, (tp.vals.ptr(), lgp, nv as u32, self.w.amax.ptr(), nl as u32))?;
+            }
+            self.s.sync()?;
+            tp.out_ids.resize(nl, 0);
+            tp.out_vals.resize(nl, 0.0);
+            fe_cuda::memcpy_dtoh(&mut tp.out_ids, self.w.amax.ptr())?;
+            fe_cuda::memcpy_dtoh(&mut tp.out_vals, tp.vals.ptr())?;
+            for i in tp.out_ids.iter_mut() {
+                *i += v0 as u32;
+            }
+            tp.out_logits.resize(copy.len() * nv, 0.0);
+            for (j, &i) in copy.iter().enumerate() {
+                fe_cuda::memcpy_dtoh(&mut tp.out_logits[j * nv..(j + 1) * nv], lgp.add::<f32>(i * nv))?;
+            }
+        } else {
+            self.s.sync()?;
+            tp.out_logits.resize(nl * nv, 0.0);
+            fe_cuda::memcpy_dtoh(&mut tp.out_logits, lgp)?;
+        }
+        Ok(())
+    }
+
+    /// Q4_TP worker: one forward as rank 0 asked, its head slice back.
+    pub(crate) fn tp_worker_forward(&mut self, items: &[(usize, Vec<u32>, bool)], logit_rows: &[usize], ids_only: bool,
+        copy: Vec<usize>, pf: bool, skew: bool) -> Result<crate::tp::Out> {
+        let t0 = std::time::Instant::now();
+        self.skew_req = Some(skew);
+        let v: Vec<(usize, &[u32], bool)> = items.iter().map(|(s, t, ro)| (*s, t.as_slice(), *ro)).collect();
+        self.ids_only = ids_only;
+        self.copy_rows = copy;
+        // the kind of rank 0's step (forward_pf: prompt kind)
+        self.kn.pf.set(pf);
+        let r = self.forward_v(&v, logit_rows);
+        self.kn.pf.set(false);
+        self.ids_only = false;
+        self.copy_rows.clear();
+        r?;
+        let tp = self.tp.as_mut().unwrap();
+        Ok(crate::tp::Out { ids: std::mem::take(&mut tp.out_ids), vals: std::mem::take(&mut tp.out_vals),
+            logits: std::mem::take(&mut tp.out_logits), v0: tp.sl.v0, nv: tp.sl.v1 - tp.sl.v0,
+            ms: t0.elapsed().as_secs_f64() * 1e3, parts: std::mem::take(&mut tp.parts), ..Default::default() })
+    }
+
+    /// Q4_TP rank 0: the step's output from every rank head slice (rank order): ids_only, per row the largest value
+    /// (the lowest id among equal values: the first rank, then the slice argmax's own rule) to last_ids, the copied
+    /// rows to last_logits; else the full logit rows (returned).
+    fn tp_merge(&mut self, outs: Vec<crate::tp::Out>, nl: usize) -> Result<Vec<f32>> {
+        let tp = self.tp.as_mut().unwrap();
+        let mine = crate::tp::Out { ids: std::mem::take(&mut tp.out_ids), vals: std::mem::take(&mut tp.out_vals),
+            logits: std::mem::take(&mut tp.out_logits), v0: tp.sl.v0, nv: tp.sl.v1 - tp.sl.v0, ..Default::default() };
+        let all: Vec<crate::tp::Out> = std::iter::once(mine).chain(outs).collect();
+        let vocab = self.c.vocab;
+        ensure!(all.iter().map(|o| o.nv).sum::<usize>() == vocab, "Q4_TP: the vocabulary slices do not cover {vocab}");
+        if nl == 0 {
+            return Ok(vec![]);
+        }
+        let rows_of = |o: &crate::tp::Out| if o.nv == 0 { 0 } else { o.logits.len() / o.nv };
+        let nr = rows_of(&all[0]);
+        ensure!(all.iter().all(|o| rows_of(o) == nr), "Q4_TP: ranks returned different logit rows");
+        let mut lg = vec![0f32; nr * vocab];
+        for o in &all {
+            for r in 0..nr {
+                lg[r * vocab + o.v0..r * vocab + o.v0 + o.nv].copy_from_slice(&o.logits[r * o.nv..(r + 1) * o.nv]);
+            }
+        }
+        if self.ids_only {
+            ensure!(all.iter().all(|o| o.ids.len() == nl && o.vals.len() == nl), "Q4_TP: ranks returned different argmax rows");
+            self.last_ids.resize(nl, 0);
+            for i in 0..nl {
+                let mut b = 0;
+                for (k, o) in all.iter().enumerate().skip(1) {
+                    if o.vals[i] > all[b].vals[i] {
+                        b = k;
+                    }
+                }
+                self.last_ids[i] = all[b].ids[i];
+            }
+            self.last_logits = lg;
+            return Ok(vec![]);
+        }
+        Ok(lg)
+    }
+
     /// Fuse the block's out projection with the hc combine (fe-q4f's GEMV epilogue): decode kind with the fast
     /// kernels and no taps of the block output.
     fn fuse_out(&self) -> bool {
-        self.kn.fast.is_some() && !self.kn.pf.get()
+        self.kn.fast.is_some() && !self.kn.pf.get() && self.tp.is_none()
             && !(self.taps.on && (self.taps.only.is_empty() || self.taps.only.iter().any(|n| n.ends_with(".out"))))
     }
 
@@ -2179,7 +2609,7 @@ impl Model {
             if gdn_chunked && !sg.ro {
                 // prompt kind: fe-q4f's chunked delta rule (chunks of 32 rows from the segment's first row; bit-invariant
                 // under prompt cuts at multiples of 32 positions)
-                kn.fast.as_ref().unwrap().gdn_prompt(s, w.o.ptr().add::<f32>(sg.r0 * vd), w.conv.ptr().add::<f32>(sg.r0 * cd),
+                kn.fast.as_ref().unwrap().gdn_prompt_k(s, c.gk, w.o.ptr().add::<f32>(sg.r0 * vd), w.conv.ptr().add::<f32>(sg.r0 * cd),
                     gp.add::<f32>(cd + vd), ldp, gd.a.ptr(), gd.dt.ptr(), gd.ssm.ptr().add::<f32>(sg.slot * sn), sg.n)?;
             } else {
                 s.launch(&kn.gdn_rec, c.gv as u32, 512, 0, (w.o.ptr().add::<f32>(sg.r0 * vd), w.conv.ptr().add::<f32>(sg.r0 * cd),
@@ -2474,6 +2904,7 @@ impl Model {
         let off_on = !ex.h_emap.is_empty();
         let (s, w) = (&self.s, &self.w);
         if let (true, Some(wp)) = (self.kn.pf.get(), self.wsp.as_ref()) {
+            ensure!(self.tp.is_none(), "Q4_TP: the prompt MoE is the grouped one (not Q4_PF_MOE=q4f)");
             ensure!(!off_on, "Q4_RESIDENT: the q4f prompt MoE (Q4_PF_MOE=q4f) does not take CPU experts");
             // prompt kind, Q4_PF_MOE=q4f: fe-q4f's sorted NVFP4 tensor-core MoE (device routing, no host sync);
             // a row's bits do not depend on the other rows
@@ -2483,6 +2914,35 @@ impl Model {
                     c.hc, n, c.hc)?;
                 q.moe_prompt(s, wp, &mw, w.mixed.ptr().add::<f32>(r0 * c.d), c.d, w.res.ptr().byte_add(r0 * hd * self.kn.res_es()), n,
                     None, None)?;
+            }
+            let p = self.w.res.ptr();
+            self.tap("after_mlp", l as i32, p, rows, hd)?;
+            return Ok(true);
+        }
+        if let Some(tp) = self.tp.as_ref() {
+            // Q4_TP: this rank routed experts (the rest are mapped out) into tp.part, the all-reduce, then the combine
+            // (shared expert, gate, stream update) from the summed routed output
+            ensure!(!self.kn.pf.get(), "Q4_TP: decode kind only");
+            q.tp_partial.set(true);
+            let mut r = Ok(());
+            for (b, r0) in (0..rows).step_by(fe_q4f::MAXROWS).enumerate() {
+                let n = (rows - r0).min(fe_q4f::MAXROWS);
+                r = q.moe_off(s, &self.wss[b], &mw, w.mixed.ptr().add::<f32>(r0 * c.d), c.d, w.res.ptr().byte_add(r0 * hd * self.kn.res_es()),
+                    n, Some(tp.part.ptr().add::<f32>(r0 * c.d)), None, None);
+                if r.is_err() {
+                    break;
+                }
+            }
+            q.tp_partial.set(false);
+            r?;
+            let (red, part) = (tp.red.ptr(), tp.part.ptr());
+            self.tp_ar(red, part, rows, 2 * l + 1)?;
+            for (b, r0) in (0..rows).step_by(fe_q4f::MAXROWS).enumerate() {
+                let n = (rows - r0).min(fe_q4f::MAXROWS);
+                let ws = &self.wss[b];
+                self.s.launch(&q.tp_fin, ((c.d / 256) as u32, n as u32), 256, 0, (w.res.ptr().byte_add(r0 * hd * self.kn.res_es()),
+                    red.add::<f32>(r0 * c.d), ws.sh.ptr(), ws.lg.ptr(), fe_q4f::LG_LD as u32, ws.lo.ptr().add::<f32>(fe_q4f::LOWRANK),
+                    fe_q4f::LO_LD as u32, DevPtr::NULL, q.res_fl()))?;
             }
             let p = self.w.res.ptr();
             self.tap("after_mlp", l as i32, p, rows, hd)?;
@@ -2542,10 +3002,12 @@ impl Model {
         let t0 = std::time::Instant::now();
         // Q4_RESIDENT: card items by slot; the CPU items (id 1024 + expert in ids_c) go to rows nd.. of pb.y
         let cpu_on = !ex.h_emap.is_empty();
+        // Q4_TP: the experts of the other ranks (1024 + e in the map) are theirs: skipped here, no CPU items
+        let tp = self.tp.is_some();
         let (ids_m, ids_c): (Vec<i32>, Vec<i32>) = if cpu_on {
             ids.iter().map(|&e| {
                 let m = if e < 0 { -1 } else { ex.h_emap[e as usize] };
-                if m >= 1024 { (-1, m) } else { (m, -1) }
+                if m >= 1024 { (-1, if tp { -1 } else { m }) } else { (m, -1) }
             }).unzip()
         } else {
             (vec![], vec![])
@@ -2930,8 +3392,14 @@ impl Model {
 
     /// Router + shared expert + NVFP4 routed experts (slow exact kernels); result in w.out.
     unsafe fn ffn(&mut self, l: usize, rows: usize) -> Result<()> {
+        self.ffn_pre(l, rows)?;
+        self.ffn_post(l, rows)
+    }
+
+    /// The device part of a layer's FFN, queued without waiting: router logits (prompt rows: the routing on the
+    /// device too) and the shared expert. [`ffn_post`] then waits for the routing on the host.
+    unsafe fn ffn_pre(&mut self, l: usize, rows: usize) -> Result<()> {
         let c = self.c.clone();
-        let il = l as i32;
         {
             let (kn, s, w) = (&self.kn, &self.s, &self.w);
             let f = &self.layers[l].ffn;
@@ -2946,10 +3414,18 @@ impl Model {
             s.launch(&kn.swiglu_ld, (g256(c.ff_sh), rows as u32), 256, 0, (w.sact.ptr(), w.sgu.ptr(), c.ff_sh as u32, kn.hcbf))?;
             kn.lin(s, &f.sh_down, w.sact.ptr(), w.sh.ptr(), rows, 1.0, false)?;
         }
+        Ok(())
+    }
+
+    /// The rest of a layer's FFN after [`ffn_pre`]: the host waits for the routing (stream sync), groups the rows by
+    /// expert, runs the routed experts (Q4_TP: and their exchange), adds the shared expert.
+    unsafe fn ffn_post(&mut self, l: usize, rows: usize) -> Result<()> {
+        let c = self.c.clone();
+        let il = l as i32;
         let ht = env_flag("Q4_HOST_T", false);
         // Recipe B prompt rows: the CPU pool's x (the MoE input) downloads on its own stream while the host routes
         self.x_queued = false;
-        let cpu_x = self.kn.pf.get() && matches!(&self.layers[l].ffn.ex, Ex::Fp4(ex) if !ex.h_emap.is_empty())
+        let cpu_x = self.kn.pf.get() && self.tp.is_none() && matches!(&self.layers[l].ffn.ex, Ex::Fp4(ex) if !ex.h_emap.is_empty())
             && !self.stage.as_ref().is_some_and(|sg| rows >= sg.min_rows && !sg.split_on());
         if cpu_x && env_flag("Q4_ASYNC_X", true) {
             if self.xpin.as_ref().is_none_or(|x| x.0.len() < rows * c.d) {
@@ -3028,6 +3504,7 @@ impl Model {
         }
         let grouped = self.kn.pf.get() && self.pfk.is_some()
             && match &self.layers[l].ffn.ex { Ex::Fp4(ex) => ex.pf.is_some(), Ex::Bf16 { .. } => true };
+        ensure!(grouped || self.tp.is_none(), "Q4_TP: prompt rows need the grouped MoE (Q4_PF_MOE)");
         if !grouped {
             self.item_bufs(rows)?;
         }
@@ -3036,6 +3513,11 @@ impl Model {
                 self.moe_pf(l, rows, &ids, &wts)?;
             } else {
                 self.bmoe_pf(l, rows, &ids, &wts)?;
+            }
+            if self.tp.is_some() {
+                // Q4_TP: this rank's routed experts summed with every rank's (in place), then shared expert + gate
+                let m = self.w.moe.ptr();
+                self.tp_ar(m, m, rows, 2 * l + 1)?;
             }
             let (kn, s, w) = (&self.kn, &self.s, &self.w);
             let n = rows * c.d;
@@ -3095,6 +3577,8 @@ impl Model {
     /// Q4_PF_GEMM=0: prompt rows use the decode kernels too.
     pub fn forward_pf(&mut self, items: &[(usize, &[u32])], logit_rows: &[usize]) -> Result<Vec<f32>> {
         let v: Vec<(usize, &[u32], bool)> = items.iter().map(|&(s, t)| (s, t, false)).collect();
+        // Q4_TP: the prompt kind too (sliced GEMMs, chunked GDN over the rank's heads, the grouped MoE over its experts,
+        // the same exchanges as decode)
         self.kn.pf.set(env_flag("Q4_PF_GEMM", true));
         for &(slot, t) in items {
             let p0 = self.tokens[slot].len();
@@ -3153,13 +3637,62 @@ impl Model {
         self.lms_now = self.lms.is_some() && self.ids_only && self.copy_rows.is_empty() && !logit_rows.is_empty()
             && logit_rows.len() <= fe_q4f::LMS_ROWS && !self.kn.pf.get();
         let gk = self.graph_key(&tsegs, logit_rows);
-        let r = unsafe { self.forward_trunk(&tsegs, &toks, rows, logit_rows, gk) };
+        // Q4_TP_SKEW: a prompt piece of one slot, no taps / dumps / graphs (rank 0 decides; the workers do as told)
+        self.skew_now = match self.skew_req.take() {
+            Some(s) => s,
+            None => self.skew.is_some() && self.kn.pf.get() && tsegs.len() == 1 && !tsegs[0].ro && rows >= 512
+                && rows - (rows / 2) / 32 * 32 <= self.skew.as_ref().unwrap().rows && !self.taps.on && self.idx_cap.is_none()
+                && gk.is_none() && self.mtp.is_none() && self.ldev.iter().all(|&d| d == self.ldev[0]),
+        };
+        ensure!(!self.skew_now || self.skew.is_some(), "Q4_TP_SKEW: rank 0 runs a skewed step, this rank has no second side");
+        let lead = self.tp_lead();
+        if lead {
+            // Q4_TP: the worker ranks run the same step (they check the items as above themselves)
+            let it: Vec<(usize, Vec<u32>, bool)> = items.iter().map(|&(s, t, ro)| (s, t.to_vec(), ro)).collect();
+            let (lr, ids_only, copy) = (logit_rows.to_vec(), self.ids_only, self.copy_rows.clone());
+            let (pf, skew) = (self.kn.pf.get(), self.skew_now);
+            self.tp.as_ref().unwrap().send(|| crate::tp::Cmd::Forward { items: it.clone(), logit_rows: lr.clone(), ids_only,
+                copy: copy.clone(), pf, skew })?;
+        }
+        let t_own = std::time::Instant::now();
+        let r = unsafe { if self.skew_now { self.forward_trunk_skew(&tsegs, &toks, rows, logit_rows) } else {
+            self.forward_trunk(&tsegs, &toks, rows, logit_rows, gk) } };
+        self.skew_now = false;
+        let own_ms = t_own.elapsed().as_secs_f64() * 1e3;
         self.lms_now = false;
         if r.is_err() && self.graphs.capturing {
             // a failed span capture: end it (the partial graph is dropped) so the stream works again
             self.graphs.capturing = false;
             let _ = self.s.end_capture();
         }
+        let r = if lead {
+            // every worker answers (also when this rank failed: their exchange kernels give up after a while)
+            let t_w = std::time::Instant::now();
+            let o = self.tp.as_ref().unwrap().collect();
+            if let (Ok(o), true) = (&o, self.tp.as_ref().unwrap().prof > 0) {
+                let wait_ms = t_w.elapsed().as_secs_f64() * 1e3;
+                let tp = self.tp.as_ref().unwrap();
+                let f = |p: &[(&'static str, f64)]| {
+                    let mut acc: Vec<(&'static str, f64)> = vec![];
+                    for &(k, v) in p {
+                        match acc.iter_mut().find(|x| x.0 == k) { Some(x) => x.1 += v, None => acc.push((k, v)) }
+                    }
+                    acc.iter().map(|(k, v)| format!("{k} {v:.2}")).collect::<Vec<_>>().join(" ")
+                };
+                let mut s = format!("q4 tp prof: {} {rows} rows: own {own_ms:.2} + wait {wait_ms:.2} ms | r0 [{}]",
+                    if self.kn.pf.get() { "prompt" } else { "decode" }, f(&tp.parts));
+                for (i, x) in o.iter().enumerate() {
+                    s += &format!(" | r{} {:.2} ms [{}]", i + 1, x.ms, f(&x.parts));
+                }
+                eprintln!("{s}");
+            }
+            match (r, o) {
+                (Ok(_), Ok(o)) => self.tp_merge(o, logit_rows.len()),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        } else {
+            r
+        };
         let lg = r?;
         let t = std::time::Instant::now();
         unsafe {
@@ -3191,6 +3724,7 @@ impl Model {
     /// logit rows and the output mode.
     fn graph_key(&self, segs: &[Seg], logit_rows: &[usize]) -> Option<u64> {
         if !self.graphs.on || self.kn.pf.get() || self.kn.fast.is_none() || self.taps.on || self.prof.is_some()
+            || self.tp.as_ref().is_some_and(|t| t.prof == 2)
             || self.idx_cap.is_some() || !env_flag("Q4_QSA_DEV", true) || self.cpu.is_some() || mem_trace()
             || !self.layers[..self.n_trunk].iter().all(|l| matches!(l.ffn.ex, Ex::Fp4(_))) {
             return None;
@@ -3208,6 +3742,16 @@ impl Model {
     /// Open span `span` of a step with key `gk`: replay its graph (launched now), capture it (second sighting), or run
     /// it eager (no key, or first sighting).
     unsafe fn span_open(&mut self, gk: Option<u64>, span: usize) -> Result<Span> {
+        let m = self.span_open_inner(gk, span);
+        if crate::tp::debug() {
+            if let (Some(tp), Ok(m)) = (self.tp.as_ref(), m.as_ref()) {
+                eprintln!("q4 tp: rank {} epoch {} span {span} {m:?}", tp.sl.rank, tp.epoch);
+            }
+        }
+        m
+    }
+
+    unsafe fn span_open_inner(&mut self, gk: Option<u64>, span: usize) -> Result<Span> {
         let Some(g) = gk else { return Ok(Span::Eager) };
         let key = g ^ (span as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         self.graphs.tick += 1;
@@ -3258,7 +3802,235 @@ impl Model {
         let tick = self.graphs.tick;
         self.graphs.map.insert(key, (g, tick));
         self.graphs.captures += 1;
+        memt_first(2, 8, &format!("after graph capture {} (span {span})", self.graphs.captures));
         Ok(())
+    }
+
+    /// Q4_TP_SKEW: swap the second half's side with the active one (stream, workspace, kernels, pending combine, upload
+    /// arena, exchange regions). The kind and the GEMV form stay with the step.
+    fn skew_swap(&mut self) {
+        let mut o = self.skew.take().expect("skew side");
+        let pf = self.kn.pf.get();
+        let tcm = self.kn.fast.as_ref().map(|q| q.tc_min_n);
+        let d = &mut o.side;
+        std::mem::swap(&mut self.kn, &mut d.kn);
+        std::mem::swap(&mut self.s, &mut d.s);
+        std::mem::swap(&mut self.w, &mut d.w);
+        std::mem::swap(&mut self.wss, &mut d.wss);
+        std::mem::swap(&mut self.pfk, &mut d.pfk);
+        std::mem::swap(&mut self.pfb, &mut d.pfb);
+        std::mem::swap(&mut self.aux, &mut d.aux);
+        std::mem::swap(&mut self.ev_fork, &mut d.ev_fork);
+        std::mem::swap(&mut self.wsp, &mut d.wsp);
+        std::mem::swap(&mut self.rs, &mut d.rs);
+        std::mem::swap(&mut self.rev, &mut d.rev);
+        std::mem::swap(&mut self.rconv, &mut d.rconv);
+        self.kn.pf.set(pf);
+        if let (Some(a), Some(t)) = (self.kn.fast.as_mut(), tcm) {
+            a.tc_min_n = t;
+        }
+        let cb = self.comb_pending.get();
+        self.comb_pending.set(o.comb);
+        o.comb = cb;
+        std::mem::swap(&mut self.pin, &mut o.pin);
+        if let Some(tp) = self.tp.as_mut() {
+            std::mem::swap(&mut tp.bases, &mut o.bases);
+        }
+        self.skew = Some(o);
+    }
+
+    /// Q4_TP_SKEW: one layer of a prompt half (eager, no taps): the forward_trunk layer body from the first mix on.
+    /// rec: record the skew event after the mixer (its states, K / V and conv rows are then written for the other half).
+    unsafe fn layer_pf(&mut self, l: usize, segs: &[Seg], rows: usize, row_off: usize, rec: bool) -> Result<()> {
+        if self.layer_pf_pre(l, segs, rows, row_off, rec)? {
+            self.layer_pf_post(l, rows)?;
+        }
+        Ok(())
+    }
+
+    /// Q4_TP_SKEW: a layer up to the FFN's device part (mixer, its exchange, router, shared expert), nothing waited for
+    /// on the host; true: [`layer_pf_post`] is still to run.
+    unsafe fn layer_pf_pre(&mut self, l: usize, segs: &[Seg], rows: usize, row_off: usize, rec: bool) -> Result<bool> {
+        let c = self.c.clone();
+        let il = l as i32;
+        self.hc_mix(Some(l), false, rows, il)?;
+        if let Some(k) = self.dfl.as_ref().and_then(|d| d.tap_slot(l)) {
+            ensure!(self.cur == self.last_dev(), "Q4_TP_SKEW: the drafter taps on another card");
+            let d = self.dfl.as_ref().unwrap();
+            self.kn.copy2d(&self.s, d.cap.ptr().add::<f32>(row_off * d.cap_ld() + k * c.d), d.cap_ld(), self.w.mixed.ptr(), c.d,
+                rows, c.d)?;
+        }
+        let fused = if matches!(self.layers[l].mix, Mixer::None) {
+            false
+        } else if c.is_attn(l) {
+            self.attn_part(l, segs, rows, 1)?;
+            self.attn_part(l, segs, rows, 2)?;
+            self.attn_part(l, segs, rows, 4)?
+        } else {
+            self.gdn(l, segs, rows)?
+        };
+        if rec {
+            self.s.record(&self.skew.as_ref().unwrap().ev)?;
+        }
+        if self.tp.is_some() {
+            let x = if matches!(self.layers[l].mix, Mixer::None) { self.tp.as_ref().unwrap().zero.ptr() } else { self.w.out.ptr() };
+            let y = self.w.out.ptr();
+            self.tp_ar(y, x, rows, 2 * l)?;
+        }
+        if fused {
+        } else if self.kn.pf.get() && !self.taps.on && env_flag("Q4_HC_FUSE", true) {
+            self.comb_pending.set(true);
+        } else {
+            self.hc_combine(rows, "after_attn", il)?;
+        }
+        self.hc_mix(Some(l), true, rows, il)?;
+        if self.ffn_fast(l, rows)? {
+            return Ok(false);
+        }
+        self.ffn_pre(l, rows)?;
+        Ok(true)
+    }
+
+    /// Q4_TP_SKEW: the rest of a layer after [`layer_pf_pre`] (on the same side): the MoE half and the combine.
+    unsafe fn layer_pf_post(&mut self, l: usize, rows: usize) -> Result<()> {
+        let il = l as i32;
+        self.ffn_post(l, rows)?;
+        let next_ple = l + 1 < self.n_trunk && (self.layers[l + 1].ple.is_some() || self.ldev[l + 1] != self.ldev[l]);
+        if self.kn.pf.get() && !self.taps.on && !next_ple && env_flag("Q4_HC_FUSE", true) {
+            self.comb_pending.set(true);
+        } else {
+            self.hc_combine(rows, "after_mlp", il)?;
+        }
+        Ok(())
+    }
+
+    /// Q4_TP_SKEW: the trunk of a prompt piece of one slot as two halves cut on the 32-row grid (rows 0 .. na on the
+    /// active side, na .. on the second side), the second one layer behind: layer l of the second half waits for the
+    /// first half's layer l mixer (its states), then runs on its own stream while the first half goes on to layer l + 1.
+    unsafe fn forward_trunk_skew(&mut self, segs: &[Seg], toks: &[u32], rows: usize, logit_rows: &[usize]) -> Result<Vec<f32>> {
+        let c = self.c.clone();
+        let g = segs[0];
+        let na = (rows / 2) / 32 * 32;
+        let nb = rows - na;
+        ensure!(segs.len() == 1 && na >= 32 && nb >= 1 && nb <= self.skew.as_ref().unwrap().rows, "Q4_TP_SKEW: {rows} rows");
+        let sa = [Seg { r0: 0, n: na, ..g }];
+        let sb = [Seg { r0: 0, n: nb, pos0: g.pos0 + na, ..g }];
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| eprintln!("q4: Q4_TP_SKEW: first skewed piece ({na} + {nb} rows)"));
+        self.to_dev(self.ldev[0])?;
+        self.s.sync()?;
+        if let Some(tp) = self.tp.as_mut() {
+            tp.next_step()?;
+            tp.marks.borrow_mut().clear();
+            tp.parts.clear();
+        }
+        // the whole piece's token rows and streams on the first side, the second half's streams copied to its side
+        let (et, ei) = self.embed.src(toks, self.w.ids_tok.ptr())?;
+        self.s.launch(&self.kn.embed, rows as u32, 256, 0, (self.w.emb.ptr(), et, ei, c.d as u32))?;
+        let n = rows * c.d;
+        self.s.launch(&self.kn.hc_init, g256(n), 256, 0, (self.w.res.ptr(), self.w.emb.ptr(), c.d as u32, c.hc as u32, n as u32,
+            self.kn.rb))?;
+        let rb = c.hc_dim() * self.kn.res_es();
+        {
+            let sk = self.skew.as_ref().unwrap();
+            self.s.memcpy_dtod(sk.side.w.res.ptr(), self.w.res.ptr().byte_add(na * rb), nb * rb)?;
+            self.s.record(&sk.ev)?;
+        }
+        self.skew_swap();
+        self.s.wait(&self.skew.as_ref().unwrap().ev)?;
+        self.skew_swap();
+        let nh = c.ple_heads();
+        // Q4_TP_SKEW_ISSUE: pre (default) queues both halves' layer l up to the routing before the host waits for either
+        // (the first half's mixer exchange then runs beside the second half's mixer, the second's beside the first
+        // half's MoE); layer: each half's whole layer in turn (the host waits for the first half's routing before it
+        // queues anything of the second's layer l). Same bits.
+        let pre = std::env::var("Q4_TP_SKEW_ISSUE").map_or(true, |v| v != "layer");
+        for l in 0..self.n_trunk {
+            let ple = self.layers[l].ple.is_some();
+            if ple {
+                // the PLE rows of the whole piece (one gather / upload), the first half's rows first
+                self.ple_upload(l, segs, toks, rows)?;
+                self.ple_dev(l, &sa, na)?;
+            }
+            if pre {
+                let pa = self.layer_pf_pre(l, &sa, na, 0, true)?;
+                self.skew_swap();
+                self.s.wait(&self.skew.as_ref().unwrap().ev)?;
+                let rb = (|| -> Result<bool> {
+                    if ple {
+                        let src = self.ple_src;
+                        self.ple_src = (src.0, src.1.add::<u32>(na * nh));
+                        let r = self.ple_dev(l, &sb, nb);
+                        self.ple_src = src;
+                        r?;
+                    }
+                    self.layer_pf_pre(l, &sb, nb, na, false)
+                })();
+                self.skew_swap();
+                let pb = rb?;
+                if pa {
+                    self.layer_pf_post(l, na)?;
+                }
+                if pb {
+                    self.skew_swap();
+                    let r = self.layer_pf_post(l, nb);
+                    self.skew_swap();
+                    r?;
+                }
+                continue;
+            }
+            self.layer_pf(l, &sa, na, 0, true)?;
+            self.skew_swap();
+            self.s.wait(&self.skew.as_ref().unwrap().ev)?;
+            if ple {
+                let src = self.ple_src;
+                self.ple_src = (src.0, src.1.add::<u32>(na * nh));
+                let r = self.ple_dev(l, &sb, nb);
+                self.ple_src = src;
+                if let Err(e) = r {
+                    self.skew_swap();
+                    return Err(e);
+                }
+            }
+            let r = self.layer_pf(l, &sb, nb, na, false);
+            self.skew_swap();
+            r?;
+        }
+        // the final mix of each half, the logit rows from either side
+        self.skew_swap();
+        let r = self.hc_mix(None, false, nb, -1).and_then(|_| Ok(self.s.record(&self.skew.as_ref().unwrap().ev)?));
+        self.skew_swap();
+        r?;
+        self.s.wait(&self.skew.as_ref().unwrap().ev)?;
+        self.hc_mix(None, false, na, -1)?;
+        let bm = self.skew.as_ref().unwrap().side.w.mixed.ptr();
+        for (i, &r) in logit_rows.iter().enumerate() {
+            let src = if r < na { self.w.mixed.ptr().add::<f32>(r * c.d) } else { bm.add::<f32>((r - na) * c.d) };
+            self.s.memcpy_dtod(self.w.lrows.ptr().add::<f32>(i * c.d), src, c.d * 4)?;
+        }
+        let nl = logit_rows.len();
+        if nl > 0 {
+            let pf = self.kn.pf.replace(false);
+            if let Some(tp) = self.tp.as_ref() {
+                let q = self.kn.fast.as_ref().unwrap();
+                let nv = tp.sl.v1 - tp.sl.v0;
+                q.gemv(&self.s, self.w.logits.ptr(), nv, self.w.lrows.ptr(), c.d, nl, c.d, &[(self.lm_head.w.ptr(), nv)],
+                    fe_q4f::ks_for(nv, c.d), 1.0, fe_q4f::Epi::Set)?;
+            } else {
+                self.kn.lin(&self.s, &self.lm_head, self.w.lrows.ptr(), self.w.logits.ptr(), nl, 1.0, false)?;
+            }
+            self.kn.pf.set(pf);
+        }
+        let mut lg = if self.ids_only || self.tp.is_some() { vec![] } else { vec![0f32; nl * c.vocab] };
+        if self.tp.is_some() {
+            self.tp_head_out(nl)?;
+        } else if nl > 0 {
+            let v = c.vocab;
+            self.logits_out(&mut lg, nl, v)?;
+        }
+        self.s.sync()?;
+        self.tp_prof_sum()?;
+        Ok(lg)
     }
 
     /// The trunk of a step: embed, 40 layers, final mix, lm_head of the logit rows. Graph mode (gk Some) runs it as
@@ -3266,8 +4038,24 @@ impl Model {
     unsafe fn forward_trunk(&mut self, segs: &[Seg], toks: &[u32], rows: usize, logit_rows: &[usize], gk: Option<u64>)
         -> Result<Vec<f32>> {
         let c = self.c.clone();
+        let dbg = crate::tp::debug() && self.tp.is_some();
+        if dbg {
+            eprintln!("q4 tp: rank {} trunk start", self.tp.as_ref().unwrap().sl.rank);
+        }
         self.to_dev(self.ldev[0])?;
         self.s.sync()?;
+        if dbg {
+            eprintln!("q4 tp: rank {} synced", self.tp.as_ref().unwrap().sl.rank);
+        }
+        if let Some(tp) = self.tp.as_mut() {
+            tp.next_step()?;
+            tp.marks.borrow_mut().clear();
+            tp.parts.clear();
+        }
+        self.tp_mark("start")?;
+        if dbg {
+            eprintln!("q4 tp: rank {} tag up", self.tp.as_ref().unwrap().sl.rank);
+        }
         if gk.is_some() {
             // graph mode: the PLE rows (host hashes of the token history) go up before the first span, on the PLE card
             if let Some(l) = (0..self.n_trunk).find(|&l| self.layers[l].ple.is_some()) {
@@ -3380,7 +4168,10 @@ impl Model {
                 }
             }
             let fused;
-            if c.is_attn(l) {
+            if matches!(self.layers[l].mix, Mixer::None) {
+                // Q4_TP: no heads of this layer here, a zero partial (below)
+                fused = false;
+            } else if c.is_attn(l) {
                 if mode != Span::Replay {
                     self.attn_part(l, segs, rows, 1)?;
                 }
@@ -3409,6 +4200,13 @@ impl Model {
                 lap!("gdn");
             }
             if mode != Span::Replay {
+                if self.tp.is_some() {
+                    // Q4_TP: the out projection partials of every rank, summed in rank order, into w.out (fuse_out is
+                    // off under TP)
+                    let x = if matches!(self.layers[l].mix, Mixer::None) { self.tp.as_ref().unwrap().zero.ptr() } else { self.w.out.ptr() };
+                    let y = self.w.out.ptr();
+                    self.tp_ar(y, x, rows, 2 * l)?;
+                }
                 if fused {
                     let p = self.w.res.ptr();
                     self.tap("after_attn", il, p, rows, c.hc_dim())?;
@@ -3422,6 +4220,7 @@ impl Model {
             lap!("hc_mix");
             if mode != Span::Replay {
                 if !self.ffn_fast(l, rows)? {
+                    ensure!(self.tp.is_none() || self.kn.pf.get(), "Q4_TP: decode rows need the q4f MoE path (no MoE taps)");
                     self.ffn(l, rows)?;
                     // prompt kind: defer into the next mix norm unless a PLE layer reads the streams first
                     // (or the next layer is on another card: the streams move there complete)
@@ -3444,7 +4243,13 @@ impl Model {
             if nl > 0 {
                 // the lm_head of the few logit rows always runs the GEMV (a 128-row GEMM tile for 1 row costs more)
                 let pf = self.kn.pf.replace(false);
-                if self.lms_now {
+                if let Some(tp) = self.tp.as_ref() {
+                    // Q4_TP: this rank vocabulary rows (rank 0: the first rows of its whole lm_head)
+                    let q = self.kn.fast.as_ref().unwrap();
+                    let nv = tp.sl.v1 - tp.sl.v0;
+                    q.gemv(&self.s, self.w.logits.ptr(), nv, self.w.lrows.ptr(), c.d, nl, c.d, &[(self.lm_head.w.ptr(), nv)],
+                        fe_q4f::ks_for(nv, c.d), 1.0, fe_q4f::Epi::Set)?;
+                } else if self.lms_now {
                     // the certified screen: ids only (w.logits holds the screen values); logits_out checks them
                     let (q, l) = (self.kn.fast.as_ref().unwrap(), self.lms.as_ref().unwrap());
                     l.run(q, &self.s, self.w.lrows.ptr(), c.d, nl, self.lm_head.w.ptr(), self.w.logits.ptr())?;
@@ -3455,12 +4260,16 @@ impl Model {
             }
         }
         close_span!();
-        let mut lg = if self.ids_only { vec![] } else { vec![0f32; nl * c.vocab] };
-        if nl > 0 {
+        let mut lg = if self.ids_only || self.tp.is_some() { vec![] } else { vec![0f32; nl * c.vocab] };
+        if self.tp.is_some() {
+            self.tp_head_out(nl)?;
+        } else if nl > 0 {
             let v = c.vocab;
             self.logits_out(&mut lg, nl, v)?;
         }
+        self.tp_mark("head")?;
         self.s.sync()?;
+        self.tp_prof_sum()?;
         lap!("head");
         if memp {
             let (f, _) = fe_cuda::mem_info()?;

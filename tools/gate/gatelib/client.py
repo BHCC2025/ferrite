@@ -105,8 +105,8 @@ def key(text):
 
 def answer(text):
     """the answer part of a text key (for building the next turn of a conversation)"""
-    parts = [p[1:] for p in text.split("\x02")[1:]]
-    return "".join(p.split("\x01")[0].split("\x03")[0] for p in parts)
+    # each piece after a \x02 marker is answer text up to the next marker, starting right after the marker
+    return "".join(p.split("\x01")[0].split("\x03")[0] for p in text.split("\x02")[1:])
 
 
 def message(d):

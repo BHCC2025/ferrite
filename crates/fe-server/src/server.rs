@@ -322,7 +322,7 @@ impl AppState {
             image_limits,
             dump_dir,
             slots: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
-            marks: crate::snapshots::Marks::new(&tok)
+            marks: if template.muse { crate::snapshots::Marks::muse(&tok) } else { crate::snapshots::Marks::new(&tok) }
                 .unwrap_or_else(|_| crate::snapshots::Marks::from_ids(Vec::new(), Vec::new(), Vec::new())),
             engine,
             tok,
@@ -344,6 +344,10 @@ impl AppState {
 
     /// The engine reads pictures: image parts of a chat request are decoded and placed in the prompt.
     pub fn accepts_images(&self) -> bool {
+        #[cfg(feature = "muse")]
+        if crate::musevis::enabled() {
+            return true;
+        }
         #[cfg(any(feature = "ink", feature = "inks"))]
         return self.image_limits.is_some();
         #[cfg(not(any(feature = "ink", feature = "inks")))]
@@ -385,6 +389,8 @@ async fn health(State(s): State<Arc<AppState>>) -> Response {
         "model": s.cfg.model_id,
         "engine": s.engine.info().name,
         "version": env!("CARGO_PKG_VERSION"),
+        // the commit the binary was built from (FE_BUILD_ID=$(git rev-parse --short=8 HEAD) at build time)
+        "build": option_env!("FE_BUILD_ID").unwrap_or("dev"),
         "max_batch_size": s.cfg.max_concurrent,
         "max_model_len": s.cfg.max_context,
         "running": s.running(),
@@ -764,7 +770,7 @@ fn place_pictures(ids: Vec<u32>, pics: Vec<fe_ink::images::Picture>) -> Result<(
 }
 
 fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
-    #[cfg(any(feature = "ink", feature = "inks"))]
+    #[cfg(any(feature = "ink", feature = "inks", feature = "muse"))]
     let mut req = req;
     if req.messages.is_empty() {
         return Err(ApiError::bad_request("messages must be a non-empty list"));
@@ -782,6 +788,8 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
     };
     #[cfg(not(any(feature = "ink", feature = "inks")))]
     let images_omitted = 0usize;
+    #[cfg(feature = "muse")]
+    let muse_media = if crate::musevis::enabled() { crate::musevis::take_media(&mut req.messages).map_err(ApiError::bad_request)? } else { Vec::new() };
     let mut messages = normalize_messages_with(&req.messages, s.accepts_images()).map_err(ApiError::bad_request)?;
     let tools: Vec<Json> = req.tools.clone().unwrap_or_default();
     let choice = parse_tool_choice(req.tool_choice.as_ref())?;
@@ -841,7 +849,7 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
     let add_gen = req.add_generation_prompt.unwrap_or(true) && !continue_final;
     let offered = ToolSet::from_openai(template_tools.as_deref().unwrap_or(&[]));
     let mut forced: Option<ForcedCall> = match &choice {
-        _ if ink || s.template.glm => None,
+        _ if ink || s.template.glm || s.template.muse => None,
         _ if template_tools.is_none() || !add_gen => None,
         ToolChoice::Required => {
             // one function offered: that is the call; several: the name is the model's choice among them (constrained below)
@@ -856,7 +864,29 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
     }
     // Qwen4: the native encoder (crate::qwen4) renders and tokenizes the prompt; it maps the request's effort itself
     let q4 = s.template.qwen4.clone();
-    if let Some(effort) = req.reasoning_effort.as_ref().filter(|_| !ink && q4.is_none()) {
+    // Muse-Glimmer: the template knows low / medium / high / xhigh (its default); thinking off = low (it always reasons a little)
+    let muse = s.template.muse;
+    if muse && !kwargs.contains_key("reasoning_effort") {
+        let off = matches!(kwargs.get("enable_thinking"), Some(Json::Bool(false)));
+        let e = req.reasoning_effort.as_ref().map(|e| e.trim().to_lowercase());
+        let mapped = match e.as_deref() {
+            Some("none" | "minimal" | "low") => Some("low"),
+            Some("medium") => Some("medium"),
+            Some("high") => Some("high"),
+            Some(_) => Some("xhigh"),
+            None if off => Some("low"),
+            None => None,
+        };
+        if let Some(m) = mapped {
+            kwargs.insert("reasoning_effort".into(), json!(m));
+        } else if let Some(d) = &s.cfg.defaults.default_reasoning_effort {
+            kwargs.insert("reasoning_effort".into(), d.clone());
+        }
+    }
+    if muse {
+        kwargs.remove("enable_thinking");
+    }
+    if let Some(effort) = req.reasoning_effort.as_ref().filter(|_| !ink && !muse && q4.is_none()) {
         match effort.to_lowercase().as_str() {
             "none" => {
                 kwargs.entry("enable_thinking").or_insert(Json::Bool(false));
@@ -965,6 +995,10 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
     let (prompt_ids, images) = if pictures.is_empty() { (prompt_ids, Vec::new()) } else { place_pictures(prompt_ids, pictures)? };
     #[cfg(not(any(feature = "ink", feature = "inks")))]
     let images: Vec<ImageInput> = Vec::new();
+    #[cfg(feature = "muse")]
+    let prompt_ids = if muse_media.is_empty() { prompt_ids } else {
+        crate::musevis::place_media(prompt_ids, &muse_media, |t| s.tok.encode(t).map_err(|e| e.to_string())).map_err(ApiError::bad_request)?
+    };
     if !images.is_empty() {
         let sizes: Vec<String> = images.iter().map(|i| format!("{} x {}", i.width, i.height)).collect();
         let tokens: usize = images.iter().map(|i| i.width.div_ceil(40) * i.height.div_ceil(40)).sum();
@@ -1020,6 +1054,7 @@ fn prepare_chat(s: &AppState, req: ChatRequest) -> Result<Prepared, ApiError> {
         forced,
         inkling: ink,
         glm: s.template.glm,
+        muse: s.template.muse,
     };
     let stream = req.stream.unwrap_or(false);
     Ok(Prepared {
@@ -1167,6 +1202,8 @@ struct Pipeline {
     parser: Option<OutputParser>,
     /// the Inkling reply markup: its special tokens go to the parser as sentinel characters (`crate::inkling::sentinel`)
     ink: bool,
+    /// the Muse-Glimmer reply markup: its special tokens go to the parser as sentinel characters (`crate::muse::sentinel`)
+    muse: bool,
     /// RUST_LOG=fe_server=debug: the raw reply with the markup spelled out, logged at the end
     trace: Option<String>,
     max_tokens: usize,
@@ -1188,6 +1225,7 @@ impl Pipeline {
             stop: StopMatcher::new(p.stops.clone(), p.include_stop),
             parser: p.parser.clone().map(OutputParser::new),
             ink: p.parser.as_ref().is_some_and(|c| c.inkling),
+            muse: p.parser.as_ref().is_some_and(|c| c.muse),
             trace: tracing::enabled!(tracing::Level::DEBUG).then(String::new),
             max_tokens: p.params.max_tokens,
             completion_tokens: 0,
@@ -1218,7 +1256,8 @@ impl Pipeline {
                 break;
             }
             self.completion_tokens += 1;
-            let text = match tok.markup(id).and_then(crate::inkling::sentinel).filter(|_| self.ink) {
+            let mark = if self.muse { tok.markup(id).and_then(crate::muse::sentinel) } else { tok.markup(id).and_then(crate::inkling::sentinel).filter(|_| self.ink) };
+            let text = match mark {
                 Some(mark) => {
                     // a reply marker (never part of a character): what is pending is complete, then the marker
                     let mut t = self.dec.flush(tok).map_err(|e| e.to_string())?;

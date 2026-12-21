@@ -1673,7 +1673,14 @@ fn bench(q: &Q4f, s: &Stream, rng: &mut Rng) -> Result<()> {
     let pool = DeviceBuffer::<u16>::zeroed(pool_bytes / 2)?;
     let xs = up_f(&rng.f_vec(MAXROWS * 8192, 1.0))?;
     let out = DeviceBuffer::<f32>::zeroed(MAXROWS * 248320 + 64)?;
-    let shapes: [(&str, usize, usize); 9] = [
+    // Q4F_BENCH_SHAPES=name:n:k;..: these shapes instead (e.g. the per-card slices of a tensor-parallel split)
+    let custom: Vec<(String, usize, usize)> = std::env::var("Q4F_BENCH_SHAPES").unwrap_or_default().split(';')
+        .filter_map(|e| {
+            let f: Vec<&str> = e.split(':').collect();
+            (f.len() == 3).then(|| Some((f[0].to_string(), f[1].parse().ok()?, f[2].parse().ok()?))).flatten()
+        })
+        .collect();
+    let base: [(&str, usize, usize); 9] = [
         ("gdn in qkv|z|a|b 2048->12352", 12352, 2048),
         ("gdn out 4096->2048", 2048, 4096),
         ("attn q|k|v 2048->9216", 9216, 2048),
@@ -1684,6 +1691,12 @@ fn bench(q: &Q4f, s: &Stream, rng: &mut Rng) -> Result<()> {
         ("lm_head 2048->248320", 248320, 2048),
         ("hc up 256->8192 (plain)", 8192, 256),
     ];
+    let all = custom.is_empty();
+    let shapes: Vec<(String, usize, usize)> = if all {
+        base.iter().map(|&(a, n, k)| (a.to_string(), n, k)).collect()
+    } else {
+        custom
+    };
     for (name, n, k) in shapes {
         let wbytes = n * k * 2;
         let copies = (pool_bytes / wbytes).clamp(1, 64);
@@ -1710,7 +1723,9 @@ fn bench(q: &Q4f, s: &Stream, rng: &mut Rng) -> Result<()> {
     if std::env::var("Q4F_BENCH").map(|v| v == "prompt").unwrap_or(false) {
         return bench_prompt(q, s, rng, &pool, pool_bytes);
     }
-    bench_prompt(q, s, rng, &pool, pool_bytes)?;
+    if all {
+        bench_prompt(q, s, rng, &pool, pool_bytes)?;
+    }
     // hc mix (norm + down|inject + up+mix) with rotating weights
     {
         let wb = (LOWRANK + HC) * HCD * 2 + HCD * LOWRANK * 2;
@@ -1736,8 +1751,209 @@ fn bench(q: &Q4f, s: &Stream, rng: &mut Rng) -> Result<()> {
 }
 
 
+/// `q4f-check arbench3`: the cross-card exchange of tensor-parallel decode (fe-q4 Q4_TP) on the cards AR_CARDS (CUDA
+/// ordinals, default 0,1,2; `0,0,0` = one card and three streams: checks the protocol, its timings mean nothing).
+/// AR_K (64) reductions in one graph a rank, the graphs launched together; us a reduction = graph time / AR_K (median
+/// of 20, [min-max]). Variants (AR_VARIANTS): local (the sum kernel, no exchange: the launch floor), p2p (LL words
+/// written into each peer card memory, read locally), host (LL words through mapped pinned host memory), ping-p2p /
+/// ping-host (a flag only), pull (each rank writes its words into its own memory, the others read them over P2P),
+/// ring (q4t_ar_ring3: two hops, one flow in and one out a card), in0 / out0 (timing only: ranks 1, 2 push to rank 0 /
+/// rank 0 pushes to ranks 1, 2). Payload: AR_ROWS rows x AR_N f32 (2048 = one f32 hidden row; 1024 = the same as bf16).
+/// Every reduction result is checked: identical bits on every rank, equal to ((x0 + x1) + x2).
+fn arbench3() -> Result<()> {
+    use fe_cuda::{Function, Graph, HostBuffer, Module};
+    let env_list = |k: &str, d: &str| -> Vec<usize> {
+        std::env::var(k).unwrap_or(d.into()).split(',').filter_map(|v| v.trim().parse().ok()).collect()
+    };
+    let cards: Vec<i32> = env_list("AR_CARDS", "0,1,2").iter().map(|&c| c as i32).collect();
+    let nr = cards.len();
+    ensure!(nr == 2 || nr == 3, "AR_CARDS: two or three cards");
+    let same = cards.iter().all(|&c| c == cards[0]);
+    let rows_l = env_list("AR_ROWS", "1,2,4,8,16");
+    let ns = env_list("AR_N", "2048,1024");
+    let k: usize = env_list("AR_K", "64")[0];
+    let nmax = rows_l.iter().max().unwrap() * ns.iter().max().unwrap();
+    let mut ctxs = vec![];
+    for &c in &cards {
+        if same && !ctxs.is_empty() {
+            break;
+        }
+        ctxs.push(Context::new(c)?);
+    }
+    let cx = |r: usize| if same { &ctxs[0] } else { &ctxs[r] };
+    let mut p2p = true;
+    if !same {
+        for a in 0..nr {
+            for b in (0..nr).filter(|&b| b != a) {
+                cx(a).bind()?;
+                if let Err(e) = cx(a).enable_peer(cx(b)) {
+                    println!("arbench3: no peer access {a} -> {b}: {e}");
+                    p2p = false;
+                }
+            }
+        }
+    }
+    struct Rk {
+        _m: Module,
+        ll: Function,
+        ring: Function,
+        ping: Function,
+        local: Function,
+        s: Stream,
+        x: DeviceBuffer<f32>,
+        y: DeviceBuffer<f32>,
+        recv: DeviceBuffer<u32>,
+        recvk: DeviceBuffer<u32>,
+        fl: DeviceBuffer<u32>,
+        tag: DeviceBuffer<u32>,
+        xh: Vec<f32>,
+    }
+    let hs = HostBuffer::<u32>::alloc(nr * 2 * 2 * nmax)?;
+    let hf = HostBuffer::<u32>::alloc(nr * 32)?;
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let mut rk = vec![];
+    for r in 0..nr {
+        cx(r).bind()?;
+        let m = Module::load(K_Q4F_CUBIN)?;
+        let xh = rng.f_vec(nmax, 1.0 + r as f32);
+        rk.push(Rk { ll: m.function("q4t_ar_ll")?, ring: m.function("q4t_ar_ring3")?, ping: m.function("q4t_ping")?, local: m.function("q4t_ar_local")?, _m: m,
+            s: Stream::new()?, x: DeviceBuffer::from_slice(&xh)?, y: DeviceBuffer::zeroed(nmax)?,
+            recv: DeviceBuffer::zeroed(nr * 2 * 2 * nmax)?, recvk: DeviceBuffer::zeroed(nr * k * 2 * nmax)?, fl: DeviceBuffer::zeroed(nr * 32)?, tag: DeviceBuffer::zeroed(1)?, xh });
+    }
+    // the slot of writer r, parity p (double-buffered: a rank is at most one reduction ahead of another), in a reader
+    // recv buffer or in the host buffer
+    let slot = |r: usize, p: usize| (r * 2 + p) * 2 * nmax;
+    let variants: Vec<String> = std::env::var("AR_VARIANTS").unwrap_or("local,p2p,host,ping-p2p,ping-host".into())
+        .split(',').map(String::from).collect();
+    let mut epoch = 0u32;
+    println!("arbench3: {nr} ranks on cards {cards:?}{}, {k} reductions a graph, peer access {p2p}",
+        if same { " (one card, streams: protocol check only)" } else { "" });
+    for v in variants.iter().map(String::as_str) {
+        if (v.contains("p2p") || ["pull", "ring", "in0", "out0"].contains(&v)) && !p2p {
+            continue;
+        }
+        let ping = v.starts_with("ping");
+        for &nw in &ns {
+            let mut line = format!("  {v:9} n {nw:5}:");
+            for &rows in &rows_l {
+                if ping && rows != rows_l[0] {
+                    continue;
+                }
+                let n = rows * nw;
+                let g = (n as u32).div_ceil(512);
+                let mut graphs: Vec<Graph> = vec![];
+                for r in 0..nr {
+                    cx(r).bind()?;
+                    let c = &rk[r];
+                    let peers: Vec<usize> = (0..nr).filter(|&q| q != r).collect();
+                    c.s.begin_capture()?;
+                    for j in 0..k {
+                        let par = j % 2;
+                        let kofs = j as u32 + 1;
+                        unsafe {
+                            match v {
+                                "local" => c.s.launch(&c.local, g, 256, 0, (c.y.ptr(), c.x.ptr(), n as u32))?,
+                                "ring" => {
+                                    ensure!(nr == 3, "ring: three ranks");
+                                    let nx = (r + 1) % 3;
+                                    // slot(writer, parity) reused as slot A = (0, par), slot B = (1, par)
+                                    c.s.launch(&c.ring, g, 256, 0, (c.y.ptr(), c.x.ptr(), n as u32, rk[nx].recv.ptr().add::<u32>(slot(0, par)),
+                                        rk[nx].recv.ptr().add::<u32>(slot(1, par)), c.recv.ptr().add::<u32>(slot(0, par)),
+                                        c.recv.ptr().add::<u32>(slot(1, par)), r as u32, c.tag.ptr(), kofs))?
+                                }
+                                "pull" | "in0" | "out0" => {
+                                    let nul = DevPtr::NULL;
+                                    // one-way patterns: a writer never waits, so it may run many reductions ahead: a slot
+                                    // a reduction (recvk) instead of the two parities
+                                    let sk = |b: &DeviceBuffer<u32>, w: usize| b.ptr().add::<u32>((w * k + j) * 2 * nmax);
+                                    let (w0, w1, rd): (DevPtr, DevPtr, [DevPtr; 3]) = match v {
+                                        "pull" => (c.recv.ptr().add::<u32>(slot(r, par)), nul,
+                                            core::array::from_fn(|q| if q < nr && q != r { rk[q].recv.ptr().add::<u32>(slot(q, par)) } else { nul })),
+                                        "in0" if r == 0 => (nul, nul, core::array::from_fn(|q| if q < nr && q != 0 { sk(&c.recvk, q) } else { nul })),
+                                        "in0" => (sk(&rk[0].recvk, r), nul, [nul; 3]),
+                                        _ if r == 0 => (sk(&rk[1].recvk, 0), if nr > 2 { sk(&rk[2].recvk, 0) } else { nul }, [nul; 3]),
+                                        _ => (nul, nul, [sk(&c.recvk, 0), nul, nul]),
+                                    };
+                                    c.s.launch(&c.ll, g, 256, 0, (c.y.ptr(), c.x.ptr(), n as u32, w0, w1, rd[0], rd[1], rd[2], r as u32,
+                                        nr as u32, c.tag.ptr(), kofs))?
+                                }
+                                "p2p" | "host" => {
+                                    let (w0, w1, rd): (DevPtr, DevPtr, Vec<DevPtr>) = if v == "p2p" {
+                                        let w = |i: usize| peers.get(i).map_or(DevPtr::NULL, |&q| rk[q].recv.ptr().add::<u32>(slot(r, par)));
+                                        (w(0), w(1), (0..3).map(|q| if q < nr && q != r { c.recv.ptr().add::<u32>(slot(q, par)) } else { DevPtr::NULL }).collect())
+                                    } else {
+                                        let hp = |q: usize| hs.dev().add::<u32>(slot(q, par));
+                                        (hp(r), DevPtr::NULL, (0..3).map(|q| if q < nr && q != r { hp(q) } else { DevPtr::NULL }).collect())
+                                    };
+                                    c.s.launch(&c.ll, g, 256, 0, (c.y.ptr(), c.x.ptr(), n as u32, w0, w1, rd[0], rd[1], rd[2], r as u32,
+                                        nr as u32, c.tag.ptr(), kofs))?
+                                }
+                                _ => {
+                                    let (w0, w1, f) = if v == "ping-p2p" {
+                                        let w = |i: usize| peers.get(i).map_or(DevPtr::NULL, |&q| rk[q].fl.ptr().add::<u32>(32 * r));
+                                        (w(0), w(1), c.fl.ptr())
+                                    } else {
+                                        (hf.dev().add::<u32>(32 * r), DevPtr::NULL, hf.dev())
+                                    };
+                                    c.s.launch(&c.ping, 1, 32, 0, (w0, w1, f, r as u32, nr as u32, c.tag.ptr(), kofs))?
+                                }
+                            }
+                        }
+                    }
+                    graphs.push(c.s.end_capture()?);
+                }
+                let mut times = vec![];
+                for it in 0..23 {
+                    epoch += 1;
+                    let t0 = epoch.wrapping_mul(4096);
+                    for r in 0..nr {
+                        cx(r).bind()?;
+                        fe_cuda::memcpy_htod(rk[r].tag.ptr(), &[t0])?;
+                    }
+                    let t = std::time::Instant::now();
+                    for r in 0..nr {
+                        cx(r).bind()?;
+                        graphs[r].launch(&rk[r].s)?;
+                    }
+                    for r in 0..nr {
+                        cx(r).bind()?;
+                        ensure!(rk[r].s.sync_within(20.0)?, "arbench3 {v}: rank {r} did not finish in 20 s (deadlock?)");
+                    }
+                    if it >= 3 {
+                        times.push(t.elapsed().as_secs_f64());
+                    }
+                }
+                times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let us = |t: f64| t * 1e6 / k as f64;
+                let mut ok = true;
+                if v == "p2p" || v == "host" || v == "pull" || v == "ring" {
+                    let want: Vec<f32> = (0..n).map(|i| {
+                        let s = rk[0].xh[i] + rk[1].xh[i];
+                        if nr > 2 { s + rk[2].xh[i] } else { s }
+                    }).collect();
+                    for r in 0..nr {
+                        cx(r).bind()?;
+                        let y = rk[r].y.to_vec()?;
+                        ok &= (0..n).all(|i| y[i].to_bits() == want[i].to_bits());
+                    }
+                }
+                line += &format!("  r{rows} {:.1}us [{:.1}-{:.1}]{}", us(times[times.len() / 2]), us(times[0]), us(times[times.len() - 1]),
+                    if ok { "" } else { " WRONG" });
+            }
+            println!("{line}");
+            if ping {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let what = std::env::args().nth(1).unwrap_or_else(|| "all".into());
+    if what == "arbench3" {
+        return arbench3();
+    }
     let _ctx = Context::new(0)?;
     let mut q = Q4f::load()?;
     // the checks against the f32 references run the f32 hc path; mode hcbf checks the bf16 one

@@ -1,0 +1,16 @@
+[package]
+name = "fe-musev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Muse Glimmer 1.5 vision encoder (perception encoder + adapter + projection) on Ferrite"
+
+[dependencies]
+fe-cuda.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+memmap2.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+
+[build-dependencies]
+fe-kbuild.workspace = true

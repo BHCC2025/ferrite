@@ -106,8 +106,11 @@ unsafe extern "C" {
     pub fn cuDeviceGetAttribute(v: *mut c_int, attr: c_int, d: CUdevice) -> CUresult;
     pub fn cuDevicePrimaryCtxRetain(ctx: *mut CUcontext, d: CUdevice) -> CUresult;
     pub fn cuDevicePrimaryCtxRelease_v2(d: CUdevice) -> CUresult;
+    pub fn cuCtxCreate_v2(ctx: *mut CUcontext, flags: c_uint, d: CUdevice) -> CUresult;
+    pub fn cuCtxDestroy_v2(ctx: CUcontext) -> CUresult;
     pub fn cuCtxSetCurrent(ctx: CUcontext) -> CUresult;
     pub fn cuCtxGetCurrent(ctx: *mut CUcontext) -> CUresult;
+    pub fn cuCtxGetDevice(dev: *mut CUdevice) -> CUresult;
     pub fn cuCtxSynchronize() -> CUresult;
 
     pub fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;

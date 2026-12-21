@@ -197,6 +197,27 @@ impl Model {
     /// MTP catch-up off (one drafter at a time).
     pub fn load_dflash(&mut self, dir: &std::path::Path) -> Result<()> {
         self.to_dev(self.last_dev())?;
+        let f0 = fe_cuda::mem_info().map_or(0, |x| x.0);
+        let r = self.load_dflash_in(dir);
+        if let Err(e) = r {
+            // the K / V the drafter asks for (the usual reason it does not fit: Q4_DFLASH_RING=0 keeps every position)
+            let ring = std::env::var("Q4_DFLASH_RING").map_or(true, |v| v != "0");
+            return Err(e.context(format!("DFlash2 drafter: {:.2} GiB free on its card before it; Q4_DFLASH_RING={} \
+                (0: K / V cells for all {} positions of {} lanes, 1: its window only)", f0 as f64 / 1073741824.0,
+                if ring { 1 } else { 0 }, self.ctx, self.slots)));
+        }
+        if let Some(d) = self.dfl.as_ref() {
+            let kv: usize = d.layers.iter().map(|l| (l.kc.len() + l.vc.len()) * 2).sum();
+            let f1 = fe_cuda::mem_info().map_or(0, |x| x.0);
+            crate::engine::memt(&format!("DFlash2 drafter took {:.2} GiB: weights {:.2} GB, K / V {:.2} GiB ({} cells a lane{}), \
+                the rest (workspace) {:.2} GiB", f0.saturating_sub(f1) as f64 / 1073741824.0, d.weight_bytes as f64 / 1e9,
+                kv as f64 / 1073741824.0, d.cps, if d.cps < self.ctx { ", window ring" } else { ", Q4_DFLASH_RING=0" },
+                f0.saturating_sub(f1).saturating_sub(kv).saturating_sub(d.weight_bytes) as f64 / 1073741824.0));
+        }
+        Ok(())
+    }
+
+    fn load_dflash_in(&mut self, dir: &std::path::Path) -> Result<()> {
         let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json"))
             .with_context(|| format!("{}/config.json", dir.display()))?)?;
         let dc = &cfg["dflash_config"];

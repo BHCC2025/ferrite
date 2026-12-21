@@ -1,0 +1,16 @@
+[package]
+name = "fe-mused"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Muse Glimmer 1.5 DFlash-2 drafter (Muse-Glimmer-1.5-30B-NVFP4-assistant) on Ferrite: W4A16 NVFP4, 4 slots, greedy, graph-friendly"
+
+[dependencies]
+fe-cuda.workspace = true
+fe-q4f = { path = "../fe-q4f" }
+fe-fp4 = { path = "../fe-fp4" }
+anyhow.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+fe-kbuild.workspace = true

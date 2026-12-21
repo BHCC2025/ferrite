@@ -90,6 +90,10 @@ unsafe fn gdn_tc<const X3: bool, const NKH: u32, const NVH: u32>(o: *mut f32, co
     let a_neg = *ssm_a.add(h as usize);
     let dtb = *dt_bias.add(h as usize);
     let d0 = w * 16;
+    // value-column parts (grid y): block (h, part) runs steps 4 - 7 for the columns of its part only (the warps owning
+    // them); steps 1 - 3 are per head and the same in every part, so a column's arithmetic is the same at any part count
+    let parts = gdim_y();
+    let act = parts <= 1 || d0 * parts / DV == bid_y();
 
     // st[nt]: S^T[d0 + g (+8)][8 nt + 2 tq (+1)] = S[dk][dv] (state layout [slot][h][dk][dv])
     let sp = state.add((slot * NVH as usize + h as usize) * (DK * DV) as usize);
@@ -97,11 +101,13 @@ unsafe fn gdn_tc<const X3: bool, const NKH: u32, const NVH: u32>(o: *mut f32, co
         ((8 * nt + 2 * tq + (q & 1)) * DV + d0 + g + 8 * (q >> 1)) as usize
     };
     let mut st = [[0.0f32; 4]; 16];
-    kcommon::unroll!(nt in 16 => {
-        kcommon::unroll!(q in 4 => {
-            st[nt][q] = *sp.add(sidx(nt as u32, q as u32));
+    if act {
+        kcommon::unroll!(nt in 16 => {
+            kcommon::unroll!(q in 4 => {
+                st[nt][q] = *sp.add(sidx(nt as u32, q as u32));
+            });
         });
-    });
+    }
 
     let mut c0 = 0usize;
     while c0 < n {
@@ -246,137 +252,143 @@ unsafe fn gdn_tc<const X3: bool, const NKH: u32, const NVH: u32>(o: *mut f32, co
             }
         }
 
-        // ---- 4. X1^T = S0^T K^T, X2^T = S0^T Q^T (TF32 mma; A = state fragments, k slots permuted) -----------
-        let mut x1 = [[0.0f32; 4]; 4];
         let mut x2 = [[0.0f32; 4]; 4];
-        kcommon::unroll!(ks in 16 => {
-            let (h0, l0) = split(st[ks][0]);
-            let (h1, l1) = split(st[ks][1]);
-            let (h2, l2) = split(st[ks][2]);
-            let (h3, l3) = split(st[ks][3]);
-            let a = [h0, h2, h1, h3];
-            let alo = [l0, l2, l1, l3];
-            let kr = 8 * ks as u32 + 2 * tq;
+        if act {
+            // ---- 4. X1^T = S0^T K^T, X2^T = S0^T Q^T (TF32 mma; A = state fragments, k slots permuted) -----------
+            let mut x1 = [[0.0f32; 4]; 4];
+            kcommon::unroll!(ks in 16 => {
+                let (h0, l0) = split(st[ks][0]);
+                let (h1, l1) = split(st[ks][1]);
+                let (h2, l2) = split(st[ks][2]);
+                let (h3, l3) = split(st[ks][3]);
+                let a = [h0, h2, h1, h3];
+                let alo = [l0, l2, l1, l3];
+                let kr = 8 * ks as u32 + 2 * tq;
+                kcommon::unroll!(rt in 4 => {
+                    let cc = 8 * rt as u32 + g;
+                    let (k0h, k0l) = split(sm.at(T_KT + kr * TQ + cc));
+                    let (k1h, k1l) = split(sm.at(T_KT + (kr + 1) * TQ + cc));
+                    let (q0h, q0l) = split(sm.at(T_QT + kr * TQ + cc));
+                    let (q1h, q1l) = split(sm.at(T_QT + (kr + 1) * TQ + cc));
+                    if X3 {
+                        mma_tf32(&mut x1[rt], alo, [k0h, k1h]);
+                        mma_tf32(&mut x1[rt], a, [k0l, k1l]);
+                        mma_tf32(&mut x2[rt], alo, [q0h, q1h]);
+                        mma_tf32(&mut x2[rt], a, [q0l, q1l]);
+                    }
+                    mma_tf32(&mut x1[rt], a, [k0h, k1h]);
+                    mma_tf32(&mut x2[rt], a, [q0h, q1h]);
+                });
+            });
+            // R = beta (v - gamma X1) in place over v; O starts as gamma X2
             kcommon::unroll!(rt in 4 => {
-                let cc = 8 * rt as u32 + g;
-                let (k0h, k0l) = split(sm.at(T_KT + kr * TQ + cc));
-                let (k1h, k1l) = split(sm.at(T_KT + (kr + 1) * TQ + cc));
-                let (q0h, q0l) = split(sm.at(T_QT + kr * TQ + cc));
-                let (q1h, q1l) = split(sm.at(T_QT + (kr + 1) * TQ + cc));
-                if X3 {
-                    mma_tf32(&mut x1[rt], alo, [k0h, k1h]);
-                    mma_tf32(&mut x1[rt], a, [k0l, k1l]);
-                    mma_tf32(&mut x2[rt], alo, [q0h, q1h]);
-                    mma_tf32(&mut x2[rt], a, [q0l, q1l]);
-                }
-                mma_tf32(&mut x1[rt], a, [k0h, k1h]);
-                mma_tf32(&mut x2[rt], a, [q0h, q1h]);
-            });
-        });
-        // R = beta (v - gamma X1) in place over v; O starts as gamma X2
-        kcommon::unroll!(rt in 4 => {
-            kcommon::unroll!(q in 4 => {
-                let r = 8 * rt as u32 + 2 * tq + (q as u32 & 1);
-                let dv = d0 + g + 8 * (q as u32 >> 1);
-                let vi = T_R + r * US + dv;
-                let gm = sm.at(T_G + r);
-                sm.set(vi, sm.at(T_B + r) * (sm.at(vi) - gm * x1[rt][q]));
-                x2[rt][q] *= gm;
-            });
-        });
-        sync_threads();
-
-        // ---- 5. U = T R for this warp's columns (SIMT) ------------------------------------------------------
-        {
-            let dv = d0 + (l & 15);
-            kcommon::unroll!(i in 16 => {
-                let r = (l >> 4) + 2 * i as u32;
-                let tr = sm.add(T_T + r * PS);
-                let mut a0 = 0.0f32;
-                let mut a1 = 0.0f32;
-                let mut c = 0;
-                while c + 1 <= r {
-                    a0 = math::fma(tr.at(c), sm.at(T_R + c * US + dv), a0);
-                    a1 = math::fma(tr.at(c + 1), sm.at(T_R + (c + 1) * US + dv), a1);
-                    c += 2;
-                }
-                if c <= r {
-                    a0 = math::fma(tr.at(c), sm.at(T_R + c * US + dv), a0);
-                }
-                sm.set(T_U + r * US + dv, a0 + a1);
+                kcommon::unroll!(q in 4 => {
+                    let r = 8 * rt as u32 + 2 * tq + (q as u32 & 1);
+                    let dv = d0 + g + 8 * (q as u32 >> 1);
+                    let vi = T_R + r * US + dv;
+                    let gm = sm.at(T_G + r);
+                    sm.set(vi, sm.at(T_B + r) * (sm.at(vi) - gm * x1[rt][q]));
+                    x2[rt][q] *= gm;
+                });
             });
         }
-        sync_warp();
+        sync_threads();
 
-        // ---- 6. O^T += U^T P^T (TF32 mma), store o ------------------------------------------------------------
-        kcommon::unroll!(kk in 4 => {
-            let k0 = 8 * kk as u32;
-            let ua = T_U + (k0 + tq) * US + d0 + g;
-            let ub = T_U + (k0 + tq + 4) * US + d0 + g;
-            let (u0h, u0l) = split(sm.at(ua));
-            let (u1h, u1l) = split(sm.at(ua + 8));
-            let (u2h, u2l) = split(sm.at(ub));
-            let (u3h, u3l) = split(sm.at(ub + 8));
-            let a = [u0h, u1h, u2h, u3h];
-            let alo = [u0l, u1l, u2l, u3l];
+        if act {
+            // ---- 5. U = T R for this warp's columns (SIMT) ------------------------------------------------------
+            {
+                let dv = d0 + (l & 15);
+                kcommon::unroll!(i in 16 => {
+                    let r = (l >> 4) + 2 * i as u32;
+                    let tr = sm.add(T_T + r * PS);
+                    let mut a0 = 0.0f32;
+                    let mut a1 = 0.0f32;
+                    let mut c = 0;
+                    while c + 1 <= r {
+                        a0 = math::fma(tr.at(c), sm.at(T_R + c * US + dv), a0);
+                        a1 = math::fma(tr.at(c + 1), sm.at(T_R + (c + 1) * US + dv), a1);
+                        c += 2;
+                    }
+                    if c <= r {
+                        a0 = math::fma(tr.at(c), sm.at(T_R + c * US + dv), a0);
+                    }
+                    sm.set(T_U + r * US + dv, a0 + a1);
+                });
+            }
+            sync_warp();
+
+            // ---- 6. O^T += U^T P^T (TF32 mma), store o ------------------------------------------------------------
+            kcommon::unroll!(kk in 4 => {
+                let k0 = 8 * kk as u32;
+                let ua = T_U + (k0 + tq) * US + d0 + g;
+                let ub = T_U + (k0 + tq + 4) * US + d0 + g;
+                let (u0h, u0l) = split(sm.at(ua));
+                let (u1h, u1l) = split(sm.at(ua + 8));
+                let (u2h, u2l) = split(sm.at(ub));
+                let (u3h, u3l) = split(sm.at(ub + 8));
+                let a = [u0h, u1h, u2h, u3h];
+                let alo = [u0l, u1l, u2l, u3l];
+                kcommon::unroll!(rt in 4 => {
+                    let pr = T_P + (8 * rt as u32 + g) * PS + k0 + tq;
+                    let (p0h, p0l) = split(sm.at(pr));
+                    let (p1h, p1l) = split(sm.at(pr + 4));
+                    if X3 {
+                        mma_tf32(&mut x2[rt], alo, [p0h, p1h]);
+                        mma_tf32(&mut x2[rt], a, [p0l, p1l]);
+                    }
+                    mma_tf32(&mut x2[rt], a, [p0h, p1h]);
+                });
+            });
             kcommon::unroll!(rt in 4 => {
-                let pr = T_P + (8 * rt as u32 + g) * PS + k0 + tq;
-                let (p0h, p0l) = split(sm.at(pr));
-                let (p1h, p1l) = split(sm.at(pr + 4));
-                if X3 {
-                    mma_tf32(&mut x2[rt], alo, [p0h, p1h]);
-                    mma_tf32(&mut x2[rt], a, [p0l, p1l]);
-                }
-                mma_tf32(&mut x2[rt], a, [p0h, p1h]);
+                kcommon::unroll!(q in 4 => {
+                    let r = 8 * rt as u32 + 2 * tq + (q as u32 & 1);
+                    let dv = d0 + g + 8 * (q as u32 >> 1);
+                    if r < cl {
+                        *o.add((r0 + c0 + r as usize) * (NVH * DV) as usize + (h * DV + dv) as usize) = x2[rt][q];
+                    }
+                });
             });
-        });
-        kcommon::unroll!(rt in 4 => {
-            kcommon::unroll!(q in 4 => {
-                let r = 8 * rt as u32 + 2 * tq + (q as u32 & 1);
-                let dv = d0 + g + 8 * (q as u32 >> 1);
-                if r < cl {
-                    *o.add((r0 + c0 + r as usize) * (NVH * DV) as usize + (h * DV + dv) as usize) = x2[rt][q];
-                }
-            });
-        });
 
-        // ---- 7. S^T = gamma_last S^T + (w (.) U)^T K (TF32 mma) ------------------------------------------------
-        let gl = sm.at(T_G + C);
-        kcommon::unroll!(nt in 16 => {
-            kcommon::unroll!(q in 4 => {
-                st[nt][q] *= gl;
-            });
-        });
-        kcommon::unroll!(kk in 4 => {
-            let k0 = 8 * kk as u32;
-            let (w0, w1) = (sm.at(T_W + k0 + tq), sm.at(T_W + k0 + tq + 4));
-            let ua = T_U + (k0 + tq) * US + d0 + g;
-            let ub = T_U + (k0 + tq + 4) * US + d0 + g;
-            let (u0h, u0l) = split(w0 * sm.at(ua));
-            let (u1h, u1l) = split(w0 * sm.at(ua + 8));
-            let (u2h, u2l) = split(w1 * sm.at(ub));
-            let (u3h, u3l) = split(w1 * sm.at(ub + 8));
-            let a = [u0h, u1h, u2h, u3h];
-            let alo = [u0l, u1l, u2l, u3l];
+            // ---- 7. S^T = gamma_last S^T + (w (.) U)^T K (TF32 mma) ------------------------------------------------
+            let gl = sm.at(T_G + C);
             kcommon::unroll!(nt in 16 => {
-                let kb = T_KT + (8 * nt as u32 + g) * TQ + k0 + tq;
-                let (b0h, b0l) = split(sm.at(kb));
-                let (b1h, b1l) = split(sm.at(kb + 4));
-                if X3 {
-                    mma_tf32(&mut st[nt], alo, [b0h, b1h]);
-                    mma_tf32(&mut st[nt], a, [b0l, b1l]);
-                }
-                mma_tf32(&mut st[nt], a, [b0h, b1h]);
+                kcommon::unroll!(q in 4 => {
+                    st[nt][q] *= gl;
+                });
             });
-        });
+            kcommon::unroll!(kk in 4 => {
+                let k0 = 8 * kk as u32;
+                let (w0, w1) = (sm.at(T_W + k0 + tq), sm.at(T_W + k0 + tq + 4));
+                let ua = T_U + (k0 + tq) * US + d0 + g;
+                let ub = T_U + (k0 + tq + 4) * US + d0 + g;
+                let (u0h, u0l) = split(w0 * sm.at(ua));
+                let (u1h, u1l) = split(w0 * sm.at(ua + 8));
+                let (u2h, u2l) = split(w1 * sm.at(ub));
+                let (u3h, u3l) = split(w1 * sm.at(ub + 8));
+                let a = [u0h, u1h, u2h, u3h];
+                let alo = [u0l, u1l, u2l, u3l];
+                kcommon::unroll!(nt in 16 => {
+                    let kb = T_KT + (8 * nt as u32 + g) * TQ + k0 + tq;
+                    let (b0h, b0l) = split(sm.at(kb));
+                    let (b1h, b1l) = split(sm.at(kb + 4));
+                    if X3 {
+                        mma_tf32(&mut st[nt], alo, [b0h, b1h]);
+                        mma_tf32(&mut st[nt], a, [b0l, b1l]);
+                    }
+                    mma_tf32(&mut st[nt], a, [b0h, b1h]);
+                });
+            });
+        }
         sync_threads();
         c0 += C as usize;
     }
-    kcommon::unroll!(nt in 16 => {
-        kcommon::unroll!(q in 4 => {
-            *sp.add(sidx(nt as u32, q as u32)) = st[nt][q];
+    if act {
+        kcommon::unroll!(nt in 16 => {
+            kcommon::unroll!(q in 4 => {
+                *sp.add(sidx(nt as u32, q as u32)) = st[nt][q];
+            });
         });
-    });
+    }
 }
 
 
@@ -385,6 +397,24 @@ unsafe fn gdn_tc<const X3: bool, const NKH: u32, const NVH: u32>(o: *mut f32, co
 pub unsafe extern "ptx-kernel" fn q4f_gdn_chunk(o: *mut f32, conv: *const f32, ab: *const f32, ldab: u32,
     ssm_a: *const f32, dt_bias: *const f32, state: *mut f32, rows: u32, fl: u32) {
     gdn_tc::<true, NKH, NVH>(o, conv, ab, ldab, ssm_a, dt_bias, state, rows, fl);
+}
+
+/// q4f_gdn_chunk of a Q4_TP rank slice: 8 / 6 / 5 key heads (16 / 12 / 10 value heads, grid = (value heads, parts),
+/// parts 1 / 2 / 4 / 8 of the 128 value columns: the same bits at any part count).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_gdn_chunk_k8(o: *mut f32, conv: *const f32, ab: *const f32, ldab: u32,
+    ssm_a: *const f32, dt_bias: *const f32, state: *mut f32, rows: u32, fl: u32) {
+    gdn_tc::<true, 8, 16>(o, conv, ab, ldab, ssm_a, dt_bias, state, rows, fl);
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_gdn_chunk_k6(o: *mut f32, conv: *const f32, ab: *const f32, ldab: u32,
+    ssm_a: *const f32, dt_bias: *const f32, state: *mut f32, rows: u32, fl: u32) {
+    gdn_tc::<true, 6, 12>(o, conv, ab, ldab, ssm_a, dt_bias, state, rows, fl);
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn q4f_gdn_chunk_k5(o: *mut f32, conv: *const f32, ab: *const f32, ldab: u32,
+    ssm_a: *const f32, dt_bias: *const f32, state: *mut f32, rows: u32, fl: u32) {
+    gdn_tc::<true, 5, 10>(o, conv, ab, ldab, ssm_a, dt_bias, state, rows, fl);
 }
 
 /// Decode / verify rows (in order) of fe-q4's q4_gdn_rec with the same arithmetic, bit for bit, over 4x the blocks:

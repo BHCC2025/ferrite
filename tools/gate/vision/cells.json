@@ -1,0 +1,84 @@
+{
+  "check": "vision",
+  "name": "vision-images",
+  "variant": "default",
+  "tier": "quick",
+  "est_s": 150,
+  "items": [
+    {
+      "file": "{suite}/vision/cat.jpg",
+      "as": "data",
+      "prompt": "What animal is in this photo? Answer in one word.",
+      "expect": [
+        "\\b(cat|kitten)s?\\b"
+      ],
+      "max_tokens": 256
+    },
+    {
+      "file": "{suite}/vision/cat.jpg",
+      "as": "url",
+      "prompt": "Describe this photo in one sentence.",
+      "expect": [
+        "\\b(cat|kitten)s?\\b"
+      ],
+      "reject": [
+        "\\bdog\\b"
+      ],
+      "max_tokens": 128
+    },
+    {
+      "file": "{suite}/vision/screenshot.png",
+      "as": "data",
+      "prompt": "What is the total due on this invoice, and who is it billed to?",
+      "expect": [
+        "422(\\.00)?",
+        "Harbor Street Bakery"
+      ],
+      "max_tokens": 256
+    },
+    {
+      "file": "{suite}/vision/screenshot.png",
+      "as": "url",
+      "prompt": "What is the invoice number? Reply with the number only.",
+      "expect": [
+        "INV-?\\s?4821"
+      ],
+      "max_tokens": 256
+    },
+    {
+      "file": "{suite}/vision/chart.png",
+      "as": "data",
+      "prompt": "In this bar chart, which month has the highest bar, and what is its value?",
+      "expect": [
+        "\\bJun(e)?\\b",
+        "\\b90\\b"
+      ],
+      "max_tokens": 256
+    },
+    {
+      "file": "{suite}/vision/ball.gif",
+      "as": "data",
+      "kind": "video",
+      "prompt": "What color is the ball, which way does it move, and what word does the sign show at the start and at the end?",
+      "expect": [
+        "\\bred\\b",
+        "\\bright\\b",
+        "STOP",
+        "\\bGO\\b"
+      ],
+      "max_tokens": 256
+    },
+    {
+      "file": "{suite}/vision/cat.jpg",
+      "as": "data",
+      "text_first": true,
+      "stream": false,
+      "model_defaults": true,
+      "prompt": "Describe this image in one or two sentences, including any text or numbers you can read.",
+      "expect": [
+        "\\b(cat|kitten)s?\\b"
+      ],
+      "max_tokens": 600
+    }
+  ]
+}
