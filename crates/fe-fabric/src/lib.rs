@@ -63,11 +63,16 @@ pub struct Fabric {
     k_gather_sum_f32_chunked: Function,
     k_presend_sum_f32: Function,
     k_gather_sum16_f32_chunked: Function,
+    k_gather_sum_f32_chunked_o16: Function,
+    k_gather_sum16_chunked_o16: Function,
     /// f32-output exchanges of at least this many bytes go pipelined in chunks (agreed by both ranks in `enable_roce`:
     /// FE_ROCE_CHUNK_MIN bytes, default 4 MB; 0 = never)
     pub chunk_min: usize,
     /// pipelined exchanges: the smallest chunk (agreed in `enable_roce`: FE_ROCE_CHUNK_BYTES, default CHUNK_BYTES)
     pub chunk_bytes: usize,
+    /// pipelined exchanges: blocks of the exchange kernel (FE_ROCE_CHUNK_GRID, default CHUNK_GRID; this rank only, the
+    /// bits do not depend on it). Fewer leave the card to compute that runs beside the exchange on another stream.
+    pub chunk_grid: u32,
     /// polls before an exchange gives up on the peer (poisoning the path)
     pub spin_limit: u32,
 }
@@ -103,6 +108,8 @@ impl Fabric {
         let k_gather_sum_f32_chunked = module.function("fab_gather_sum_f32_chunked")?;
         let k_presend_sum_f32 = module.function("fab_presend_sum_f32")?;
         let k_gather_sum16_f32_chunked = module.function("fab_gather_sum_bf16in_f32_chunked")?;
+        let k_gather_sum_f32_chunked_o16 = module.function("fab_gather_sum_f32_chunked_o16")?;
+        let k_gather_sum16_chunked_o16 = module.function("fab_gather_sum_bf16in_chunked_o16")?;
         Ok(Self { rank, world: 2, nccl, comm, link, roce: None,
             use_roce: false,
             roce_allreduce: false,
@@ -118,8 +125,11 @@ impl Fabric {
             k_gather_sum_f32_chunked,
             k_presend_sum_f32,
             k_gather_sum16_f32_chunked,
+            k_gather_sum_f32_chunked_o16,
+            k_gather_sum16_chunked_o16,
             chunk_min: 0,
             chunk_bytes: CHUNK_BYTES,
+            chunk_grid: CHUNK_GRID,
             spin_limit: 200_000_000,
         })
     }
@@ -147,6 +157,7 @@ impl Fabric {
             self.chunk_min = 0; // the ranks disagree (or a size that is not a multiple of 4 KB): no pipelined exchanges
         }
         self.chunk_bytes = cb as usize;
+        self.chunk_grid = std::env::var("FE_ROCE_CHUNK_GRID").ok().and_then(|v| v.parse().ok()).unwrap_or(CHUNK_GRID).clamp(1, 1024);
         Ok(true)
     }
 
@@ -234,6 +245,34 @@ impl Fabric {
         self.reduce_to_f32(s, partial, out, resid, n, scratch, true)
     }
 
+    /// the pipelined RoCE `reduce_f32` / `reduce_bf16_to_f32` (no resid) with the sum written as bf16 to out16
+    /// [n] (cvt.rn of the f32 sum: the same bits as rounding `reduce_*`'s f32 out). Only where the pipelined path takes
+    /// the exchange: Ok(false) (nothing enqueued) otherwise, and the caller does the f32 one. bf16in: out16 may equal
+    /// partial; f32 partials: out16 must not overlap partial.
+    pub fn reduce_to_bf16_chunked(&self, s: &Stream, partial: DevPtr, out16: DevPtr, n: usize, bf16in: bool) -> Result<bool> {
+        let esz = if bf16in { 2 } else { 4 };
+        if n % 8 != 0 {
+            return Ok(false);
+        }
+        match &self.roce {
+            Some(r) if self.use_roce && self.chunk_min > 0 && n * esz >= self.chunk_min && n * esz <= r.layout.slot => unsafe {
+                let bytes = n * esz;
+                let cb = bytes.div_ceil(roce::MAX_CHUNKS).max(self.chunk_bytes).div_ceil(4096) * 4096;
+                let k = if bf16in { &self.k_gather_sum16_chunked_o16 } else { &self.k_gather_sum_f32_chunked_o16 };
+                s.launch(
+                    k,
+                    self.chunk_grid,
+                    256,
+                    0,
+                    (partial, out16, DevPtr(0), (bytes / 16) as u32, self.rank, r.region_ptr(), r.layout.slot as u32,
+                     r.counters.ptr(), self.spin_limit, 3u32, (cb / 16) as u32, r.nqp()),
+                )?;
+                Ok(true)
+            },
+            _ => Ok(false),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn reduce_to_f32(&self, s: &Stream, partial: DevPtr, out: DevPtr, resid: Option<DevPtr>, n: usize, scratch: DevPtr, bf16in: bool) -> Result<()> {
         let esz = if bf16in { 2 } else { 4 };
@@ -246,7 +285,7 @@ impl Fabric {
                 let k = if bf16in { &self.k_gather_sum16_f32_chunked } else { &self.k_gather_sum_f32_chunked };
                 s.launch(
                     k,
-                    CHUNK_GRID,
+                    self.chunk_grid,
                     256,
                     0,
                     (partial, out, resid, (bytes / 16) as u32, self.rank, r.region_ptr(), r.layout.slot as u32, r.counters.ptr(),

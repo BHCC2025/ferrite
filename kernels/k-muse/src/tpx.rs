@@ -78,3 +78,123 @@ pub unsafe extern "ptx-kernel" fn muse_tp_gather(out: *mut u32, srcs: *const u64
     let (p, c, w) = if j < w0 { (0, j, w0) } else if j < w0 + w1 { (1, j - w0, w1) } else { (2, j - w0 - w1, w2) };
     *out.add((r * total + j) as usize) = *src(srcs, p).add((r * w + c) as usize);
 }
+
+// ---- graph-capturable synchronisation (MUSE_TP_SYNC=flags, the default) -------------------------------------------
+// Each rank has a block of u32 flags in its own memory: ready[par][q] and done[par][q] (written by rank q over P2P,
+// the count of q's uses of buffer parity par so far) and uses[par] (this rank's own count). Every rank runs the same
+// collectives in the same order, so the counts agree: a wait for "peer q's count >= mine" needs no host state, and a
+// replayed graph waits for the right use. Counts compare by wrapping difference.
+
+/// u32 offsets in a rank's flag block
+pub const FL_READY: usize = 0;
+pub const FL_DONE: usize = 8;
+pub const FL_USES: usize = 16;
+pub const FL_DBG: usize = 20;
+pub const FL_WORDS: usize = 32;
+
+#[inline(always)]
+unsafe fn ld_acq_sys(p: *const u32) -> u32 {
+    let v: u32;
+    core::arch::asm!("ld.acquire.sys.global.u32 {v}, [{p}];", v = out(reg32) v, p = in(reg64) p, options(nostack));
+    v
+}
+
+#[inline(always)]
+unsafe fn st_rel_sys(p: *mut u32, v: u32) {
+    core::arch::asm!("st.release.sys.global.u32 [{p}], {v};", p = in(reg64) p, v = in(reg32) v, options(nostack));
+}
+
+#[inline(always)]
+unsafe fn fence_sc_sys() {
+    core::arch::asm!("fence.sc.sys;", options(nostack));
+}
+
+#[inline(always)]
+fn gtimer() -> u64 {
+    let t: u64;
+    unsafe { core::arch::asm!("mov.u64 {t}, %globaltimer;", t = out(reg64) t, options(nostack, nomem)) };
+    t
+}
+
+/// Spin until *f - want >= 0 (wrapping); trap after `to_ns` (a lost rank: the context fails, the host sees the error).
+/// to_ns with the top bit set (MUSE_TP_FLDBG): no trap, the first timeout is noted in fl[FL_DBG..] (flag offset + 1,
+/// wanted, seen) and the wait gives up.
+#[inline(always)]
+unsafe fn spin_ge(fl: *mut u32, off: usize, want: u32, to_ns: u64) {
+    let f = fl.add(off);
+    let lim = to_ns & !(1u64 << 63);
+    let t0 = gtimer();
+    let mut k = 0u32;
+    while (ld_acq_sys(f).wrapping_sub(want) as i32) < 0 {
+        k += 1;
+        if k % 1024 == 0 && gtimer() - t0 > lim {
+            if to_ns >> 63 != 0 {
+                if core::ptr::read_volatile(fl.add(FL_DBG)) == 0 {
+                    core::ptr::write_volatile(fl.add(FL_DBG + 1), want);
+                    core::ptr::write_volatile(fl.add(FL_DBG + 2), ld_acq_sys(f));
+                    core::ptr::write_volatile(fl.add(FL_DBG), off as u32 + 1);
+                }
+                return;
+            }
+            core::arch::asm!("trap;", options(nostack));
+        }
+    }
+}
+
+/// Before this rank writes the parity-`par` buffers: every peer is done with their previous use. grid 1, block 32.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_tp_fl_free(fl: *mut u32, par: u32, world: u32, rank: u32, to_ns: u64) {
+    if tid_x() != 0 {
+        return;
+    }
+    let u = core::ptr::read_volatile(fl.add(FL_USES + par as usize));
+    let mut q = 0;
+    while q < world {
+        if q != rank {
+            spin_ge(fl, FL_DONE + (par * 4 + q) as usize, u, to_ns);
+        }
+        q += 1;
+    }
+}
+
+/// This rank's data of the use is written (earlier on the stream): count the use, tell every rank, then wait until
+/// every peer's data is there. `peers`: the ranks' flag blocks (rank order). grid 1, block 32.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_tp_fl_ready(fl: *mut u32, peers: *const u64, par: u32, world: u32, rank: u32,
+    to_ns: u64) {
+    if tid_x() != 0 {
+        return;
+    }
+    let up = fl.add(FL_USES + par as usize);
+    let u = core::ptr::read_volatile(up).wrapping_add(1);
+    core::ptr::write_volatile(up, u);
+    fence_sc_sys();
+    let mut q = 0;
+    while q < world {
+        st_rel_sys((*peers.add(q as usize) as *mut u32).add(FL_READY + (par * 4 + rank) as usize), u);
+        q += 1;
+    }
+    let mut q = 0;
+    while q < world {
+        if q != rank {
+            spin_ge(fl, FL_READY + (par * 4 + q) as usize, u, to_ns);
+        }
+        q += 1;
+    }
+}
+
+/// This rank has read every rank's parity-`par` buffers of the use (the collective's kernel ran before it on the
+/// stream): tell every rank. grid 1, block 32.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_tp_fl_done(fl: *mut u32, peers: *const u64, par: u32, world: u32, rank: u32) {
+    if tid_x() != 0 {
+        return;
+    }
+    let u = core::ptr::read_volatile(fl.add(FL_USES + par as usize));
+    fence_sc_sys();
+    let mut q = 0;
+    while q < world {
+        st_rel_sys((*peers.add(q as usize) as *mut u32).add(FL_DONE + (par * 4 + rank) as usize), u);
+        q += 1;
+    }
+}

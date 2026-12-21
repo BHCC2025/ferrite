@@ -113,6 +113,10 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 | `MUSE_MIN_AVAIL_GB` | 40 | DGX Spark: refuse to start below this much available memory |
 | `Q4_CACHE`, `Q4_PIECE`, `Q4_PARK_GB`, ... | | the scheduler's prompt-cache and prompt-piece settings (`crates/fe-server/src/q4.rs`), shared with Qwen4 |
 | `FE_TEMPLATE_DATE` | today | `YYYY-MM-DD`: the date the chat template writes into every prompt (tests pin it so references stay valid across days) |
+| `MUSE_GRAPH` | 1 | one card: each decode step's layers run as a CUDA graph (captured once a shape); 0: eager launches |
+| `MUSE_TP_HALVES`, `MUSE_PF_SPLIT` | 1 with tensor parallel | a prompt piece in two row halves, one half's sums between the ranks under the other half's compute: two RTX cards in one process, two DGX Sparks (set it the same on both nodes); 0: whole pieces |
+| `MUSE_SUM16`, `FE_ROCE_CHUNK_GRID` | 1, 6 | two DGX Sparks: the prompt halves' sums arrive in bf16 (0: f32), and the link's exchanges use that many GPU blocks |
+| `MUSE_O16`, `MUSE_PF_ATTN` | 1, 15 | one card: the prompt's attention output projection in bf16 (0: f32); prompt attention 15 rows a block (`base`: the 8-row kernels) |
 
 ## How each setup works
 
@@ -135,23 +139,34 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 
 ## Measured
 
-Ferrite 0.14.0, the gate suite's streams cells: short code and prose tasks, greedy, DFlash2 drafting, 1 to 4 requests
+**Prompt reading** (Ferrite 0.14.1, the gate suite's speed cells): one request with the DFlash2 drafter loaded as
+served, prompt cache off; the prompt's tokens over the time to its first token, the median of 3 runs a side of an
+A B B A against 0.14.0 (the prompts are code; "25K" is 24,974 tokens, "100K" 99,889).
+
+| Setup | Prompt | Prompt reading (tok/s) | First token | 0.14.0 |
+|---|---|---|---|---|
+| One RTX PRO 4000 | 3.3K / 25K / 100K tokens | 2,973 / 2,717 / 2,198 | 1.11 / 9.19 / 45.5 s | 2,705 / 2,434 / 1,942 tok/s |
+| Two RTX PRO 4000 (TP2) | 3.3K / 25K / 100K tokens | 4,562 / 4,352 / 3,669 | 0.72 / 5.74 / 27.2 s | 3,261 / 3,046 / 2,621 tok/s |
+| One DGX Spark | 6.4K / 25K tokens | 2,189 / 2,068 | 2.92 / 12.1 s | 1,836 / 1,705 tok/s |
+| Two DGX Sparks (TP2) | 6.4K / 25K tokens | 2,957 / 2,858 | 2.16 / 8.74 s | 2,041 / 1,964 tok/s |
+
+**Generation** (Ferrite 0.14.0, the gate suite's streams cells; the 0.14.1 release tests measured the same rates
+within 3%): short code and prose tasks, greedy, DFlash2 drafting, 1 to 4 requests
 started together (total tok/s, the median of the runs; the 1 and 4 request columns are the 0.14.0 release tests, the
 2 and 3 request columns the same engine code measured just before them). One request varies with how many drafts a task
 accepts: one RTX PRO 4000 code 72.8-101.6 tok/s over its runs, two cards 105.4-128.8, one DGX Spark 33.3-42.5, two
 DGX Sparks 42.8-52.4. Without drafting: one RTX PRO 4000 32 / 122 tok/s at 1 / 4 requests, two cards 47 / 176, one
 DGX Spark 12.7 / 48.7, two DGX Sparks 20.2 / 76.6. One request's decode rate at longer prompts (drafting on, code /
-prose): one DGX Spark 55.8 / 19.6 at 8K and 46.1 / 20.1 at 32K, prompt reading about 1,800 tok/s; two DGX Sparks
-58.7 / 26.6 at 8K and 63.6 / 26.9 at 32K, prompt reading about 2,000 tok/s.
-The long-prompt column is one request with a 216K-token prompt. RTX PRO 4000 Blackwell: an AMD EPYC host, PCIe 4.0;
-DGX Spark: DGX OS, driver 580.
+prose; 0.14.1): one DGX Spark 57.2 / 20.0 at 8K and 47.1 / 20.5 at 32K; two DGX Sparks 58.7 / 26.6 at 8K and
+63.5 / 26.9 at 32K.
+RTX PRO 4000 Blackwell: an AMD EPYC host, PCIe 4.0; DGX Spark: DGX OS, driver 580.
 
-| Setup | Code, 1 / 2 / 3 / 4 requests | Prose, 1 / 2 / 3 / 4 requests | Long prompt |
-|---|---|---|---|
-| One RTX PRO 4000 | 85 / 133 / 159 / 169 | 46 / 72 / 98 / 114 | 216K-token prompt: first token after 148 s |
-| Two RTX PRO 4000 (TP2) | 113 / 161 / 190 / 197 | 63 / 93 / 122 / 134 | 216K-token prompt: first token after 101 s, then 75 tok/s |
-| One DGX Spark | 39.5 / - / - / 83.9 | 20.2 / - / - / 57.6 | |
-| Two DGX Sparks (TP2) | 47.1 / - / - / 103.3 | 29.6 / - / - / 75.4 | |
+| Setup | Code, 1 / 2 / 3 / 4 requests | Prose, 1 / 2 / 3 / 4 requests |
+|---|---|---|
+| One RTX PRO 4000 | 85 / 133 / 159 / 169 | 46 / 72 / 98 / 114 |
+| Two RTX PRO 4000 (TP2) | 113 / 161 / 190 / 197 | 63 / 93 / 122 / 134 |
+| One DGX Spark | 39.5 / - / - / 83.9 | 20.2 / - / - / 57.6 |
+| Two DGX Sparks (TP2) | 47.1 / - / - / 103.3 | 29.6 / - / - / 75.4 |
 
 ## Accuracy and tests
 

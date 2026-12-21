@@ -95,6 +95,20 @@ unsafe fn pf_load(st: u32, xb: *const u16, rows: u32, k: u32, codes: *const u8, 
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn muse_pf416(y: *mut f32, ldy: u32, xb: *const u16, rows: u32, k: u32, codes: *const u8,
     sf: *const u8, ws: *const f32, scale: f32, kl: u32) {
+    pf416::<false>(y as *mut u8, ldy, xb, rows, k, codes, sf, ws, scale, kl)
+}
+
+/// muse_pf416 with y bf16 [rows][ldy] = bf16(muse_pf416's f32 y) (cvt.rn: the bits a consumer rounding it gets)
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_pf416b(y: *mut u16, ldy: u32, xb: *const u16, rows: u32, k: u32, codes: *const u8,
+    sf: *const u8, ws: *const f32, scale: f32, kl: u32) {
+    pf416::<true>(y as *mut u8, ldy, xb, rows, k, codes, sf, ws, scale, kl)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn pf416<const O16: bool>(y: *mut u8, ldy: u32, xb: *const u16, rows: u32, k: u32, codes: *const u8,
+    sf: *const u8, ws: *const f32, scale: f32, kl: u32) {
     let smb: kcommon::smem::Shared<u8> = kcommon::smem::dyn_base();
     let sm = smb.addr();
     let (r0, c0) = (bid_x() * PM, bid_y() * PN);
@@ -181,7 +195,13 @@ pub unsafe extern "ptx-kernel" fn muse_pf416(y: *mut f32, ldy: u32, xb: *const u
                 let row = r0 + wr * 32 + nt as u32 * 8 + 2 * t + (c as u32 & 1);
                 if row < rows {
                     let v = scale * tot[f][nt][c];
-                    *y.add(row as usize * ldy as usize + col as usize) = *ws.add(col as usize) * v;
+                    let o = *ws.add(col as usize) * v;
+                    let at = row as usize * ldy as usize + col as usize;
+                    if O16 {
+                        *(y as *mut u16).add(at) = kcommon::bf16::from_f32(o);
+                    } else {
+                        *(y as *mut f32).add(at) = o;
+                    }
                 }
             });
         });

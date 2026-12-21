@@ -9,6 +9,9 @@ use fe_muse::engine::{D, PF_MAX};
 use std::time::Duration;
 
 pub mod local;
+
+/// blocks of a prompt exchange (fe_fabric::Fabric::chunk_grid; fe-fabric's own default is one block an SM)
+pub const CHUNK_GRID: u32 = 6;
 pub use local::connect_local;
 
 pub struct FabricComm {
@@ -36,6 +39,9 @@ impl Comm for FabricComm {
     }
     fn gather_cols_u16(&self, s: &Stream, mine: DevPtr, out: DevPtr, scratch: DevPtr, rows: usize, w: usize) -> Result<()> {
         self.fab.gather_halves(s, mine, out, scratch, rows, w)
+    }
+    fn sum_to_bf16(&self, s: &Stream, partial: DevPtr, out16: DevPtr, n: usize, bf16in: bool) -> Result<bool> {
+        self.fab.reduce_to_bf16_chunked(s, partial, out16, n, bf16in)
     }
     fn send(&mut self, b: &[u8]) -> Result<()> {
         self.fab.link.send(b)
@@ -72,6 +78,11 @@ pub fn connect_env() -> Result<Option<Box<dyn Comm>>> {
     let mut fab = Fabric::connect(rank, &addr).with_context(|| format!("fabric rank {rank} at {addr}"))?;
     let rows: usize = std::env::var("MUSE_TP_ROCE_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(PF_MAX);
     let roce = fab.enable_roce(rows.max(16) * D * 4)?;
+    // prompt exchanges run beside the other half's compute (fe-muse engine/split.rs): a few blocks keep up with the
+    // wire and leave the card to the compute (FE_ROCE_CHUNK_GRID sets another count)
+    if std::env::var_os("FE_ROCE_CHUNK_GRID").is_none() {
+        fab.chunk_grid = CHUNK_GRID;
+    }
     eprintln!("muse tp rank {rank}: fabric up (RoCE {roce} for up to {} rows, NCCL {})", rows.max(16), fab.nccl_version());
     let spin = Duration::from_micros(
         (std::env::var("FE_FOLLOW_SPIN_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(200.0).max(0.0) * 1e3) as u64);

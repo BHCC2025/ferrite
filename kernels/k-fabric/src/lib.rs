@@ -397,7 +397,49 @@ pub unsafe extern "ptx-kernel" fn fab_gather_sum_f32_chunked(
     nqp: u32,
 ) {
     let flag_sh = static_shared!(fab_okc32, u32, 4);
-    gather_sum_chunked::<false>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, chunk_packs, nqp, flag_sh);
+    gather_sum_chunked::<false, false>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, chunk_packs, nqp, flag_sh);
+}
+
+/// fab_gather_sum_f32_chunked with the sum written as bf16 (out bf16 [packs * 4] = bf16(the f32 sum), cvt.rn:
+/// the bits a consumer rounding the f32 sum to bf16 gets). out must not overlap inp.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn fab_gather_sum_f32_chunked_o16(
+    inp: *const u32,
+    out: *mut u32,
+    resid: *const u32,
+    packs: u32,
+    rank: u32,
+    region: *mut u8,
+    slot_bytes: u32,
+    counters: *mut u32,
+    spin_limit: u32,
+    klass: u32,
+    chunk_packs: u32,
+    nqp: u32,
+) {
+    let flag_sh = static_shared!(fab_okc32o, u32, 4);
+    gather_sum_chunked::<false, true>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, chunk_packs, nqp, flag_sh);
+}
+
+/// fab_gather_sum_bf16in_f32_chunked with the sum written as bf16 (out bf16 [packs * 8], cvt.rn). out may
+/// equal inp (every element is read, then written, by the same thread).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn fab_gather_sum_bf16in_chunked_o16(
+    inp: *const u32,
+    out: *mut u32,
+    resid: *const u32,
+    packs: u32,
+    rank: u32,
+    region: *mut u8,
+    slot_bytes: u32,
+    counters: *mut u32,
+    spin_limit: u32,
+    klass: u32,
+    chunk_packs: u32,
+    nqp: u32,
+) {
+    let flag_sh = static_shared!(fab_okc16o, u32, 4);
+    gather_sum_chunked::<true, true>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, chunk_packs, nqp, flag_sh);
 }
 
 /// fab_gather_sum_f32_chunked for bf16 partials (packs of 8 bf16; out f32 [packs * 8] = f32(rank 0's) + f32(rank 1's)
@@ -418,12 +460,12 @@ pub unsafe extern "ptx-kernel" fn fab_gather_sum_bf16in_f32_chunked(
     nqp: u32,
 ) {
     let flag_sh = static_shared!(fab_okc16, u32, 4);
-    gather_sum_chunked::<true>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, chunk_packs, nqp, flag_sh);
+    gather_sum_chunked::<true, false>(inp, out, resid, packs, rank, region, slot_bytes, counters, spin_limit, klass, chunk_packs, nqp, flag_sh);
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gather_sum_chunked<const BF16: bool>(
+unsafe fn gather_sum_chunked<const BF16: bool, const O16: bool>(
     inp: *const u32,
     out: *mut u32,
     resid: *const u32,
@@ -530,9 +572,15 @@ unsafe fn gather_sum_chunked<const BF16: bool>(
                         s[4 + q] += f32::from_bits(r1[q]);
                     }
                 }
-                let o = out.add(8 * i as usize) as *mut [u32; 4];
-                *o = [s[0].to_bits(), s[1].to_bits(), s[2].to_bits(), s[3].to_bits()];
-                *o.add(1) = [s[4].to_bits(), s[5].to_bits(), s[6].to_bits(), s[7].to_bits()];
+                if O16 {
+                    let o = out.add(4 * i as usize) as *mut [u32; 4];
+                    *o = [kcommon::bf16::pack2(s[0], s[1]), kcommon::bf16::pack2(s[2], s[3]), kcommon::bf16::pack2(s[4], s[5]),
+                        kcommon::bf16::pack2(s[6], s[7])];
+                } else {
+                    let o = out.add(8 * i as usize) as *mut [u32; 4];
+                    *o = [s[0].to_bits(), s[1].to_bits(), s[2].to_bits(), s[3].to_bits()];
+                    *o.add(1) = [s[4].to_bits(), s[5].to_bits(), s[6].to_bits(), s[7].to_bits()];
+                }
             } else {
                 let mut s = [0f32; 4];
                 for q in 0..4 {
@@ -544,7 +592,11 @@ unsafe fn gather_sum_chunked<const BF16: bool>(
                         s[q] += f32::from_bits(r[q]);
                     }
                 }
-                *(out.add(4 * i as usize) as *mut [u32; 4]) = [s[0].to_bits(), s[1].to_bits(), s[2].to_bits(), s[3].to_bits()];
+                if O16 {
+                    *(out.add(2 * i as usize) as *mut [u32; 2]) = [kcommon::bf16::pack2(s[0], s[1]), kcommon::bf16::pack2(s[2], s[3])];
+                } else {
+                    *(out.add(4 * i as usize) as *mut [u32; 4]) = [s[0].to_bits(), s[1].to_bits(), s[2].to_bits(), s[3].to_bits()];
+                }
             }
             i += stride;
         }

@@ -28,23 +28,19 @@ pub unsafe extern "ptx-kernel" fn muse_df_embed(out: *mut f32, ids: *const u32, 
     let s = sf.add(id * (D as usize / 16));
     let mut v = [0.0f32; DPT];
     let mut ss = 0.0f32;
-    let mut i = 0;
-    while i < DPT {
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let j = t + 256 * i as u32;
         let byte = *c.add(j as usize / 2) as u32;
         let code = if j & 1 == 0 { byte & 15 } else { byte >> 4 };
         let val = r16(e2m1(code) * e4m3(*s.add(j as usize / 16) as u32) * s2);
         v[i] = val;
         ss += val * val;
-        i += 1;
-    }
+    });
     let inv = if norm != 0 { inv_sqrt(block_sum256(ss, red) / D as f32 + eps) } else { 1.0 };
     let o = out.add((r * D) as usize);
-    let mut i = 0;
-    while i < DPT {
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         *o.add((t + 256 * i as u32) as usize) = if norm != 0 { r16(v[i] * inv) } else { v[i] };
-        i += 1;
-    }
+    });
 }
 
 /// res += add (add non-null), then out = bf16(rms(res) * w) (plain weighted RMSNorm, f32 weight). Rows of D.
@@ -57,8 +53,7 @@ pub unsafe extern "ptx-kernel" fn muse_df_rms(out: *mut f32, res: *mut f32, add:
     let x = res.add((r * D) as usize);
     let mut v = [0.0f32; DPT];
     let mut ss = 0.0f32;
-    let mut i = 0;
-    while i < DPT {
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let j = (t + 256 * i as u32) as usize;
         let mut a = *x.add(j);
         if !add.is_null() {
@@ -67,16 +62,13 @@ pub unsafe extern "ptx-kernel" fn muse_df_rms(out: *mut f32, res: *mut f32, add:
         }
         v[i] = a;
         ss += a * a;
-        i += 1;
-    }
+    });
     let inv = inv_sqrt(block_sum256(ss, red) / D as f32 + eps);
     let o = out.add((r * D) as usize);
-    let mut i = 0;
-    while i < DPT {
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let j = (t + 256 * i as u32) as usize;
         *o.add(j) = r16(v[i] * inv * *w.add(j));
-        i += 1;
-    }
+    });
 }
 
 /// Grouped dynamic two-tap conv over blocks of 16 rows: p = proj + t * pld + poff (this side's [2 taps][416 groups]),

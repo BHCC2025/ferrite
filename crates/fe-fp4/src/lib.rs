@@ -542,6 +542,21 @@ impl PromptLinear {
         }
     }
 
+    /// [`PromptLinear::gemm`] of the activation rows r0..r0 + m of `ws` (r0 % 128 == 0: a row tile of the tiled
+    /// scales) into y (row 0 = activation row r0). The same bits per row as one gemm over all rows (musev: TP
+    /// prompt pieces in two halves).
+    pub fn gemm_rows(&self, kern: &Kernels, s: &Stream, ws: &Workspace, r0: usize, y: DevPtr, ldy: usize, m: usize) -> Result<()> {
+        ensure!(r0 % TILE == 0, "gemm_rows: row {r0} is not on a {TILE}-row tile");
+        if m == 0 {
+            return Ok(());
+        }
+        match self.kind {
+            Kind::Nvfp4 => kern.gemm_fp4(s, y, ldy, ws.codes.ptr().add::<u8>(r0 * self.k / 2), ws.sf.ptr().add::<u8>(r0 * self.k / 16),
+                self.w.ptr(), self.sw.as_ref().unwrap().ptr(), self.alpha.ptr(), None, m, self.n, self.k),
+            Kind::Fp8 => kern.gemm_fp8(s, y, ldy, ws.codes.ptr().add::<u8>(r0 * self.k), self.w.ptr(), self.alpha.ptr(), None, m, self.n, self.k),
+        }
+    }
+
     /// Same contract through cuBLASLt (one matmul per fused part; no residual: `res` must be None).
     /// Needs `load_opts(.., true)` for NVFP4. `plans` caches one plan per (part, m).
     pub fn forward_lt(&self, kern: &Kernels, lt: &lt::Lt, plans: &mut Vec<((usize, usize), lt::Plan)>, s: &Stream,

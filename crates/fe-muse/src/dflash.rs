@@ -252,6 +252,8 @@ impl Model {
             layers {taps:?} (checkpoint target_layer_ids {tl:?}), embed norm {}", dir.display(), weight_bytes as f64 / 1e9,
             kv_bytes as f64 / 1e9, self.slots, if embed_norm { "on" } else { "off" });
         self.dfl = Some(Box::new(d));
+        // decode graphs hold the drafter tap buffers by address
+        self.graphs_clear();
         self.s.sync()?;
         Ok(())
     }
@@ -263,8 +265,17 @@ impl Model {
         let Some(d) = self.dfl.as_mut() else { return Ok(()) };
         if prompt {
             let rows: Vec<(usize, usize)> = items.iter().flat_map(|&(s, p0, n)| (0..n).map(move |i| (s, p0 + i))).collect();
-            let src = d.cap.ptr();
-            return unsafe { self.dfl_ctx_write(src, &rows) };
+            // one prompt item: its rows at positions a later row of the same prefill call writes again (cell = pos % CPS)
+            // are left out; the ring ends the same (long prompts: only the last CPS rows of a call are projected)
+            let end = self.pf_end.get();
+            // MUSE_DFL_SKIP=0: every row, as before
+            let on = std::env::var("MUSE_DFL_SKIP").map_or(true, |v| v != "0");
+            let skip = if on && items.len() == 1 { rows.iter().take_while(|r| r.1 + CPS < end).count() } else { 0 };
+            if skip == rows.len() {
+                return Ok(());
+            }
+            let src = d.cap.at(skip * capw);
+            return unsafe { self.dfl_ctx_write(src, &rows[skip..]) };
         }
         let mut r = 0;
         for &(s, p0, n) in items {
@@ -337,6 +348,24 @@ impl Model {
             }
         }
         Ok(())
+    }
+
+    /// FNV-1a hash of slot `s`'s drafter context (every layer's K and V cells of the slot), for bit checks (musev-pbench).
+    pub fn dfl_ctx_hash(&self, s: usize) -> Result<u64> {
+        let d = self.dfl.as_ref().context("no DFlash2 drafter loaded")?;
+        let n = CPS * KVD;
+        let mut h = 0xcbf29ce484222325u64;
+        let mut v = vec![0u16; n];
+        self.s.sync()?;
+        for ly in &d.layers {
+            for b in [&ly.kc, &ly.vc] {
+                fe_cuda::memcpy_dtoh(&mut v, b.at(s * n))?;
+                for &x in &v {
+                    h = (h ^ x as u64).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        Ok(h)
     }
 
     /// DFlash2 drafts: for each (slot, anchor) - the token picked after the slot's last position - 15 greedy drafts.

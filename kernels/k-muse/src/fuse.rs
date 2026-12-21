@@ -13,21 +13,22 @@ pub unsafe extern "ptx-kernel" fn muse_post_add_rms(x: *mut u16, yf: *const f32,
     let red: Shared<f32> = static_shared!(mpr_red, f32, 32);
     let r = bid_x() as usize;
     let t = tid_x();
+    // the DPT loops unrolled, so v stays in registers (as loops they kept it on the stack: 41 local stores);
+    // the same elements, order and roundings
+    const _: () = assert!(DPT == 26);
     let mut v = [0.0f32; DPT];
     let mut ss = 0.0f32;
-    let mut i = 0;
-    while i < DPT {
+    let yfn = yf.is_null();
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let j = r * D as usize + (t + 256 * i as u32) as usize;
-        let a = if yf.is_null() { bf16::to_f32(*yb.add(j)) } else { r16(*yf.add(j)) };
+        let a = if yfn { bf16::to_f32(*yb.add(j)) } else { r16(*yf.add(j)) };
         v[i] = a;
         ss += a * a;
-        i += 1;
-    }
+    });
     let tot = block_sum256(ss, red);
     let inv = 1.0 / math::sqrt(tot / D as f32 + epa);
     let mut ss2 = 0.0f32;
-    let mut i = 0;
-    while i < DPT {
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let jj = (t + 256 * i as u32) as usize;
         let j = r * D as usize + jj;
         let h = r16((v[i] * inv) * *wpa.add(jj));
@@ -36,20 +37,18 @@ pub unsafe extern "ptx-kernel" fn muse_post_add_rms(x: *mut u16, yf: *const f32,
         let a = bf16::to_f32(nx);
         v[i] = a;
         ss2 += a * a;
-        i += 1;
-    }
+    });
     let tot2 = block_sum256(ss2, red);
     let inv2 = inv_sqrt(tot2 / D as f32 + er);
-    let mut i = 0;
-    while i < DPT {
+    let (of, ob) = (!outf.is_null(), !outb.is_null());
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let j = (t + 256 * i as u32) as usize;
         let y = r16((v[i] * inv2) * *wr.add(j));
-        if !outf.is_null() {
+        if of {
             *outf.add(r * D as usize + j) = y;
         }
-        if !outb.is_null() {
+        if ob {
             *outb.add(r * D as usize + j) = bf16::from_f32(y);
         }
-        i += 1;
-    }
+    });
 }

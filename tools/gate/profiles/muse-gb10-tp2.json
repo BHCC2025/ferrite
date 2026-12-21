@@ -638,6 +638,35 @@
       "tier": "release",
       "est_s": 1200,
       "note": "decode with and without the DFlash2 drafter and prompt speed (prompt cache off), short / 8K / 32K prompts, code and prose: one unscored request then 3 scored"
+    },
+    {
+      "name": "speed-prefill",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "ref",
+          "variant": "cold"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold"
+        }
+      },
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "8k",
+        "32k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 32,
+      "tier": "release",
+      "est_s": 900,
+      "note": "prefill A B B A of the test build against --ref-build (prompt cache off, drafter on as served): the prefill work (muse-pf) is judged on this cell"
     }
   ]
 }

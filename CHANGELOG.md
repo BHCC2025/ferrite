@@ -4,6 +4,58 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.1] - 2026-12-21
+
+### Changed
+
+- **Muse-Glimmer-1.5-30B reads prompts faster on every setup, with the same output.** Prompt speed with the DFlash2
+  drafter loaded, as served, prompt cache off, A B B A against 0.14.0 in this release's tests (3 runs a side, the
+  median and the range of the runs; every exactness cell equal to the references, so the tokens are 0.14.0's):
+  - **One RTX PRO 4000 Blackwell**: 2,973 tok/s at a 3.3K-token prompt (0.14.0: 2,705), 2,717 at 25K (2,434),
+    2,198 at 100K (1,942), +10-13%; a 100K-token prompt's first token after 45.5 s (51.4 s). Without the drafter
+    +2-8%.
+  - **Two RTX PRO 4000 Blackwell, tensor parallel**: 4,562 tok/s at 3.3K (3,261), 4,352 at 25K (3,046), 3,669 at
+    100K (2,621), +40-43%; first token after 0.72 s at 3.3K (1.01 s), 5.74 s at 25K (8.20 s), 27.2 s at 100K
+    (38.1 s). Without the drafter +31-33%.
+  - **One DGX Spark**: 2,189 tok/s at a 6.4K-token prompt (0.14.0: 1,836), 2,068 at 25K (1,705), +19-21%; first token
+    after 2.92 s at 6.4K (3.48 s), 12.1 s at 25K (14.6 s).
+  - **Two DGX Sparks, tensor parallel**: 2,957 tok/s at a 6.4K-token prompt (0.14.0: 2,041), 2,858 at 25K (1,964),
+    +45%; first token after 2.16 s at 6.4K (3.13 s), 8.74 s at 25K (12.72 s).
+  - Decode speed is unchanged (-0.7% to +2.5% in the same tests).
+- What changed, each with a switch that turns it off:
+  - Prompt attention: 15 rows a block with the next key / value tile loading while one is computed, for the global
+    layers (NVFP4 K / V) and the sliding ones (bf16 K / V). `MUSE_PF_ATTN=base`: the 8-row kernels, whose bf16 form
+    now also loads the next tile ahead.
+  - Two RTX cards (tensor parallel in one process): a prompt piece runs in two row halves on two streams, so one
+    half's sums between the cards run while the other half computes (`MUSE_TP_HALVES=0`: whole pieces, which
+    still send the first rows of each sum early; `MUSE_TP_OVERLAP=0`: not that either).
+  - Two DGX Sparks: the same idea over the link between the nodes (`MUSE_PF_SPLIT=0` on both nodes: whole pieces).
+    The link's exchanges use 6 blocks of the GPU for Muse, leaving the rest to the other half's compute
+    (`FE_ROCE_CHUNK_GRID=<blocks>` sets another count; other engines keep one block an SM), and the sums arrive in
+    bf16, the precision the next step reads them in (`MUSE_SUM16=0`: f32).
+  - The DFlash2 drafter's pass over the prompt uses the prompt GEMM kernel for its input layer and skips the context
+    rows its ring would overwrite within the same prompt (`MUSE_PFG_WIDE=0` and `MUSE_DFL_SKIP=0`: as before).
+  - The fused residual add and norm no longer writes an f32 copy that nothing reads (`MUSE_PF_HF=1`: writes it), the
+    norm kernels keep each row in registers, and on one card the attention output projection writes bf16, the
+    precision the next step rounds it to (`MUSE_O16=0`: f32; the gain was measured on DGX Spark).
+- Muse decode on one card runs each step's layers as a CUDA graph, captured once a shape (`MUSE_GRAPH=0`: eager
+  launches). Tensor parallel keeps eager launches; `MUSE_TP_SYNC=flags` (two or three cards of one machine,
+  experimental, off) syncs the cards on the GPU instead.
+- Version 0.14.1.
+
+### Fixed
+
+- `tools/serve-muse-gb10-tp2.sh` ignored `FERRITE_BIN` and always started the checkout's own build, so the gate
+  suite's `--build` / `--ref-build` did not pick the binaries of a `muse-gb10-tp2` run; it now starts `FERRITE_BIN`,
+  with `muse-follow` from beside it.
+
+### Added
+
+- Gate suite: `speed-prefill` cells (prompt speed A B B A against `--ref-build`): in the release tier of `muse-gb10`
+  and `muse-gb10-tp2`, and with `speed-prefill-dfl` (drafter on) in the full tier of `muse-rtxpro4000` and
+  `muse-rtxpro4000-tp2`. `musev-pbench` and `muse-tppbench` take `--dflash` (the drafter loaded as served, with a
+  hash of its context after each prompt); `fp4-peak` measures bf16 MMA and read bandwidth by buffer size.
+
 ## [0.14.0] - 2026-12-21
 
 ### Added
@@ -1138,6 +1190,26 @@ Qwen3.8-27B behind an OpenAI-compatible API.
 - One-line install (`scripts/install.sh`), an agent-led install guide ([AGENTS.md](AGENTS.md)) and a prebuilt
   `ferrite-0.1.0-dgx-spark-aarch64.tar.gz` (aarch64, CUDA 13, kernels for `sm_121a`).
 
+[0.14.1]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.1
+[0.14.0]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.0
+[0.13.1]: https://github.com/BHCC2025/ferrite/releases/tag/v0.13.1
+[0.13.0]: https://github.com/BHCC2025/ferrite/releases/tag/v0.13.0
+[0.12.3]: https://github.com/BHCC2025/ferrite/releases/tag/v0.12.3
+[0.12.2]: https://github.com/BHCC2025/ferrite/releases/tag/v0.12.2
+[0.12.1]: https://github.com/BHCC2025/ferrite/releases/tag/v0.12.1
+[0.12.0]: https://github.com/BHCC2025/ferrite/releases/tag/v0.12.0
+[0.11.0]: https://github.com/BHCC2025/ferrite/releases/tag/v0.11.0
+[0.10.0]: https://github.com/BHCC2025/ferrite/releases/tag/v0.10.0
+[0.9.9]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.9
+[0.9.8]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.8
+[0.9.7]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.7
+[0.9.6]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.6
+[0.9.5]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.5
+[0.9.4]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.4
+[0.9.3]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.3
+[0.9.2]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.2
+[0.9.1]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.1
+[0.9.0]: https://github.com/BHCC2025/ferrite/releases/tag/v0.9.0
 [0.8.1]: https://github.com/BHCC2025/ferrite/releases/tag/v0.8.1
 [0.8.0]: https://github.com/BHCC2025/ferrite/releases/tag/v0.8.0
 [0.7.2]: https://github.com/BHCC2025/ferrite/releases/tag/v0.7.2

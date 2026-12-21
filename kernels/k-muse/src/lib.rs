@@ -146,17 +146,14 @@ pub unsafe extern "ptx-kernel" fn muse_rms(outf: *mut f32, outb: *mut u16, x: *c
     let xr = x.add((src * D) as usize);
     let mut v = [0.0f32; DPT];
     let mut ss = 0.0f32;
-    let mut i = 0;
-    while i < DPT {
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let a = bf16::to_f32(*xr.add((t + 256 * i as u32) as usize));
         v[i] = a;
         ss += a * a;
-        i += 1;
-    }
+    });
     let tot = block_sum256(ss, red);
     let inv = inv_sqrt(tot / D as f32 + eps);
-    let mut i = 0;
-    while i < DPT {
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let j = (t + 256 * i as u32) as usize;
         let y = r16((v[i] * inv) * *w.add(j));
         if !outf.is_null() {
@@ -165,8 +162,7 @@ pub unsafe extern "ptx-kernel" fn muse_rms(outf: *mut f32, outb: *mut u16, x: *c
         if !outb.is_null() {
             *outb.add(r as usize * D as usize + j) = bf16::from_f32(y);
         }
-        i += 1;
-    }
+    });
 }
 
 /// Post norm + residual: y = bf16(yf[r]) (f32 linear output; yf null: yb[r] bf16), h = bf16((y * rsqrt(var(y) +
@@ -178,24 +174,20 @@ pub unsafe extern "ptx-kernel" fn muse_post_add(x: *mut u16, yf: *const f32, yb:
     let t = tid_x();
     let mut v = [0.0f32; DPT];
     let mut ss = 0.0f32;
-    let mut i = 0;
-    while i < DPT {
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let j = r * D as usize + (t + 256 * i as u32) as usize;
         let a = if yf.is_null() { bf16::to_f32(*yb.add(j)) } else { r16(*yf.add(j)) };
         v[i] = a;
         ss += a * a;
-        i += 1;
-    }
+    });
     let tot = block_sum256(ss, red);
     let inv = 1.0 / math::sqrt(tot / D as f32 + eps);
-    let mut i = 0;
-    while i < DPT {
+    kcommon::unroll!(i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25] => {
         let jj = (t + 256 * i as u32) as usize;
         let j = r * D as usize + jj;
         let h = r16((v[i] * inv) * *w.add(jj));
         *x.add(j) = bf16::from_f32(bf16::to_f32(*x.add(j)) + h);
-        i += 1;
-    }
+    });
 }
 
 /// Cache cell of key position `j` of slot `slot`: ring layout (pt null) slot * ring + j % ring, else the page table
@@ -362,6 +354,84 @@ unsafe fn tile(st: &mut St, qa: &[[u32; 4]; 8], ka: u32, va: u32, j0: u32, lo: u
     });
 }
 
+/// tile() with the Q fragments read from shared memory (qs: the warp's [16 heads][SROW] bf16 copy of its row's q)
+/// instead of held in registers. The k-step pairs k2 are the outer loop, so each S accumulator still takes k-steps
+/// 0..7 in order, and the mask, online softmax and P V are tile()'s, line for line: the same bits with 32 fewer live
+/// registers.
+#[inline(always)]
+unsafe fn tile_qs(st: &mut St, qs: u32, ka: u32, va: u32, j0: u32, lo: u32, hi: u32, sl2: f32) {
+    let l = lane();
+    let t = l % 4;
+    let mut s = [[0.0f32; 4]; 4];
+    kcommon::unroll!(k2 in 4 => {
+        let qa0 = ldmatrix_x4(qs + ((l % 16) * SROW + (2 * k2 as u32) * 16 + (l / 16) * 8) * 2);
+        let qa1 = ldmatrix_x4(qs + ((l % 16) * SROW + (2 * k2 as u32 + 1) * 16 + (l / 16) * 8) * 2);
+        kcommon::unroll!(nt in 4 => {
+            let row = nt as u32 * 8 + (l % 8);
+            let col = (k2 as u32 * 2 + l / 16) * 16 + ((l / 8) % 2) * 8;
+            let b = ldmatrix_x4(ka + (row * SROW + col) * 2);
+            mma_bf16_16816(&mut s[nt], qa0, [b[0], b[1]]);
+            mma_bf16_16816(&mut s[nt], qa1, [b[2], b[3]]);
+        });
+    });
+    let mut mx = [f32::NEG_INFINITY; 2];
+    kcommon::unroll!(nt in 4 => {
+        kcommon::unroll!(c in 4 => {
+            let j = j0 + nt as u32 * 8 + 2 * t + (c as u32 & 1);
+            let v = if j >= lo && j <= hi { s[nt][c] * sl2 } else { f32::NEG_INFINITY };
+            s[nt][c] = v;
+            let h = c / 2;
+            mx[h] = math::maxf(mx[h], v);
+        });
+    });
+    kcommon::unroll!(h in 2 => {
+        mx[h] = math::maxf(mx[h], warp::shfl_xor(mx[h], 1));
+        mx[h] = math::maxf(mx[h], warp::shfl_xor(mx[h], 2));
+    });
+    let mut alpha = [1.0f32; 2];
+    let mut mu = [0.0f32; 2];
+    kcommon::unroll!(h in 2 => {
+        let mn = math::maxf(st.m[h], mx[h]);
+        mu[h] = if mn == f32::NEG_INFINITY { 0.0 } else { mn };
+        alpha[h] = if st.m[h] == f32::NEG_INFINITY { 0.0 } else { math::exp2(st.m[h] - mu[h]) };
+        st.m[h] = mn;
+    });
+    let mut ps = [0.0f32; 2];
+    kcommon::unroll!(nt in 4 => {
+        kcommon::unroll!(c in 4 => {
+            let h = c / 2;
+            let v = s[nt][c];
+            let p = if v == f32::NEG_INFINITY { 0.0 } else { math::exp2(v - mu[h]) };
+            s[nt][c] = p;
+            ps[h] += p;
+        });
+    });
+    kcommon::unroll!(h in 2 => {
+        st.l[h] = st.l[h] * alpha[h] + ps[h];
+    });
+    kcommon::unroll!(j in 16 => {
+        st.o[j][0] *= alpha[0];
+        st.o[j][1] *= alpha[0];
+        st.o[j][2] *= alpha[1];
+        st.o[j][3] *= alpha[1];
+    });
+    kcommon::unroll!(k2 in 2 => {
+        let a = [bf16::pack2(s[2 * k2][0], s[2 * k2][1]), bf16::pack2(s[2 * k2][2], s[2 * k2][3]),
+            bf16::pack2(s[2 * k2 + 1][0], s[2 * k2 + 1][1]), bf16::pack2(s[2 * k2 + 1][2], s[2 * k2 + 1][3])];
+        kcommon::unroll!(jp in 8 => {
+            let key = k2 as u32 * 16 + (l % 16);
+            let col = (jp as u32 * 2 + l / 16) * 8;
+            let b = ldmatrix_x4_trans(va + (key * SROW + col) * 2);
+            mma_bf16_16816(&mut st.o[2 * jp], a, [b[0], b[1]]);
+            mma_bf16_16816(&mut st.o[2 * jp + 1], a, [b[2], b[3]]);
+        });
+    });
+}
+
+/// rows (warps) a muse_attn_pf_f4s block, and the smem of one warp's q copy
+pub const PFS_ROWS: u32 = 15;
+const QS_B: u32 = QPK * SROW * 2;
+
 /// Copy the 32 keys of kv head kvh from cell c0.. (contiguous) of kc / vc into smem tiles at ka / va, threads
 /// tid0.. of nthr (each 16-byte chunk once): 32 keys x 256 bytes = 512 chunks a tile.
 #[inline(always)]
@@ -412,7 +482,7 @@ fn key_lo(p: u32, win: u32) -> u32 {
 /// Prompt rows of ONE slot at consecutive positions pos0.. (row r at pos0 + r): block = 8 warps = 8 rows, all 16 q
 /// heads of kv head bid_y each (the MMA rows); the K / V tiles are shared by the block. win = 2048 (sliding) or 0
 /// (full). q bf16 [rows][32][128]; out ao f32 [rows][4096] gated (qkvg = the gate source). grid = (ceil(n / 8), 2),
-/// block = 256, dynamic smem 2 * TILE_B.
+/// block = 256, dynamic smem 4 * TILE_B (two K / V tile buffers).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn muse_attn_pf(ao: *mut f32, q: *const u16, qkvg: *const f32, kc: *const u16,
     vc: *const u16, n: u32, pos0: u32, slot: u32, win: u32, pt: *const u32, maxp: u32, ring: u32, sl2: f32) {
@@ -431,18 +501,95 @@ pub unsafe extern "ptx-kernel" fn muse_attn_pf(ao: *mut f32, q: *const u16, qkvg
     let va = ka + TILE_B;
     let qa = load_q(q.add(((if live { r } else { rlast }) * NQ * HD + kvh * QPK * HD) as usize));
     let mut st = st_new();
+    // two K / V buffers: tile j0 + TK loads while tile j0 computes (same tiles, same order, same bits)
     let mut j0 = blo / TK * TK;
-    while j0 <= bhi {
-        let c0 = cell(pt, maxp, ring, slot, j0);
-        load_tile(kc, vc, c0, kvh, ka, va, tid_x(), 256);
+    let mut b = 0u32;
+    if j0 <= bhi {
+        load_tile(kc, vc, cell(pt, maxp, ring, slot, j0), kvh, ka, va, tid_x(), 256);
         cp_async_commit();
-        cp_async_wait_all();
-        sync_threads();
-        if live && j0 <= p && j0 + TK > lo {
-            tile(&mut st, &qa, ka, va, j0, lo, p, sl2);
+    }
+    while j0 <= bhi {
+        let jn = j0 + TK;
+        if jn <= bhi {
+            let nb = (b ^ 1) * 2 * TILE_B;
+            load_tile(kc, vc, cell(pt, maxp, ring, slot, jn), kvh, ka + nb, va + nb, tid_x(), 256);
+            cp_async_commit();
+            cp_async_wait::<1>();
+        } else {
+            cp_async_wait_all();
         }
         sync_threads();
-        j0 += TK;
+        if live && j0 <= p && j0 + TK > lo {
+            let cb = b * 2 * TILE_B;
+            tile(&mut st, &qa, ka + cb, va + cb, j0, lo, p, sl2);
+        }
+        sync_threads();
+        j0 = jn;
+        b ^= 1;
+    }
+    if live {
+        kcommon::unroll!(h in 2 => {
+            st.l[h] += warp::shfl_xor(st.l[h], 1);
+            st.l[h] += warp::shfl_xor(st.l[h], 2);
+        });
+        write_out(&st, ao.add((r * NQ * HD) as usize), qkvg.add((r * LDQKVG + OG) as usize), kvh * QPK);
+    }
+}
+
+/// muse_attn_pf (bf16 caches: the sliding layers, and the global ones with MUSE_GLOBAL_KV=bf16) the way of
+/// muse_attn_pf_f4s_t480: 15 rows a block with q in smem (tile_qs), and the cp.async of tile j0 + 32 issued into the
+/// second buffer right after the barrier that makes tile j0 visible, so it lands while j0 is computed (one barrier a
+/// tile). Each row sees the tiles of muse_attn_pf in the same order with the same arithmetic: the same bits.
+/// grid = (ceil(n / 15), kv heads), block = 480, dynamic smem 4 * TILE_B + 15 * QS_B.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_attn_pf_s_t480(ao: *mut f32, q: *const u16, qkvg: *const f32, kc: *const u16,
+    vc: *const u16, n: u32, pos0: u32, slot: u32, win: u32, pt: *const u32, maxp: u32, ring: u32, sl2: f32) {
+    const R: u32 = PFS_ROWS;
+    let w = warp_id();
+    let l = lane();
+    let kvh = bid_y();
+    let r0 = bid_x() * R;
+    let rlast = if r0 + R - 1 < n { r0 + R - 1 } else { n - 1 };
+    let r = r0 + w;
+    let live = r < n;
+    let p = pos0 + if live { r } else { rlast };
+    let lo = key_lo(p, win);
+    let blo = key_lo(pos0 + r0, win);
+    let bhi = pos0 + rlast;
+    let sm: Shared<u16> = smem::dyn_base();
+    let base = sm.addr();
+    let qs = base + 4 * TILE_B + w * QS_B;
+    let mut j0 = blo / TK * TK;
+    load_tile(kc, vc, cell(pt, maxp, ring, slot, j0), kvh, base, base + TILE_B, tid_x(), 32 * R);
+    cp_async_commit();
+    {
+        // the warp's q into its [16][SROW] copy (the first barrier makes it visible)
+        let src = q.add(((if live { r } else { rlast }) * NQ * HD + kvh * QPK * HD) as usize) as *const u8;
+        kcommon::unroll!(k in 8 => {
+            let c = l + 32 * k as u32;
+            let (h, part) = (c / 16, c % 16);
+            cp_async_16(qs + (h * SROW + part * 8) * 2, src.add((h * HD * 2 + part * 16) as usize));
+        });
+        cp_async_commit();
+    }
+    let mut st = st_new();
+    let mut b = 0u32;
+    while j0 <= bhi {
+        let jn = j0 + TK;
+        cp_async_wait_all();
+        sync_threads();
+        if jn <= bhi {
+            // the other buffer was last read by tile j0 - 32, which every warp finished before this barrier
+            let kn = base + (b ^ 1) * 2 * TILE_B;
+            load_tile(kc, vc, cell(pt, maxp, ring, slot, jn), kvh, kn, kn + TILE_B, tid_x(), 32 * R);
+            cp_async_commit();
+        }
+        let ka = base + b * 2 * TILE_B;
+        if live && j0 <= p && j0 + TK > lo {
+            tile_qs(&mut st, qs, ka, ka + TILE_B, j0, lo, p, sl2);
+        }
+        b ^= 1;
+        j0 = jn;
     }
     if live {
         kcommon::unroll!(h in 2 => {

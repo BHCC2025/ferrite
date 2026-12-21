@@ -635,6 +635,80 @@
       ],
       "expect": "red",
       "est_s": 300
+    },
+    {
+      "name": "speed-prefill",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "ref",
+          "variant": "cold"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "off": {
+          "MUSE_DFLASH": "0"
+        }
+      },
+      "contexts": [
+        "4k",
+        "32k",
+        "128k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 16,
+      "tier": "full",
+      "est_s": 1500,
+      "note": "prompt speed (one card): A B B A of the reference build (--ref-build) against this build, prompt cache off, 4K / 32K / 128K code prompts, one unscored request then 3 scored, 16 tokens out (decode is not the point); run alone with --tier full --only '^speed-prefill$', --param 'contexts=[...]' for other sizes"
+    },
+    {
+      "name": "speed-prefill-dfl",
+      "check": "speed",
+      "arms": {
+        "A": {
+          "build": "ref",
+          "variant": "cold"
+        },
+        "B": {
+          "build": "test",
+          "variant": "cold"
+        }
+      },
+      "order": [
+        "A",
+        "B",
+        "B",
+        "A"
+      ],
+      "drafts": {
+        "on": {}
+      },
+      "contexts": [
+        "4k",
+        "32k",
+        "128k"
+      ],
+      "kinds": [
+        "code"
+      ],
+      "runs": 3,
+      "tokens": 16,
+      "tier": "full",
+      "est_s": 1500,
+      "note": "prompt speed with the DFlash2 drafter loaded, as served (its prompt context pass included): A B B A of the reference build (--ref-build) against the test build, cold prompts, the same contexts as speed-prefill"
     }
   ]
 }

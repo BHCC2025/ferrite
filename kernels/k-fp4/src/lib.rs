@@ -860,7 +860,7 @@ pub unsafe extern "ptx-kernel" fn fe_gemm_nvfp4_n256_noload(c: *mut u16, a: *con
 // ---- peak probe -------------------------------------------------------------------------------
 
 /// Tensor-core peak probe: each warp issues `iters` x 16 independent mma (4 x 4 accumulator tiles) from
-/// registers, no memory traffic. `fp4` != 0: NVFP4 m16n8k64, else FP8 m16n8k32. Writes one float per
+/// registers, no memory traffic. `fp4` != 0: NVFP4 m16n8k64, 4: bf16 m16n8k16 (f32 accumulate), else FP8 m16n8k32. Writes one float per
 /// thread so nothing is dead code.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn fe_fp4_peak(out: *mut f32, iters: u32, fp4: u32) {
@@ -869,7 +869,16 @@ pub unsafe extern "ptx-kernel" fn fe_fp4_peak(out: *mut f32, iters: u32, fp4: u3
     let b = [0x22222222u32, 0x11111111 ^ l];
     let mut acc = [[[0.0f32; 4]; 4]; 4];
     let mut i = 0;
-    if fp4 == 3 {
+    if fp4 == 4 {
+        while i < iters {
+            kcommon::unroll!(mt in 4 => {
+                kcommon::unroll!(nt in 4 => {
+                    mma_bf16_16816(&mut acc[mt][nt], a, b);
+                });
+            });
+            i += 1;
+        }
+    } else if fp4 == 3 {
         while i < iters {
             kcommon::unroll!(mt in 4 => {
                 kcommon::unroll!(nt in 4 => {
@@ -913,4 +922,24 @@ pub unsafe extern "ptx-kernel" fn fe_fp4_peak(out: *mut f32, iters: u32, fp4: u3
         });
     });
     *out.add((bid_x() * bdim_x() + tid_x()) as usize) = s;
+}
+
+/// fp4-peak: read `packs` 16-byte packs of src `reps` times (L2 / DRAM read bandwidth; L1 not allocated), grid-stride.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn fe_read_bw(src: *const u32, packs: u32, reps: u32, out: *mut u32) {
+    let stride = gdim_x() * bdim_x();
+    let mut acc = 0u32;
+    let mut r = 0;
+    while r < reps {
+        let mut i = bid_x() * bdim_x() + tid_x();
+        while i < packs {
+            let v = kcommon::ldg_stream_v4(src.add(4 * i as usize));
+            acc ^= v[0] ^ v[1] ^ v[2] ^ v[3];
+            i += stride;
+        }
+        r += 1;
+    }
+    if acc == 0x9e37_79b9 {
+        *out = acc;
+    }
 }

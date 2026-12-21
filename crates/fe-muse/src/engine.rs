@@ -9,8 +9,11 @@ use std::path::Path;
 mod bench;
 mod smg;
 mod pfg;
+mod halves;
+mod split;
 pub mod tp;
 use pfg::Pfg;
+use split::Split;
 use smg::Smg;
 
 pub const D: usize = 6656;
@@ -41,6 +44,28 @@ const GEMV_ROWS: usize = 32;
 /// K splits of the decode MLP's gate|up and down GEMVs
 const KSG: usize = 1;
 const KSD: usize = 4;
+
+/// most decode graphs kept (past it the cache starts again)
+const GRAPH_MAX: usize = 256;
+
+/// What one forward's layer pass needs (Model::run_layers).
+#[derive(Clone, Copy)]
+struct Pass {
+    n: usize,
+    prompt: bool,
+    /// verify-row groups (muse_attn_dec_f4g); n: every item one row
+    ng: usize,
+    /// grid z of the global-layer decode attention (>= the tiles' need; a graph uses its bucket)
+    zmax: u32,
+    /// z slots of part (the kernels' layout)
+    zalloc: u32,
+    pos0: u32,
+    slot0: u32,
+    img: bool,
+    sl2: f32,
+    want_stage: bool,
+    want_taps: bool,
+}
 
 fn gemv_ctas() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -115,6 +140,8 @@ struct Fns {
     par: Function,
     qkv: Function,
     attn_pf: Function,
+    /// muse_attn_pf_s_t480 (15 rows a block, loads ahead; the same bits); None with MUSE_PF_ATTN=base
+    attn_pfs: Option<Function>,
     attn_dec: Function,
     attn_merge: Function,
     softcap: Function,
@@ -207,8 +234,22 @@ pub struct Model {
     pfg: Option<Pfg>,
     /// the bf16 copy of b.hf (pfg / smg xb) the input RMSNorm wrote for the layer's qkvg; 0: none
     hf_xb: std::cell::Cell<DevPtr>,
+    /// with hf_xb: the hf rows that bf16 copy is of, when not hf's first row (Split's second half)
+    hf_src: std::cell::Cell<DevPtr>,
+    /// musev: tensor-parallel prompt pieces in two row halves (engine/halves.rs; MUSE_TP_HALVES=0: off)
+    halves: Option<halves::Halves>,
+    /// prompt forwards in two halves, exchanges under compute (engine/split.rs; tensor parallel over a
+    /// transport without overlap, fe-fabric; MUSE_PF_SPLIT=0: off)
+    split: Option<Split>,
     /// tensor parallelism: this rank's share and the transport (engine/tp.rs; None: one card)
     pub tp: Option<tp::Tp>,
+    /// decode / verify layer passes as CUDA graphs, by (rows, row groups, z bucket); MUSE_GRAPH=0: eager launches.
+    /// Each Model (each TP rank) holds its own, captured on its own stream.
+    graphs: std::collections::HashMap<(usize, usize, u32), fe_cuda::Graph>,
+    graph_on: bool,
+    graph_caps: usize,
+    /// end position of the prefill call in progress (0: none): drafter context rows it overwrites later are skipped
+    pub(crate) pf_end: std::cell::Cell<usize>,
 }
 
 /// The global layers' NVFP4 K / V (k-muse kvf4.rs): each global layer's k / v buffer holds codes [cell][2][64 bytes]
@@ -219,6 +260,9 @@ pub struct KvF4 {
     attn_dec: Function,
     /// muse_attn_dec_f4g: verify rows of one slot share the K / V tiles (MUSE_DECG=0: muse_attn_dec_f4 a row)
     attn_decg: Option<Function>,
+    /// muse_attn_pf_f4s_t480 for prompts (15 rows a block, tile loads ahead; the same bits); None with
+    /// MUSE_PF_ATTN=base: muse_attn_pf_f4 (8 rows a block)
+    attn_pfs: Option<Function>,
     /// cells of a global layer's buffer (pages * PAGE)
     cells: usize,
 }
@@ -227,6 +271,20 @@ pub struct KvF4 {
 /// rows of a muse_attn_dec_f4g group (k-muse DECG_ROWS)
 const DECG_ROWS: usize = 4;
 const F4_CELL: usize = (NKV * HD / 2 + NKV * HD / 16) / 2;
+/// rows a muse_attn_pf_f4s_t480 block (k-muse PFS_ROWS) and its dynamic smem: two K + V tiles and 15 q copies
+/// [16][136] bf16
+const PFS_ROWS: usize = 15;
+const PFS_SMEM: u32 = 4 * TILE_B + PFS_ROWS as u32 * 16 * 136 * 2;
+
+/// MUSE_PF_ATTN=base: the prompt attention kernels of 8 rows a block (muse_attn_pf, muse_attn_pf_f4) instead of
+/// the 15-row ones (muse_attn_pf_s_t480, muse_attn_pf_f4s_t480); the same bits.
+fn pf_attn_base() -> Result<bool> {
+    match std::env::var("MUSE_PF_ATTN").as_deref() {
+        Err(_) | Ok("15") => Ok(false),
+        Ok("base") => Ok(true),
+        Ok(v) => bail!("MUSE_PF_ATTN={v}: 15 (default) or base"),
+    }
+}
 
 impl KvF4 {
     /// MUSE_GLOBAL_KV: nvfp4 (default) or bf16.
@@ -238,8 +296,12 @@ impl KvF4 {
         }
         let k = KvF4 { qkv: mm.function("muse_qkv_f4")?, attn_pf: mm.function("muse_attn_pf_f4")?,
             attn_dec: mm.function("muse_attn_dec_f4")?, cells,
-            attn_decg: if std::env::var("MUSE_DECG").map_or(true, |v| v != "0") { Some(mm.function("muse_attn_dec_f4g_t512")?) } else { None } };
+            attn_decg: if std::env::var("MUSE_DECG").map_or(true, |v| v != "0") { Some(mm.function("muse_attn_dec_f4g_t512")?) } else { None },
+            attn_pfs: if pf_attn_base()? { None } else { Some(mm.function("muse_attn_pf_f4s_t480")?) } };
         k.attn_pf.set_max_dynamic_smem(2 * TILE_B)?;
+        if let Some(f) = &k.attn_pfs {
+            f.set_max_dynamic_smem(PFS_SMEM)?;
+        }
         k.attn_dec.set_max_dynamic_smem(8 * TILE_B)?;
         if let Some(f) = &k.attn_decg {
             f.set_max_dynamic_smem(8 * TILE_B)?;
@@ -319,6 +381,7 @@ impl Model {
             par: mm.function("muse_post_add_rms")?,
             qkv: mm.function("muse_qkv")?,
             attn_pf: mm.function("muse_attn_pf")?,
+            attn_pfs: if pf_attn_base()? { None } else { Some(mm.function("muse_attn_pf_s_t480")?) },
             attn_dec: mm.function("muse_attn_dec")?,
             attn_merge: mm.function("muse_attn_merge")?,
             softcap: mm.function("muse_softcap")?,
@@ -333,7 +396,10 @@ impl Model {
             g432: mm.function("muse_gemv432")?,
             _m: (mm, mq),
         };
-        f.attn_pf.set_max_dynamic_smem(2 * TILE_B)?;
+        f.attn_pf.set_max_dynamic_smem(4 * TILE_B)?;
+        if let Some(g) = &f.attn_pfs {
+            g.set_max_dynamic_smem(PFS_SMEM)?;
+        }
         f.attn_dec.set_max_dynamic_smem(8 * TILE_B)?;
         let fp4 = fe_fp4::Kernels::load()?;
         let s = Stream::new()?;
@@ -429,12 +495,19 @@ impl Model {
             *v = 1.0f32 / 500000.0f32.powf(e);
         }
         let pt = DeviceBuffer::<u32>::zeroed(slots * maxp)?;
+        let mut tp = tp;
+        let split = Split::agree(tp.as_mut())?;
         s.sync()?;
         eprintln!("muse: loaded in {:.0} s: weights {:.2} GB, K/V {:.2} GB ({pages} pages of {PAGE} for the {} global layers ({}), ring {RING} x {slots} slots)",
             t0.elapsed().as_secs_f64(), weight_bytes as f64 / 1e9, kv_bytes as f64 / 1e9, NL / 4, if kvf4.is_some() { "NVFP4" } else { "bf16" });
         Ok(Model { slots, ctx, s, f, fp4, emb_codes, emb_sf, emb_s2, layers, normf, head, b, inv_freq, maxp, pages,
             free: (0..pages as u32).rev().collect(), table: vec![vec![]; slots], pt, pt_dirty: true, lens: vec![0; slots],
-            tokens: vec![vec![]; slots], weight_bytes, kv_bytes, img_rows: vec![], img_buf: DeviceBuffer::zeroed(D)?, taps: None, stage: None, dbg_gu, pending: vec![vec![]; slots], dfl: None, kvf4, smg, pfg, hf_xb: std::cell::Cell::new(DevPtr(0)), tp })
+            tokens: vec![vec![]; slots], weight_bytes, kv_bytes, img_rows: vec![], img_buf: DeviceBuffer::zeroed(D)?, taps: None, stage: None, dbg_gu, pending: vec![vec![]; slots], dfl: None, kvf4, smg, pfg, hf_xb: std::cell::Cell::new(DevPtr(0)), hf_src: std::cell::Cell::new(DevPtr(0)), halves: halves::Halves::from_env(tp.as_ref())?, split, tp,
+            graphs: Default::default(), graph_caps: 0,
+            // the debug compares sync inside the pass: no graphs with them
+            graph_on: std::env::var("MUSE_GRAPH").map_or(true, |v| v != "0") && std::env::var_os("MUSE_DECG_CHECK").is_none()
+                && std::env::var_os("MUSE_GEMV_CHECK").is_none(),
+            pf_end: std::cell::Cell::new(0) })
     }
 
     /// the logits scratch (LOGIT_MAX rows of VOCAB f32; the drafter's unary logits reuse it)
@@ -803,14 +876,31 @@ impl Model {
     }
 
     /// q4f_gemv_f4 over raw weight pointers (n rows of k: codes [n][k/2], scales [n][k/16], per-row scales [n]).
-    pub(crate) unsafe fn gemv_f4_raw(&self, y: DevPtr, ldy: usize, x: DevPtr, ldx: usize, rows: usize, codes: DevPtr,
-        sf: DevPtr, ws: DevPtr, n: usize, k: usize) -> Result<()> {
+    /// gemv_f4_raw's K split
+    fn gemv_f4_ks(n: usize, k: usize) -> usize {
         let mut ks = 1usize;
         // split K inside the CTA until the grid has enough CTAs to keep the card's memory busy (MUSE_GEMV_CTAS, 280)
         let want = gemv_ctas();
         while ks < 8 && n.div_ceil(128 / ks) < want && k % (128 * ks * 2) == 0 {
             ks *= 2;
         }
+        ks
+    }
+
+    /// gemv_f4 into bf16 y16 (bf16 of gemv_f4's f32 y, the same bits) where muse_pf416 takes it; false: not
+    /// taken, nothing enqueued. MUSE_O16=0: never.
+    pub(crate) unsafe fn gemv_f4_o16(&self, y16: DevPtr, ldy: usize, x: DevPtr, ldx: usize, rows: usize, w: &Nv4) -> Result<bool> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("MUSE_O16").map_or(true, |v| v != "0")) {
+            return Ok(false);
+        }
+        let ks = Self::gemv_f4_ks(w.n, w.k);
+        unsafe { self.gemv_pfg_o(y16, ldy, x, ldx, rows, w.codes.ptr(), w.sf.ptr(), w.ws.ptr(), w.n, w.k, ks, true) }
+    }
+
+    pub(crate) unsafe fn gemv_f4_raw(&self, y: DevPtr, ldy: usize, x: DevPtr, ldx: usize, rows: usize, codes: DevPtr,
+        sf: DevPtr, ws: DevPtr, n: usize, k: usize) -> Result<()> {
+        let ks = Self::gemv_f4_ks(n, k);
         if unsafe { self.gemv_pfg(y, ldy, x, ldx, rows, codes, sf, ws, n, k, ks)? } {
             return Ok(());
         }
@@ -894,163 +984,51 @@ impl Model {
             }
             unsafe { self.s.memcpy_htod(self.b.img_map.ptr(), &m)? };
         }
-        let b = &self.b;
-        let s = &self.s;
         let sl2 = (1.0f32 / (HD as f32).sqrt()) * std::f32::consts::LOG2_E;
         let want_taps = self.taps.is_some();
         let mut tapv: Vec<(usize, Vec<u16>)> = vec![];
         let want_stage = self.stage.is_some();
         let mut st: Vec<(String, Vec<f32>)> = vec![];
-        unsafe {
-            s.launch(&self.f.embed, n as u32, 256, 0, (b.x.ptr(), b.ids.ptr(), self.emb_codes.ptr(), self.emb_sf.ptr(),
-                self.emb_s2, 1e-5f32, self.img_buf.ptr(), if img { b.img_map.ptr() } else { DevPtr(0) }))?;
-            if want_stage { st.push(("emb".into(), grab_bf16(s, b.x.ptr(), n * D)?)); }
-            let zmax = if prompt { 1 } else {
-                pos.iter().map(|&p| {
-                    let lo = if p + 1 < WIN { 0 } else { p + 1 - WIN };
-                    let _ = lo;
-                    ((p as usize) / DEC_CHT + 2) as u32
-                }).max().unwrap_or(1)
-            };
-            let zalloc = (self.ctx.div_ceil(DEC_CHT) + 1) as u32;
-            let zmax = zmax.min(zalloc);
-            // kv / q heads of this card (tensor parallel: the rank's, at kv head 0's places)
-            // musev (k-muse fuse.rs): post_add + the next RMSNorm in one kernel, and the input RMSNorm also writing
-            // qkvg's bf16 x; MUSE_FUSE=0 (or staging) runs the separate kernels
-            let fuse = !want_stage && std::env::var("MUSE_FUSE").map_or(true, |v| v != "0");
-            let xbo = if !fuse { DevPtr(0) } else if prompt { self.pfg.as_ref().map_or(DevPtr(0), |p| p.xb.ptr()) }
-                else if n <= DEC_MAX { self.smg.as_ref().map_or(DevPtr(0), |g| g.xb.ptr()) } else { DevPtr(0) };
-            let nl = self.layers.len();
-            let mut normed = false;
-            for (li, l) in self.layers.iter().enumerate() {
-                let sliding = is_sliding(li);
-                let (ptp, ring, win) = if sliding { (DevPtr(0), RING as u32, WIN) } else { (self.pt.ptr(), 0u32, 0u32) };
-                // kv / q heads of this card in this layer (tensor parallel: the rank's, at kv head 0's places; TP3:
-                // (0, 0) where the rank holds no attention, its o_proj partial then not read)
-                let (nkv, nq) = self.tp.as_ref().map_or((NKV as u32, NQ as u32), |t| t.heads(li));
-                if !normed {
-                    s.launch(&self.f.rms, n as u32, 256, 0, (b.hf.ptr(), xbo, b.x.ptr(), l.w_in.ptr(), 1e-5f32, DevPtr(0)))?;
+        let zalloc = (self.ctx.div_ceil(DEC_CHT) + 1) as u32;
+        let zmax = if prompt { 1 } else { pos.iter().map(|&p| ((p as usize) / DEC_CHT + 2) as u32).max().unwrap_or(1) };
+        let zmax = zmax.min(zalloc);
+        let lp = Pass { n, prompt, ng: grp.len(), zmax, zalloc, pos0: pos[0], slot0: slot[0], img, sl2, want_stage, want_taps };
+        // tensor parallel: the layers' collectives are numbered from 0 in every forward, graph or not, on every rank
+        // (a captured pass keeps the parities it was captured with), and the ones after the layers from 2 NL
+        if let Some(t) = &self.tp {
+            t.comm.set_calls(0);
+        }
+        let tp_graph = self.tp.as_ref().is_none_or(|t| t.comm.capturable());
+        if !prompt && !img && !want_stage && !want_taps && self.graph_on && tp_graph {
+            // decode / verify: the layers as one CUDA graph a shape (rows, row groups, z bucket), captured on first use.
+            // A wider z grid gives the same bits: every attention block derives its own tile count from pos[r] and
+            // returns for z past it, and part is laid out by zalloc
+            let zb = if zmax <= 2 { 2 } else { zmax.div_ceil(8) * 8 }.min(zalloc);
+            let key = (n, grp.len(), zb);
+            if !self.graphs.contains_key(&key) {
+                if self.graphs.len() >= GRAPH_MAX {
+                    self.graphs.clear();
                 }
-                normed = false;
-                let ds = want_stage && li == 0;
-                if ds { st.push(("h".into(), grab_f32(s, b.hf.ptr(), n * D)?)); }
-                if nkv > 0 {
-                self.hf_xb.set(xbo);
-                if let Some(t) = &self.tp {
-                    t.qkvg(self, l, n, prompt)?;
-                } else if prompt {
-                    self.gemv_f4(b.qkvg.ptr(), LDQKVG, b.hf.ptr(), D, n, &l.qkvg)?;
-                } else {
-                    self.gemv_dec(b.qkvg.ptr(), LDQKVG, b.hf.ptr(), D, n, &l.qkvg)?;
+                let lp = Pass { zmax: zb, ..lp };
+                let t0 = std::time::Instant::now();
+                self.s.begin_capture()?;
+                let r = unsafe { self.run_layers(&lp, &mut st, &mut tapv) };
+                let g = self.s.end_capture();
+                r.context("decode graph capture")?;
+                let g = g.context("decode graph instantiate")?;
+                self.graph_caps += 1;
+                if self.graph_caps.is_power_of_two() {
+                    eprintln!("muse: decode graph {} captured: {n} rows, {} groups, z {zb}, {} nodes, {:.1} ms", self.graph_caps,
+                        grp.len(), g.nodes(), t0.elapsed().as_secs_f64() * 1e3);
                 }
-                self.hf_xb.set(DevPtr(0));
-                if ds { st.push(("qkvg_raw".into(), grab_f32(s, b.qkvg.ptr(), n * LDQKVG)?)); }
-                if let (false, Some(g)) = (sliding, &self.kvf4) {
-                    // global layer, NVFP4 K / V (k-muse kvf4.rs)
-                    let ((kc, ks), (vc, vs)) = (g.split(&l.k), g.split(&l.v));
-                    s.launch(&g.qkv, (n as u32, (NQ + 2 * NKV) as u32), 32, 0, (b.qkvg.ptr(), b.q.ptr(), b.cs.ptr(),
-                        0u32, 3.87f32, 1e-5f32, kc, ks, vc, vs, b.pos.ptr(), b.slot.ptr(), ptp, self.maxp as u32, ring))?;
-                    if prompt {
-                        s.launch(&g.attn_pf, (n.div_ceil(8) as u32, nkv), 256, 2 * TILE_B, (b.ao.ptr(), b.q.ptr(),
-                            b.qkvg.ptr(), kc, ks, vc, vs, n as u32, pos[0], slot[0], win, ptp, self.maxp as u32, ring, sl2))?;
-                    } else {
-                        match &g.attn_decg {
-                            Some(fg) if grp.len() < n => s.launch(fg, (grp.len() as u32, nkv, zmax),
-                                128 * DECG_ROWS as u32, 8 * TILE_B, (b.ao.ptr(), b.part.ptr(), b.q.ptr(), b.qkvg.ptr(), kc, ks,
-                                vc, vs, b.pos.ptr(), b.slot.ptr(), b.grp.ptr(), ptp, self.maxp as u32, ring, sl2, zalloc))?,
-                            _ => s.launch(&g.attn_dec, (n as u32, nkv, zmax), 128, 8 * TILE_B, (b.ao.ptr(),
-                                b.part.ptr(), b.q.ptr(), b.qkvg.ptr(), kc, ks, vc, vs, b.pos.ptr(), b.slot.ptr(), win, ptp,
-                                self.maxp as u32, ring, sl2, zalloc))?,
-                        }
-                        s.launch(&self.f.attn_merge, (n as u32, nq), 128, 0, (b.ao.ptr(), b.part.ptr(), b.qkvg.ptr(),
-                            b.pos.ptr(), win, zalloc))?;
-                        if g.attn_decg.is_some() && grp.len() < n && std::env::var_os("MUSE_DECG_CHECK").is_some() {
-                            // debug: muse_attn_dec_f4 a row next to the grouped result, bit for bit
-                            let mut want = vec![0f32; n * NQ * HD];
-                            s.memcpy_dtoh(&mut want, b.ao.ptr())?;
-                            s.launch(&g.attn_dec, (n as u32, NKV as u32, zmax), 128, 8 * TILE_B, (b.ao.ptr(),
-                                b.part.ptr(), b.q.ptr(), b.qkvg.ptr(), kc, ks, vc, vs, b.pos.ptr(), b.slot.ptr(), win, ptp,
-                                self.maxp as u32, ring, sl2, zalloc))?;
-                            s.launch(&self.f.attn_merge, (n as u32, NQ as u32), 128, 0, (b.ao.ptr(), b.part.ptr(),
-                                b.qkvg.ptr(), b.pos.ptr(), win, zalloc))?;
-                            let mut got = vec![0f32; n * NQ * HD];
-                            s.memcpy_dtoh(&mut got, b.ao.ptr())?;
-                            s.sync()?;
-                            let diff = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
-                            eprintln!("decg check layer {li} rows {n} groups {}: {diff} of {} values differ", grp.len(), want.len());
-                        }
-                    }
-                } else {
-                s.launch(&self.f.qkv, (n as u32, (NQ + 2 * NKV) as u32), 32, 0, (b.qkvg.ptr(), b.q.ptr(), b.cs.ptr(),
-                    sliding as u32, 3.87f32, 1e-5f32, l.k.ptr(), l.v.ptr(), b.pos.ptr(), b.slot.ptr(), ptp,
-                    self.maxp as u32, ring))?;
-                if prompt {
-                    s.launch(&self.f.attn_pf, (n.div_ceil(8) as u32, nkv), 256, 2 * TILE_B, (b.ao.ptr(), b.q.ptr(),
-                        b.qkvg.ptr(), l.k.ptr(), l.v.ptr(), n as u32, pos[0], slot[0], win, ptp, self.maxp as u32, ring, sl2))?;
-                } else {
-                    let zm = if sliding { 2 } else { zmax };
-                    s.launch(&self.f.attn_dec, (n as u32, nkv, zm), 128, 8 * TILE_B, (b.ao.ptr(), b.part.ptr(),
-                        b.q.ptr(), b.qkvg.ptr(), l.k.ptr(), l.v.ptr(), b.pos.ptr(), b.slot.ptr(), win, ptp,
-                        self.maxp as u32, ring, sl2, zalloc))?;
-                    s.launch(&self.f.attn_merge, (n as u32, nq), 128, 0, (b.ao.ptr(), b.part.ptr(), b.qkvg.ptr(),
-                        b.pos.ptr(), win, zalloc))?;
-                }
-                }
-                if prompt {
-                    self.gemv_f4(b.y.ptr(), D, b.ao.ptr(), NQ * HD, n, &l.o)?;
-                } else {
-                    self.gemv_dec(b.y.ptr(), D, b.ao.ptr(), NQ * HD, n, &l.o)?;
-                }
-                }
-                if let Some(t) = &self.tp {
-                    t.sum_attn(self, n, li)?;
-                }
-                if ds { st.push(("q".into(), grab_bf16(s, b.q.ptr(), n * NQ * HD)?)); st.push(("ao".into(), grab_f32(s, b.ao.ptr(), n * NQ * HD)?)); st.push(("y".into(), grab_f32(s, b.y.ptr(), n * D)?)); }
-                if fuse {
-                    s.launch(&self.f.par, n as u32, 256, 0, (b.x.ptr(), b.y.ptr(), DevPtr(0), l.w_pa.ptr(), 1e-8f32, DevPtr(0),
-                        b.hb.ptr(), l.w_pf.ptr(), 1e-5f32))?;
-                } else {
-                s.launch(&self.f.post_add, n as u32, 256, 0, (b.x.ptr(), b.y.ptr(), DevPtr(0), l.w_pa.ptr(), 1e-8f32))?;
-                if ds { st.push(("x1".into(), grab_bf16(s, b.x.ptr(), n * D)?)); }
-                s.launch(&self.f.rms, n as u32, 256, 0, (DevPtr(0), b.hb.ptr(), b.x.ptr(), l.w_pf.ptr(), 1e-5f32, DevPtr(0)))?;
-                }
-                if ds {
-                    st.push(("h2".into(), grab_bf16(s, b.hb.ptr(), n * D)?));
-                    if let Some(g) = &self.dbg_gu {
-                        let yb = DeviceBuffer::<u16>::zeroed(n * 2 * FF)?;
-                        g.forward(&self.fp4, s, &b.ws, yb.ptr(), 2 * FF, b.hb.ptr(), D, n, None)?;
-                        st.push(("gu".into(), grab_bf16(s, yb.ptr(), n * 2 * FF)?));
-                    }
-                }
-                if prompt {
-                    l.gu.forward_swiglu(&self.fp4, s, &b.ws, &b.act, b.hb.ptr(), D, n, l.down.g)?;
-                    l.down.gemm(&self.fp4, s, &b.act, b.yb.ptr(), D, n, None)?;
-                } else {
-                    self.mlp_dec(l, n)?;
-                }
-                if ds { st.push(("mlp".into(), grab_bf16(s, b.yb.ptr(), n * D)?)); }
-                // the MLP output: bf16 yb, or (tensor parallel) the f32 sum of every rank's yb in y
-                let (yf, ybm) = if let Some(t) = &self.tp { t.sum_mlp(self, n)?; (b.y.ptr(), DevPtr(0)) } else { (DevPtr(0), b.yb.ptr()) };
-                if fuse && li + 1 < nl {
-                    s.launch(&self.f.par, n as u32, 256, 0, (b.x.ptr(), yf, ybm, l.w_ff.ptr(), 1e-8f32, b.hf.ptr(),
-                        xbo, self.layers[li + 1].w_in.ptr(), 1e-5f32))?;
-                    normed = true;
-                } else {
-                    s.launch(&self.f.post_add, n as u32, 256, 0, (b.x.ptr(), yf, ybm, l.w_ff.ptr(), 1e-8f32))?;
-                }
-                if ds { st.push(("x2".into(), grab_bf16(s, b.x.ptr(), n * D)?)); }
-                if let Some(d) = self.dfl.as_ref() {
-                    if let Some(t) = d.taps.iter().position(|&t| t == li) {
-                        s.launch(&d.f.cap, (n as u32, (D / 256) as u32), 256, 0, (d.cap.at(t * D), (5 * D) as u32, b.x.ptr(),
-                            D as u32, D as u32))?;
-                    }
-                }
-                if want_taps && TAP_LAYERS.contains(&li) {
-                    let mut h = vec![0u16; n * D];
-                    s.memcpy_dtoh(&mut h, b.x.ptr())?;
-                    tapv.push((li, h));
-                }
+                self.graphs.insert(key, g);
             }
+            self.graphs[&key].launch(&self.s)?;
+        } else {
+            unsafe { self.run_layers(&lp, &mut st, &mut tapv)? };
+        }
+        if let Some(t) = &self.tp {
+            t.comm.set_calls(2 * NL as u64);
         }
         if want_stage {
             self.stage = Some(st);
@@ -1069,6 +1047,209 @@ impl Model {
             self.dfl_after_forward(&its, prompt)?;
         }
         self.logits(logit_rows, copy, prompt)
+    }
+
+    /// Decode graphs captured so far (the cache is per Model: each engine instance, a TP rank too, captures its own
+    /// on its own stream).
+    pub fn graph_captures(&self) -> usize {
+        self.graph_caps
+    }
+
+    /// Drop the captured decode graphs (anything a graph holds by address changed: the drafter, a buffer).
+    pub fn graphs_clear(&mut self) {
+        self.graphs.clear();
+    }
+
+    /// The layers of one forward: embed, then each layer (and the drafter's tap copies). Launches only (no host
+    /// sync, no allocation) unless staging / taps / MUSE_DECG_CHECK, so a decode pass can be captured as a graph.
+    /// Tensor parallel: the two collectives a layer go through the transport, which must then be capturable.
+    unsafe fn run_layers(&self, lp: &Pass, st: &mut Vec<(String, Vec<f32>)>, tapv: &mut Vec<(usize, Vec<u16>)>)
+        -> Result<()> {
+        let Pass { n, prompt, ng, zmax, zalloc, pos0, slot0, img, sl2, want_stage, want_taps } = *lp;
+        if let (true, false, false, Some(hv)) = (prompt, want_stage, want_taps, &self.halves) {
+            let h = hv.split(n);
+            if h > 0 {
+                return unsafe { self.run_halves(lp, hv, h) };
+            }
+        }
+        let b = &self.b;
+        let s = &self.s;
+        unsafe {
+            s.launch(&self.f.embed, n as u32, 256, 0, (b.x.ptr(), b.ids.ptr(), self.emb_codes.ptr(), self.emb_sf.ptr(),
+                self.emb_s2, 1e-5f32, self.img_buf.ptr(), if img { b.img_map.ptr() } else { DevPtr(0) }))?;
+            if want_stage { st.push(("emb".into(), grab_bf16(s, b.x.ptr(), n * D)?)); }
+            // kv / q heads of this card (tensor parallel: the rank's, at kv head 0's places)
+            // musev (k-muse fuse.rs): post_add + the next RMSNorm in one kernel, and the input RMSNorm also writing
+            // qkvg's bf16 x; MUSE_FUSE=0 (or staging) runs the separate kernels
+            let fuse = !want_stage && std::env::var("MUSE_FUSE").map_or(true, |v| v != "0");
+            let xbo = if !fuse { DevPtr(0) } else if prompt { self.pfg.as_ref().map_or(DevPtr(0), |p| p.xb.ptr()) }
+                else if n <= DEC_MAX { self.smg.as_ref().map_or(DevPtr(0), |g| g.xb.ptr()) } else { DevPtr(0) };
+            let nl = self.layers.len();
+            let mut normed = false;
+            if prompt && fuse && !want_taps && self.split_takes(n) {
+                self.layers_split(n, pos0, slot0, xbo, sl2)?;
+            } else {
+            for (li, l) in self.layers.iter().enumerate() {
+                let sliding = is_sliding(li);
+                let (ptp, ring, win) = if sliding { (DevPtr(0), RING as u32, WIN) } else { (self.pt.ptr(), 0u32, 0u32) };
+                // kv / q heads of this card in this layer (tensor parallel: the rank's, at kv head 0's places; TP3:
+                // (0, 0) where the rank holds no attention, its o_proj partial then not read)
+                let (nkv, nq) = self.tp.as_ref().map_or((NKV as u32, NQ as u32), |t| t.heads(li));
+                if !normed {
+                    s.launch(&self.f.rms, n as u32, 256, 0, (b.hf.ptr(), xbo, b.x.ptr(), l.w_in.ptr(), 1e-5f32, DevPtr(0)))?;
+                }
+                normed = false;
+                let ds = want_stage && li == 0;
+                let mut o16 = false;
+                if ds { st.push(("h".into(), grab_f32(s, b.hf.ptr(), n * D)?)); }
+                if nkv > 0 {
+                self.hf_xb.set(xbo);
+                if let Some(t) = &self.tp {
+                    t.qkvg(self, l, n, prompt)?;
+                } else if prompt {
+                    self.gemv_f4(b.qkvg.ptr(), LDQKVG, b.hf.ptr(), D, n, &l.qkvg)?;
+                } else {
+                    self.gemv_dec(b.qkvg.ptr(), LDQKVG, b.hf.ptr(), D, n, &l.qkvg)?;
+                }
+                self.hf_xb.set(DevPtr(0));
+                if ds { st.push(("qkvg_raw".into(), grab_f32(s, b.qkvg.ptr(), n * LDQKVG)?)); }
+                if let (false, Some(g)) = (sliding, &self.kvf4) {
+                    // global layer, NVFP4 K / V (k-muse kvf4.rs)
+                    let ((kc, ks), (vc, vs)) = (g.split(&l.k), g.split(&l.v));
+                    s.launch(&g.qkv, (n as u32, (NQ + 2 * NKV) as u32), 32, 0, (b.qkvg.ptr(), b.q.ptr(), b.cs.ptr(),
+                        0u32, 3.87f32, 1e-5f32, kc, ks, vc, vs, b.pos.ptr(), b.slot.ptr(), ptp, self.maxp as u32, ring))?;
+                    if let (true, Some(f)) = (prompt, &g.attn_pfs) {
+                        s.launch(f, (n.div_ceil(PFS_ROWS) as u32, nkv), 32 * PFS_ROWS as u32, PFS_SMEM, (b.ao.ptr(), b.q.ptr(),
+                            b.qkvg.ptr(), kc, ks, vc, vs, n as u32, pos0, slot0, win, ptp, self.maxp as u32, ring, sl2))?;
+                    } else if prompt {
+                        s.launch(&g.attn_pf, (n.div_ceil(8) as u32, nkv), 256, 2 * TILE_B, (b.ao.ptr(), b.q.ptr(),
+                            b.qkvg.ptr(), kc, ks, vc, vs, n as u32, pos0, slot0, win, ptp, self.maxp as u32, ring, sl2))?;
+                    } else {
+                        match &g.attn_decg {
+                            Some(fg) if ng < n => s.launch(fg, (ng as u32, nkv, zmax),
+                                128 * DECG_ROWS as u32, 8 * TILE_B, (b.ao.ptr(), b.part.ptr(), b.q.ptr(), b.qkvg.ptr(), kc, ks,
+                                vc, vs, b.pos.ptr(), b.slot.ptr(), b.grp.ptr(), ptp, self.maxp as u32, ring, sl2, zalloc))?,
+                            _ => s.launch(&g.attn_dec, (n as u32, nkv, zmax), 128, 8 * TILE_B, (b.ao.ptr(),
+                                b.part.ptr(), b.q.ptr(), b.qkvg.ptr(), kc, ks, vc, vs, b.pos.ptr(), b.slot.ptr(), win, ptp,
+                                self.maxp as u32, ring, sl2, zalloc))?,
+                        }
+                        s.launch(&self.f.attn_merge, (n as u32, nq), 128, 0, (b.ao.ptr(), b.part.ptr(), b.qkvg.ptr(),
+                            b.pos.ptr(), win, zalloc))?;
+                        if g.attn_decg.is_some() && ng < n && std::env::var_os("MUSE_DECG_CHECK").is_some() {
+                            // debug: muse_attn_dec_f4 a row next to the grouped result, bit for bit
+                            let mut want = vec![0f32; n * NQ * HD];
+                            s.memcpy_dtoh(&mut want, b.ao.ptr())?;
+                            s.launch(&g.attn_dec, (n as u32, NKV as u32, zmax), 128, 8 * TILE_B, (b.ao.ptr(),
+                                b.part.ptr(), b.q.ptr(), b.qkvg.ptr(), kc, ks, vc, vs, b.pos.ptr(), b.slot.ptr(), win, ptp,
+                                self.maxp as u32, ring, sl2, zalloc))?;
+                            s.launch(&self.f.attn_merge, (n as u32, NQ as u32), 128, 0, (b.ao.ptr(), b.part.ptr(),
+                                b.qkvg.ptr(), b.pos.ptr(), win, zalloc))?;
+                            let mut got = vec![0f32; n * NQ * HD];
+                            s.memcpy_dtoh(&mut got, b.ao.ptr())?;
+                            s.sync()?;
+                            let diff = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                            eprintln!("decg check layer {li} rows {n} groups {}: {diff} of {} values differ", ng, want.len());
+                        }
+                    }
+                } else {
+                s.launch(&self.f.qkv, (n as u32, (NQ + 2 * NKV) as u32), 32, 0, (b.qkvg.ptr(), b.q.ptr(), b.cs.ptr(),
+                    sliding as u32, 3.87f32, 1e-5f32, l.k.ptr(), l.v.ptr(), b.pos.ptr(), b.slot.ptr(), ptp,
+                    self.maxp as u32, ring))?;
+                if let (true, Some(f)) = (prompt, &self.f.attn_pfs) {
+                    s.launch(f, (n.div_ceil(PFS_ROWS) as u32, nkv), 32 * PFS_ROWS as u32, PFS_SMEM, (b.ao.ptr(), b.q.ptr(),
+                        b.qkvg.ptr(), l.k.ptr(), l.v.ptr(), n as u32, pos0, slot0, win, ptp, self.maxp as u32, ring, sl2))?;
+                } else if prompt {
+                    s.launch(&self.f.attn_pf, (n.div_ceil(8) as u32, nkv), 256, 4 * TILE_B, (b.ao.ptr(), b.q.ptr(),
+                        b.qkvg.ptr(), l.k.ptr(), l.v.ptr(), n as u32, pos0, slot0, win, ptp, self.maxp as u32, ring, sl2))?;
+                } else {
+                    let zm = if sliding { 2 } else { zmax };
+                    s.launch(&self.f.attn_dec, (n as u32, nkv, zm), 128, 8 * TILE_B, (b.ao.ptr(), b.part.ptr(),
+                        b.q.ptr(), b.qkvg.ptr(), l.k.ptr(), l.v.ptr(), b.pos.ptr(), b.slot.ptr(), win, ptp,
+                        self.maxp as u32, ring, sl2, zalloc))?;
+                    s.launch(&self.f.attn_merge, (n as u32, nq), 128, 0, (b.ao.ptr(), b.part.ptr(), b.qkvg.ptr(),
+                        b.pos.ptr(), win, zalloc))?;
+                }
+                }
+                let h = if prompt { self.tp.as_ref().map_or(0, |t| t.split_rows(n)) } else { 0 };
+                // one card, prompt rows on muse_pf416: o as bf16 into yb (free until the MLP), read so by post_add
+                if prompt && self.tp.is_none() && !ds && fuse {
+                    o16 = self.gemv_f4_o16(b.yb.ptr(), D, b.ao.ptr(), NQ * HD, n, &l.o)?;
+                }
+                if o16 {
+                } else if h > 0 {
+                    let t = self.tp.as_ref().unwrap();
+                    self.gemv_f4(b.y.ptr(), D, b.ao.ptr(), NQ * HD, h, &l.o)?;
+                    t.early_attn(self, h, n, li)?;
+                    self.gemv_f4(b.y.ptr().add::<f32>(h * D), D, b.ao.ptr().add::<f32>(h * NQ * HD), NQ * HD, n - h, &l.o)?;
+                } else if prompt {
+                    self.gemv_f4(b.y.ptr(), D, b.ao.ptr(), NQ * HD, n, &l.o)?;
+                } else {
+                    self.gemv_dec(b.y.ptr(), D, b.ao.ptr(), NQ * HD, n, &l.o)?;
+                }
+                }
+                if let Some(t) = &self.tp {
+                    t.sum_attn(self, n, li)?;
+                }
+                if ds { st.push(("q".into(), grab_bf16(s, b.q.ptr(), n * NQ * HD)?)); st.push(("ao".into(), grab_f32(s, b.ao.ptr(), n * NQ * HD)?)); st.push(("y".into(), grab_f32(s, b.y.ptr(), n * D)?)); }
+                if fuse {
+                    let (yfa, yba) = if o16 { (DevPtr(0), b.yb.ptr()) } else { (b.y.ptr(), DevPtr(0)) };
+                    s.launch(&self.f.par, n as u32, 256, 0, (b.x.ptr(), yfa, yba, l.w_pa.ptr(), 1e-8f32, DevPtr(0),
+                        b.hb.ptr(), l.w_pf.ptr(), 1e-5f32))?;
+                } else {
+                s.launch(&self.f.post_add, n as u32, 256, 0, (b.x.ptr(), b.y.ptr(), DevPtr(0), l.w_pa.ptr(), 1e-8f32))?;
+                if ds { st.push(("x1".into(), grab_bf16(s, b.x.ptr(), n * D)?)); }
+                s.launch(&self.f.rms, n as u32, 256, 0, (DevPtr(0), b.hb.ptr(), b.x.ptr(), l.w_pf.ptr(), 1e-5f32, DevPtr(0)))?;
+                }
+                if ds {
+                    st.push(("h2".into(), grab_bf16(s, b.hb.ptr(), n * D)?));
+                    if let Some(g) = &self.dbg_gu {
+                        let yb = DeviceBuffer::<u16>::zeroed(n * 2 * FF)?;
+                        g.forward(&self.fp4, s, &b.ws, yb.ptr(), 2 * FF, b.hb.ptr(), D, n, None)?;
+                        st.push(("gu".into(), grab_bf16(s, yb.ptr(), n * 2 * FF)?));
+                    }
+                }
+                if prompt {
+                    l.gu.forward_swiglu(&self.fp4, s, &b.ws, &b.act, b.hb.ptr(), D, n, l.down.g)?;
+                    let h = self.tp.as_ref().map_or(0, |t| t.split_rows(n));
+                    if h > 0 {
+                        let t = self.tp.as_ref().unwrap();
+                        l.down.gemm_rows(&self.fp4, s, &b.act, 0, b.yb.ptr(), D, h)?;
+                        t.early_mlp(self, h, n)?;
+                        l.down.gemm_rows(&self.fp4, s, &b.act, h, b.yb.ptr().add::<u16>(h * D), D, n - h)?;
+                    } else {
+                        l.down.gemm(&self.fp4, s, &b.act, b.yb.ptr(), D, n, None)?;
+                    }
+                } else {
+                    self.mlp_dec(l, n)?;
+                }
+                if ds { st.push(("mlp".into(), grab_bf16(s, b.yb.ptr(), n * D)?)); }
+                // the MLP output: bf16 yb, or (tensor parallel) the f32 sum of every rank's yb in y
+                let (yf, ybm) = if let Some(t) = &self.tp { t.sum_mlp(self, n)?; (b.y.ptr(), DevPtr(0)) } else { (DevPtr(0), b.yb.ptr()) };
+                if fuse && li + 1 < nl {
+                    // prefill on muse_pf416: the next qkvg reads the bf16 x only (MUSE_PF_HF=1: hf as well)
+                    let hfo = if prompt && !xbo.is_null() && self.pf_takes_xb(n) { DevPtr(0) } else { b.hf.ptr() };
+                    s.launch(&self.f.par, n as u32, 256, 0, (b.x.ptr(), yf, ybm, l.w_ff.ptr(), 1e-8f32, hfo,
+                        xbo, self.layers[li + 1].w_in.ptr(), 1e-5f32))?;
+                    normed = true;
+                } else {
+                    s.launch(&self.f.post_add, n as u32, 256, 0, (b.x.ptr(), yf, ybm, l.w_ff.ptr(), 1e-8f32))?;
+                }
+                if ds { st.push(("x2".into(), grab_bf16(s, b.x.ptr(), n * D)?)); }
+                if let Some(d) = self.dfl.as_ref() {
+                    if let Some(t) = d.taps.iter().position(|&t| t == li) {
+                        s.launch(&d.f.cap, (n as u32, (D / 256) as u32), 256, 0, (d.cap.at(t * D), (5 * D) as u32, b.x.ptr(),
+                            D as u32, D as u32))?;
+                    }
+                }
+                if want_taps && TAP_LAYERS.contains(&li) {
+                    let mut h = vec![0u16; n * D];
+                    s.memcpy_dtoh(&mut h, b.x.ptr())?;
+                    tapv.push((li, h));
+                }
+            }
+            }
+        }
+        Ok(())
     }
 
     /// Logits of rows `rows` of the last forward (final norm, lm_head, soft cap), in pieces of LOGIT_MAX rows:
@@ -1125,6 +1306,7 @@ impl Model {
     /// Prompt rows of slot `s` (pieces of PF_MAX), committed; logits of the rows in `want` (absolute indices into toks).
     pub fn prefill(&mut self, s: usize, toks: &[u32], want: &[usize]) -> Result<(Vec<u32>, Vec<f32>)> {
         let (mut am, mut lg) = (vec![], vec![]);
+        self.pf_end.set(self.lens[s] + toks.len());
         let mut i = 0;
         while i < toks.len() {
             let e = (i + PF_MAX).min(toks.len());
@@ -1136,6 +1318,7 @@ impl Model {
             self.commit(s, &toks[i..e]);
             i = e;
         }
+        self.pf_end.set(0);
         Ok((am, lg))
     }
 
@@ -1144,6 +1327,7 @@ impl Model {
     /// rows at the `<|patch|>` / `<|video|>` tokens). Each PF_MAX chunk gets its rows through `img_rows`.
     pub fn prefill_spliced(&mut self, s: usize, toks: &[u32], want: &[usize], rows: &[(usize, DevPtr)]) -> Result<(Vec<u32>, Vec<f32>)> {
         let (mut am, mut lg) = (vec![], vec![]);
+        self.pf_end.set(self.lens[s] + toks.len());
         let mut i = 0;
         let mut ri = 0;
         while i < toks.len() {
@@ -1164,6 +1348,7 @@ impl Model {
             self.commit(s, &toks[i..e]);
             i = e;
         }
+        self.pf_end.set(0);
         Ok((am, lg))
     }
 }

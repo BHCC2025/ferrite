@@ -49,12 +49,37 @@ pub trait Comm: Send {
         ensure!(mask == (1u32 << self.world()) - 1, "this transport sums every rank (mask {mask:#x})");
         self.sum_f32(s, partial, out, n, scratch)
     }
+    /// out16 (bf16 [n]) = bf16 of sum_f32 (bf16in false) / sum_bf16_f32 (true) over every rank, the same bits
+    /// as rounding their f32 out, where the transport has it for this size: Ok(false) (nothing enqueued) otherwise.
+    /// bf16in: out16 may equal partial; f32 partials: no overlap. Default: never.
+    fn sum_to_bf16(&self, _s: &Stream, _partial: DevPtr, _out16: DevPtr, _n: usize, _bf16in: bool) -> Result<bool> {
+        Ok(false)
+    }
     /// gather_cols_u16 with a width a rank (musev TP3: the vocabulary does not split in three equal parts). Default:
     /// equal widths only.
     fn gather_cols_var(&self, s: &Stream, mine: DevPtr, out: DevPtr, scratch: DevPtr, rows: usize, w: &[usize]) -> Result<()> {
         ensure!(w.iter().all(|&x| x == w[0]), "this transport gathers equal widths ({w:?})");
         self.gather_cols_u16(s, mine, out, scratch, rows, w[0])
     }
+    /// musev: the transport can start sending the first rows of the next collective's partial while the rest is
+    /// still being computed ([`Comm::push_early`]). Default: no.
+    fn overlaps(&self) -> bool {
+        false
+    }
+    /// The first `bytes` of the partial of the next collective (`full` bytes in all, as that collective will get)
+    /// are ready on `s`: start sending them now, beside the stream. The next sum_* call sends the rest. Default:
+    /// nothing (the next call sends everything).
+    fn push_early(&self, _s: &Stream, _src: DevPtr, _full: usize, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+    /// The device collectives can be captured in a CUDA graph (launches and copies only: no host wait, no host
+    /// state a replay would skip), so a decode pass of every rank is one graph (Model::forward). Default: no.
+    fn capturable(&self) -> bool {
+        false
+    }
+    /// Number the next collective c + 1 (every rank sets the same: Model::forward numbers a pass's collectives from 0,
+    /// so a replayed graph and an eager pass use the same buffers). Default: nothing (the transport counts itself).
+    fn set_calls(&self, _c: u64) {}
 }
 
 /// One layer's share of a rank (musev TP3): the kv head it holds (None: no attention in that layer), its MLP features
@@ -180,6 +205,11 @@ impl Tp {
     /// q / k / v / gate of n rows (hf) into the one-card qkvg layout at kv head 0's places: four GEMVs over the
     /// rank's [q | k | v | gate] rows.
     pub(super) unsafe fn qkvg(&self, m: &Model, l: &Layer, n: usize, prompt: bool) -> Result<()> {
+        unsafe { self.qkvg_rows(m, l, 0, n, prompt) }
+    }
+
+    /// `qkvg` of rows r0..r0 + n
+    pub(super) unsafe fn qkvg_rows(&self, m: &Model, l: &Layer, r0: usize, n: usize, prompt: bool) -> Result<()> {
         if l.qkvg.n == 0 {
             return Ok(());
         }
@@ -187,28 +217,107 @@ impl Tp {
         let (nq, nk) = (self.nq * HD, self.nkv * HD);
         // (first weight row, rows, column in the qkvg row)
         let parts = [(0, nq, 0), (nq, nk, 4096), (nq + nk, nk, 4096 + 256), (nq + 2 * nk, nq, 4096 + 512)];
-        for (r0, rn, c0) in parts {
-            let (codes, sf, ws) = (w.codes.at(r0 * D / 2), w.sf.at(r0 * D / 16), w.ws.at(r0));
-            let y = m.b.qkvg.at(c0);
+        for (w0, rn, c0) in parts {
+            let (codes, sf, ws) = (w.codes.at(w0 * D / 2), w.sf.at(w0 * D / 16), w.ws.at(w0));
+            let (y, x) = (m.b.qkvg.at(r0 * LDQKVG + c0), m.b.hf.at(r0 * D));
             unsafe {
                 if prompt {
-                    m.gemv_f4_raw(y, LDQKVG, m.b.hf.ptr(), D, n, codes, sf, ws, rn, D)?;
+                    m.gemv_f4_raw(y, LDQKVG, x, D, n, codes, sf, ws, rn, D)?;
                 } else {
-                    m.gemv_dec_raw(y, LDQKVG, m.b.hf.ptr(), D, n, codes, sf, ws, rn, D)?;
+                    m.gemv_dec_raw(y, LDQKVG, x, D, n, codes, sf, ws, rn, D)?;
                 }
             }
         }
         Ok(())
     }
 
+    /// qkvg of n rows on stream `s` (musev halves): hf / qkvg / the bf16 x scratch xb at the half's rows; `pre`: xb
+    /// already holds hf as bf16. The same four GEMMs as qkvg.
+    pub(super) unsafe fn qkvg_on(&self, m: &Model, s: &Stream, l: &Layer, n: usize, hf: DevPtr, qkvg: DevPtr, xb: DevPtr,
+        pre: bool) -> Result<()> {
+        if l.qkvg.n == 0 {
+            return Ok(());
+        }
+        let w = &l.qkvg;
+        let (nq, nk) = (self.nq * HD, self.nkv * HD);
+        let parts = [(0, nq, 0), (nq, nk, 4096), (nq + nk, nk, 4096 + 256), (nq + 2 * nk, nq, 4096 + 512)];
+        for (r0, rn, c0) in parts {
+            let (codes, sf, ws) = (w.codes.at(r0 * D / 2), w.sf.at(r0 * D / 16), w.ws.at(r0));
+            unsafe { m.gemv_f4_on(s, qkvg.add::<f32>(c0), LDQKVG, hf, D, n, codes, sf, ws, rn, D, xb, pre)? };
+        }
+        Ok(())
+    }
+
+    /// sum_attn on stream `s` over the n rows at y (musev halves)
+    pub(super) fn sum_attn_on(&self, s: &Stream, y: DevPtr, n: usize, li: usize) -> Result<()> {
+        self.comm.sum_f32_mask(s, y, y, n * D, self.red.ptr(), self.lay[li].mask)
+    }
+
+    /// sum_mlp on stream `s`: y (f32) = the sum of every rank's yb (bf16), n rows (musev halves)
+    pub(super) fn sum_mlp_on(&self, s: &Stream, yb: DevPtr, y: DevPtr, n: usize) -> Result<()> {
+        self.comm.sum_bf16_f32(s, yb, y, n * D, self.red.ptr())
+    }
+
     /// y (f32 [n][D]) = the sum of the o_proj partials of the ranks holding attention in layer li, in place
     pub(super) fn sum_attn(&self, m: &Model, n: usize, li: usize) -> Result<()> {
-        self.comm.sum_f32_mask(&m.s, m.b.y.ptr(), m.b.y.ptr(), n * D, self.red.ptr(), self.lay[li].mask)
+        self.sum_attn_rows(m, &m.s, 0, n, li)
+    }
+
+    /// `sum_attn` of rows r0..r0 + n on stream s
+    pub(super) fn sum_attn_rows(&self, m: &Model, s: &Stream, r0: usize, n: usize, li: usize) -> Result<()> {
+        let y = m.b.y.at(r0 * D);
+        self.comm.sum_f32_mask(s, y, y, n * D, self.red.ptr(), self.lay[li].mask)
+    }
+
+    /// (split prompt halves) `sum_attn_rows` with the sum as bf16 in yb rows r0.. (Ok(false): not taken, nothing
+    /// enqueued). MUSE_SUM16=0: never.
+    pub(super) fn sum_attn_rows16(&self, m: &Model, s: &Stream, r0: usize, n: usize, li: usize) -> Result<bool> {
+        if !sum16_on() || self.lay[li].mask != (1u32 << self.comm.world()) - 1 {
+            return Ok(false);
+        }
+        self.comm.sum_to_bf16(s, m.b.y.at(r0 * D), m.b.yb.at(r0 * D), n * D, false)
+    }
+
+    /// (split prompt halves) `sum_mlp_rows` with the sum as bf16 in place in yb (Ok(false): not taken)
+    pub(super) fn sum_mlp_rows16(&self, m: &Model, s: &Stream, r0: usize, n: usize) -> Result<bool> {
+        if !sum16_on() {
+            return Ok(false);
+        }
+        self.comm.sum_to_bf16(s, m.b.yb.at(r0 * D), m.b.yb.at(r0 * D), n * D, true)
+    }
+
+    /// Prompt rows of a piece computed and sent first, before the rest of its o_proj / down_proj rows (musev: the
+    /// first half's copies to the other cards run beside the second half's GEMM; every row's bits are those of the
+    /// whole piece). 0: no split (MUSE_TP_OVERLAP=0, a transport without push_early, or under 256 rows). A multiple
+    /// of 128: the down_proj GEMM's row tiles and its tiled activation scales split there.
+    pub(super) fn split_rows(&self, n: usize) -> usize {
+        if n < 256 || !self.comm.overlaps() || std::env::var("MUSE_TP_OVERLAP").is_ok_and(|v| v == "0") {
+            return 0;
+        }
+        n / 2 / 128 * 128
+    }
+
+    /// o_proj partial rows 0..h (of n) of layer li are on the stream
+    pub(super) fn early_attn(&self, m: &Model, h: usize, n: usize, li: usize) -> Result<()> {
+        if self.lay[li].mask & (1 << self.rank) == 0 {
+            return Ok(());
+        }
+        self.comm.push_early(&m.s, m.b.y.ptr(), n * D * 4, h * D * 4)
+    }
+
+    /// MLP output rows 0..h (of n) are on the stream
+    pub(super) fn early_mlp(&self, m: &Model, h: usize, n: usize) -> Result<()> {
+        self.comm.push_early(&m.s, m.b.yb.ptr(), n * D * 2, h * D * 2)
     }
 
     /// y (f32 [n][D]) = the sum of every rank's MLP output yb (bf16 [n][D])
     pub(super) fn sum_mlp(&self, m: &Model, n: usize) -> Result<()> {
-        self.comm.sum_bf16_f32(&m.s, m.b.yb.ptr(), m.b.y.ptr(), n * D, self.red.ptr())
+        self.sum_mlp_rows(m, &m.s, 0, n)
+    }
+
+    /// `sum_mlp` of rows r0..r0 + n on stream s
+    pub(super) fn sum_mlp_rows(&self, m: &Model, s: &Stream, r0: usize, n: usize) -> Result<()> {
+        self.comm.sum_bf16_f32(s, m.b.yb.at(r0 * D), m.b.y.at(r0 * D), n * D, self.red.ptr())
     }
 
     /// logits (f32 [rows][VOCAB], the shared logits buffer) of the normed rows hf: this rank's vocabulary rows, then
@@ -226,6 +335,12 @@ impl Tp {
         let w: Vec<usize> = self.vhs.iter().map(|&v| 2 * v).collect();
         self.comm.gather_cols_var(&m.s, self.lg.ptr(), m.b.logits.ptr(), self.lgs.ptr(), rows, &w)
     }
+}
+
+/// MUSE_SUM16=0: the split prompt halves' sums stay f32 (default on: bf16, where the transport has it)
+fn sum16_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MUSE_SUM16").map_or(true, |v| v != "0"))
 }
 
 /// Every rank's per-layer share and vocabulary rows. World 2: kv head = rank in every layer, FF halves, vocabulary

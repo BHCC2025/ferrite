@@ -235,6 +235,110 @@ pub unsafe extern "ptx-kernel" fn muse_attn_pf_f4(ao: *mut f32, q: *const u16, q
     }
 }
 
+/// One 16-byte chunk i (0..256) of an NVFP4 K / V tile of 32 keys from cell c0: the packed codes and the chunk's two
+/// e4m3 scale bytes (as load_tile_f4 reads them), held in registers until put_f4 writes them out.
+#[inline(always)]
+unsafe fn fetch_f4(kc: *const u8, ks: *const u8, vc: *const u8, vs: *const u8, c0: u32, kvh: u32, i: u32)
+    -> ([u32; 4], u32, u32) {
+    let (codes, scales) = if i < 128 { (kc, ks) } else { (vc, vs) };
+    let key = (i % 128) / 4;
+    let part = i % 4;
+    let c = c0 + key;
+    let raw = ldg16(codes.add((c * F4_CODES + kvh * HD / 2 + part * 16) as usize));
+    let sc = scales.add((c * F4_SCALES + kvh * HD / 16 + part * 2) as usize);
+    (raw, *sc as u32, *sc.add(1) as u32)
+}
+
+/// The dequantization and smem stores of load_tile_f4 for chunk i (fetched by fetch_f4) into the tiles at ka / va.
+#[inline(always)]
+unsafe fn put_f4(ch: &([u32; 4], u32, u32), ka: u32, va: u32, i: u32) {
+    let dst = if i < 128 { ka } else { va };
+    let key = (i % 128) / 4;
+    let part = i % 4;
+    let s0 = e4m3_f16x2(ch.1);
+    let s1 = e4m3_f16x2(ch.2);
+    let so = dst + (key * SROW + part * 32) * 2;
+    kcommon::unroll!(q in 4 => {
+        let w = ch.0[q];
+        let s = if q < 2 { s0 } else { s1 };
+        sts16(so + q as u32 * 16, [e2m1x2_bf16x2(w & 0xff, s), e2m1x2_bf16x2((w >> 8) & 0xff, s),
+            e2m1x2_bf16x2((w >> 16) & 0xff, s), e2m1x2_bf16x2(w >> 24, s)]);
+    });
+}
+
+/// muse_attn_pf_f4 for long prompts: 15 rows a block (480 threads; q in smem, tile_qs, so <= 128 registers and one
+/// block an SM), and the packed tile j0 + 32 read into registers before tile j0 is computed and dequantized into the
+/// other of two smem buffers after it (one barrier a tile). 1024 rows make 69 blocks a kv head: about two full waves
+/// on 70 SMs with both kv heads and one with TP2's one, where 8 rows a block made 3.66 and 1.83. Each row sees the
+/// tiles of muse_attn_pf_f4 in the same order with the same arithmetic: the same bits.
+/// grid = (ceil(n / 15), kv heads), block = 480, dynamic smem 4 * TILE_B + 15 * QS_B (100,096 bytes).
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_attn_pf_f4s_t480(ao: *mut f32, q: *const u16, qkvg: *const f32, kc: *const u8,
+    ks: *const u8, vc: *const u8, vs: *const u8, n: u32, pos0: u32, slot: u32, win: u32, pt: *const u32, maxp: u32,
+    ring: u32, sl2: f32) {
+    const R: u32 = PFS_ROWS;
+    let w = warp_id();
+    let l = lane();
+    let kvh = bid_y();
+    let r0 = bid_x() * R;
+    let rlast = if r0 + R - 1 < n { r0 + R - 1 } else { n - 1 };
+    let r = r0 + w;
+    let live = r < n;
+    let p = pos0 + if live { r } else { rlast };
+    let lo = key_lo(p, win);
+    let blo = key_lo(pos0 + r0, win);
+    let bhi = pos0 + rlast;
+    let sm: Shared<u16> = smem::dyn_base();
+    let base = sm.addr();
+    let qs = base + 4 * TILE_B + w * QS_B;
+    let i = tid_x();
+    let has = i < 256;
+    {
+        // the warp's q (16 heads x 128 dims bf16: 256 chunks of 16 bytes) into its [16][SROW] copy; the barrier
+        // after the first tile makes it visible
+        let src = q.add(((if live { r } else { rlast }) * NQ * HD + kvh * QPK * HD) as usize) as *const u8;
+        kcommon::unroll!(k in 8 => {
+            let c = l + 32 * k as u32;
+            let (h, part) = (c / 16, c % 16);
+            sts16(qs + (h * SROW + part * 8) * 2, ldg16(src.add((h * HD * 2 + part * 16) as usize)));
+        });
+    }
+    let mut st = st_new();
+    let mut j0 = blo / TK * TK;
+    let mut ch = ([0u32; 4], 0u32, 0u32);
+    if has {
+        ch = fetch_f4(kc, ks, vc, vs, cell(pt, maxp, ring, slot, j0), kvh, i);
+        put_f4(&ch, base, base + TILE_B, i);
+    }
+    sync_threads();
+    let mut b = 0u32;
+    while j0 <= bhi {
+        let jn = j0 + TK;
+        let more = jn <= bhi;
+        if more && has {
+            ch = fetch_f4(kc, ks, vc, vs, cell(pt, maxp, ring, slot, jn), kvh, i);
+        }
+        let ka = base + b * 2 * TILE_B;
+        if live && j0 <= p && j0 + TK > lo {
+            tile_qs(&mut st, qs, ka, ka + TILE_B, j0, lo, p, sl2);
+        }
+        if more && has {
+            let kn = base + (b ^ 1) * 2 * TILE_B;
+            put_f4(&ch, kn, kn + TILE_B, i);
+        }
+        sync_threads();
+        b ^= 1;
+        j0 = jn;
+    }
+    if live {
+        kcommon::unroll!(h in 2 => {
+            st.l[h] += warp::shfl_xor(st.l[h], 1);
+            st.l[h] += warp::shfl_xor(st.l[h], 2);
+        });
+        write_out(&st, ao.add((r * NQ * HD) as usize), qkvg.add((r * LDQKVG + OG) as usize), kvh * QPK);
+    }
+}
+
 /// muse_attn_dec over NVFP4 caches (codes kc / vc, scales ks / vs). Same grid / block / smem / partials as
 /// muse_attn_dec (muse_attn_merge combines them).
 #[unsafe(no_mangle)]

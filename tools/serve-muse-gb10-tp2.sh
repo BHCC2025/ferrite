@@ -25,7 +25,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 fl_name=serve-muse-gb10-tp2
 . tools/launch-lib.sh
 M=${MUSE_DIR:-$FERRITE_MODELS/meta-models-Muse-Glimmer-1.5-30B-NVFP4}
-BIN=target/release/fe-server; FOLLOWER=target/release/muse-follow
+# FERRITE_BIN (the gate sets it): fe-server of another build; muse-follow is taken from beside it
+BIN=${FERRITE_BIN:-target/release/fe-server}
+FOLLOWER=$(cd "$(dirname "$BIN")" 2>/dev/null && pwd)/muse-follow
 CTXV=${FERRITE_CTX:-262144}
 fl_int FERRITE_CTX "$CTXV" 4096 262144
 LANES=${MUSE_LANES:-4}
@@ -58,13 +60,13 @@ if [ $DRY = 0 ]; then
     else g=$(ssh -n "$h" "nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null; true"); fi
     [ -z "$g" ] || fl_die "a GPU process runs on $([ $h = local ] && hostname -s || echo $h): $(echo $g | tr '\n' ' ') (stop it first)"
   done
-  [ -n "$(ssh -n "$FERRITE_PEER" "ls $PWD/$FOLLOWER $PWD/tools/tp2-exec.sh $M/model.safetensors.index.json 2>/dev/null | wc -l | grep -x 3")" ] ||
-    fl_die "$FERRITE_PEER needs $PWD/$FOLLOWER, $PWD/tools/ and the checkpoint at $M"
+  [ -n "$(ssh -n "$FERRITE_PEER" "ls $FOLLOWER $PWD/tools/tp2-exec.sh $M/model.safetensors.index.json 2>/dev/null | wc -l | grep -x 3")" ] ||
+    fl_die "$FERRITE_PEER needs $FOLLOWER, $PWD/tools/ and the checkpoint at $M"
   fl_say "rank 0 here, rank 1 on $FERRITE_PEER; $LANES lanes x $CTXV positions, global K/V bf16; checkpoint $M"
   fl_banner "${FERRITE_MODEL_ID:-muse-glimmer-1.5-30b}" "two nodes, loading takes about a minute"
 fi
 [ "${FERRITE_LOCK_WAIT:-0}" = 1 ] || export TP2_NOWAIT=1
-export FE_BIN=$PWD/$FOLLOWER
+export FE_BIN=$FOLLOWER
 comp=$(cat /proc/sys/vm/compaction_proactiveness 2>/dev/null || echo 20); [ "$comp" = 0 ] && comp=20
 pcomp=
 if [ $DRY = 0 ]; then

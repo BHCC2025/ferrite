@@ -4336,7 +4336,7 @@ fn moek_arm(q: &Q4f, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `q4f-check moek`: the decode MoE block (q.moe) on the real routing of the q4prof replies, in 40-layer chains.
+/// `q4f-check moek`: the decode MoE block (q.moe) on the real routing of the profiling run replies, in 40-layer chains.
 /// Q4F_MOEK_ROUTE: folder with route-{D,C,E}.bin (u32 T, then i32 [40][T][8]: the tapped top-8 of every MoE layer and
 /// reply row). Each chain layer gets its own router whose logits put the tapped experts on top for one-hot x rows
 /// (x[row] = e_(set * 256 + t)), so the route kernel picks exactly the tapped experts; 4 random expert weight sets

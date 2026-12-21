@@ -27,6 +27,9 @@ const SEND_BYTES: usize = {
     if a > b { a } else { b }
 };
 
+/// u32 words of a rank's flag block (k-muse tpx.rs FL_WORDS)
+const FL_WORDS: usize = 32;
+
 /// default MUSE_TP_PUSH_MIN (bytes a rank)
 const PUSH_MIN: usize = 0;
 
@@ -41,6 +44,8 @@ struct Pub {
     recv: [u64; 2],
     ready: [Arc<Ev>; 2],
     done: [Arc<Ev>; 2],
+    /// this rank's flag block (k-muse tpx.rs FL_WORDS u32, MUSE_TP_SYNC=flags)
+    fl: u64,
     /// last: fields drop in order, and the events must go before their context is released
     ctx: Arc<Context>,
 }
@@ -87,12 +92,29 @@ pub struct LocalComm {
     /// collectives of more than this many bytes a rank push, the others pull
     push_min: usize,
     tabp: [DeviceBuffer<u64>; 2],
+    /// push_early: the side stream of the early copies, the event the main stream records at the split and the one
+    /// the side stream records after its copies; the open call (number, bytes already sent)
+    cs: Stream,
+    ev_split: Event,
+    ev_pushed: Event,
+    pending: Cell<Option<(u64, usize)>>,
+    /// collectives split by push_early (printed by rank 0 at the end)
+    early: Cell<u64>,
     tab: [DeviceBuffer<u64>; 2],
     ready: [Arc<Ev>; 2],
     done: [Arc<Ev>; 2],
     f_sum: Function,
     f_sumb: Function,
     f_gat: Function,
+    /// MUSE_TP_SYNC=flags (off by default until the TP graph hang is found): the cross-card waits are device-side flag kernels (k-muse tpx.rs muse_tp_fl_*),
+    /// with no host wait, so a decode pass can be captured as a CUDA graph; events (default): the event / host-generation path
+    flags: bool,
+    fl: DeviceBuffer<u32>,
+    flp: DeviceBuffer<u64>,
+    f_free: Function,
+    f_ready: Function,
+    f_done: Function,
+    to_ns: u64,
     calls: Cell<u64>,
     bars: u64,
     timeout: Duration,
@@ -137,16 +159,25 @@ impl LocalComm {
         let recv = [DeviceBuffer::<u8>::zeroed(rb)?, DeviceBuffer::<u8>::zeroed(rb)?];
         let ev = || -> Result<Arc<Ev>> { Ok(Arc::new(Ev(Event::new_no_timing()?))) };
         let (ready, done) = ([ev()?, ev()?], [ev()?, ev()?]);
+        // MUSE_TP_SYNC=flags: muse's device-side sync (graph-capturable); default events until the TP graph hang is found
+        let flags = std::env::var("MUSE_TP_SYNC").is_ok_and(|v| v == "flags");
+        let fl = DeviceBuffer::<u32>::zeroed(FL_WORDS)?;
         let p = Pub { ctx: ctx.clone(), ord, send: [send[0].ptr().0, send[1].ptr().0],
-            recv: [recv[0].ptr().0, recv[1].ptr().0], ready: ready.clone(), done: done.clone() };
+            recv: [recv[0].ptr().0, recv[1].ptr().0], ready: ready.clone(), done: done.clone(), fl: fl.ptr().0 };
         if sh.pubs[rank].set(p).is_err() {
             bail!("tp local: rank {rank} twice");
         }
         let timeout = Duration::from_secs(std::env::var("MUSE_TP_TIMEOUT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(600));
         let mut c = LocalComm { rank, world, sh, _ctx: ctx, send, recv, push_min, tab: [DeviceBuffer::zeroed(world)?, DeviceBuffer::zeroed(world)?],
             tabp: [DeviceBuffer::zeroed(world)?, DeviceBuffer::zeroed(world)?],
+            cs: Stream::new()?, ev_split: Event::new_no_timing()?, ev_pushed: Event::new_no_timing()?, pending: Cell::new(None), early: Cell::new(0),
             ready, done, f_sum: m.function("muse_tp_sum_f32")?, f_sumb: m.function("muse_tp_sum_bf16")?,
-            f_gat: m.function("muse_tp_gather")?, calls: Cell::new(0), bars: 0, timeout };
+            f_gat: m.function("muse_tp_gather")?, flags, fl, flp: DeviceBuffer::zeroed(world)?,
+            f_free: m.function("muse_tp_fl_free")?, f_ready: m.function("muse_tp_fl_ready")?,
+            f_done: m.function("muse_tp_fl_done")?,
+            // MUSE_TP_FLDBG (debug): the device waits give up after MUSE_TP_TIMEOUT_S and note the flag instead of trapping
+            to_ns: timeout.as_nanos() as u64 | if std::env::var_os("MUSE_TP_FLDBG").is_some() { 1u64 << 63 } else { 0 },
+            calls: Cell::new(0), bars: 0, timeout };
         c.barrier()?;
         for q in 0..world {
             if q != rank {
@@ -163,6 +194,11 @@ impl LocalComm {
             let push: Vec<u64> = (0..world).map(|q| c.recv[par].ptr().0 + (q * SEND_BYTES) as u64).collect();
             fe_cuda::memcpy_htod(c.tabp[par].ptr(), &push)?;
         }
+        let fls: Vec<u64> = (0..world).map(|q| c.sh.pubs[q].get().unwrap().fl).collect();
+        fe_cuda::memcpy_htod(c.flp.ptr(), &fls)?;
+        if rank == 0 {
+            eprintln!("tp local: cross-card sync {}", if c.flags { "flags (device-side, graph-capturable)" } else { "events" });
+        }
         c.barrier()?;
         Ok(c)
     }
@@ -173,35 +209,66 @@ impl LocalComm {
     fn exchange(&self, s: &Stream, src: DevPtr, full: usize, bytes: usize, k: impl FnOnce(DevPtr) -> Result<()>) -> Result<()> {
         ensure!(full <= SEND_BYTES && bytes <= full, "tp local: {bytes} bytes > send buffer {SEND_BYTES}");
         let push = full > self.push_min;
-        let c = self.calls.get() + 1;
-        self.calls.set(c);
-        let par = (c % 2) as usize;
         let sh = &self.sh;
-        let others = (0..self.world).filter(|&q| q != self.rank);
-        if c > 2 {
-            for q in others.clone() {
-                spin(sh, &sh.done_gen[q], c - 2, self.timeout)?;
-                s.wait(&sh.pubs[q].get().unwrap().done[par].0)?;
+        // a call push_early opened: its free-slot wait and first copies are on the side stream
+        let (c, sent) = match self.pending.take() {
+            Some((c, sent)) => {
+                s.wait(&self.ev_pushed)?;
+                (c, sent)
             }
-        }
-        if bytes > 0 && push {
+            None => {
+                let c = self.calls.get() + 1;
+                self.calls.set(c);
+                self.wait_free(s, c)?;
+                (c, 0)
+            }
+        };
+        let par = (c % 2) as usize;
+        if bytes > sent && push {
             // the peers' slots first (P2P writes), then this rank's own
             for q in (0..self.world).map(|i| (self.rank + 1 + i) % self.world) {
                 let base = sh.pubs[q].get().unwrap().recv[par];
-                s.memcpy_dtod(DevPtr(base + (self.rank * SEND_BYTES) as u64), src, bytes)?;
+                s.memcpy_dtod(DevPtr(base + (self.rank * SEND_BYTES + sent) as u64), src.add::<u8>(sent), bytes - sent)?;
             }
-        } else if bytes > 0 {
+        } else if bytes > 0 && !push {
             s.memcpy_dtod(self.send[par].ptr(), src, bytes)?;
+        }
+        if self.flags {
+            // device-side flags (muse): this rank's part is out, wait until every rank's is in, `k`, then done.
+            // Launches and copies only (graph-capturable).
+            let (w, r, p) = (self.world as u32, self.rank as u32, par as u32);
+            unsafe { s.launch(&self.f_ready, 1, 32, 0, (self.fl.ptr(), self.flp.ptr(), p, w, r, self.to_ns))? };
+            k(if push { self.tabp[par].ptr() } else { self.tab[par].ptr() })?;
+            unsafe { s.launch(&self.f_done, 1, 32, 0, (self.fl.ptr(), self.flp.ptr(), p, w, r))? };
+            return Ok(());
         }
         s.record(&self.ready[par].0)?;
         sh.ready_gen[self.rank].store(c, Ordering::Release);
-        for q in others {
+        for q in (0..self.world).filter(|&q| q != self.rank) {
             spin(sh, &sh.ready_gen[q], c, self.timeout)?;
             s.wait(&sh.pubs[q].get().unwrap().ready[par].0)?;
         }
         k(if push { self.tabp[par].ptr() } else { self.tab[par].ptr() })?;
         s.record(&self.done[par].0)?;
         sh.done_gen[self.rank].store(c, Ordering::Release);
+        Ok(())
+    }
+
+    /// stream `s` waits until the other ranks are done reading the buffers of call c's parity (their call c - 2):
+    /// the device-side muse_tp_fl_free (flags), or the host generations and the peers' done events
+    fn wait_free(&self, s: &Stream, c: u64) -> Result<()> {
+        let par = (c % 2) as usize;
+        if self.flags {
+            let (w, r, p) = (self.world as u32, self.rank as u32, par as u32);
+            unsafe { s.launch(&self.f_free, 1, 32, 0, (self.fl.ptr(), p, w, r, self.to_ns))? };
+            return Ok(());
+        }
+        if c > 2 {
+            for q in (0..self.world).filter(|&q| q != self.rank) {
+                spin(&self.sh, &self.sh.done_gen[q], c - 2, self.timeout)?;
+                s.wait(&self.sh.pubs[q].get().unwrap().done[par].0)?;
+            }
+        }
         Ok(())
     }
 
@@ -249,6 +316,29 @@ impl Comm for LocalComm {
             Ok(())
         })
     }
+    fn overlaps(&self) -> bool {
+        true
+    }
+    fn push_early(&self, s: &Stream, src: DevPtr, full: usize, bytes: usize) -> Result<()> {
+        ensure!(self.pending.get().is_none(), "tp local: push_early twice");
+        if full <= self.push_min || bytes == 0 || bytes >= full {
+            return Ok(()); // pull mode, or nothing to split: the collective sends it all
+        }
+        let c = self.calls.get() + 1;
+        self.calls.set(c);
+        let par = (c % 2) as usize;
+        s.record(&self.ev_split)?;
+        self.cs.wait(&self.ev_split)?;
+        self.wait_free(&self.cs, c)?;
+        for q in (0..self.world).map(|i| (self.rank + 1 + i) % self.world) {
+            let base = self.sh.pubs[q].get().unwrap().recv[par];
+            self.cs.memcpy_dtod(DevPtr(base + (self.rank * SEND_BYTES) as u64), src, bytes)?;
+        }
+        self.cs.record(&self.ev_pushed)?;
+        self.pending.set(Some((c, bytes)));
+        self.early.set(self.early.get() + 1);
+        Ok(())
+    }
     fn send(&mut self, b: &[u8]) -> Result<()> {
         ensure!(self.rank == 0, "tp local: only rank 0 sends");
         for q in 1..self.world {
@@ -276,7 +366,23 @@ impl Comm for LocalComm {
         self.sh.bar.fetch_add(1, Ordering::AcqRel);
         spin(&self.sh, &self.sh.bar, self.bars * self.world as u64, self.timeout)
     }
+    fn capturable(&self) -> bool {
+        self.flags
+    }
+    fn set_calls(&self, c: u64) {
+        // the event path's host generations count every call: only the flag path may renumber
+        if self.flags {
+            self.calls.set(c);
+        }
+    }
     fn check(&self) -> Result<()> {
+        if self.flags && self.to_ns >> 63 != 0 {
+            let v = self.fl.to_vec()?;
+            if v[20] != 0 {
+                bail!("tp local rank {}: device wait gave up at flag word {} (wanted {}, saw {}); flags {:?}, calls {}",
+                    self.rank, v[20] - 1, v[21], v[22], &v[..18], self.calls.get());
+            }
+        }
         if self.sh.closed.load(Ordering::Acquire) && self.rank != 0 {
             bail!("tp local: closed");
         }
@@ -287,6 +393,7 @@ impl Comm for LocalComm {
 impl Drop for LocalComm {
     fn drop(&mut self) {
         if self.rank == 0 {
+            eprintln!("tp local: {} collectives, {} of them started early (prompt halves)", self.calls.get(), self.early.get());
             self.sh.close();
         }
     }

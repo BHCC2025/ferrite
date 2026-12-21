@@ -6,17 +6,22 @@ use super::*;
 pub struct Pfg {
     xbf: Function,
     f: Function,
+    /// muse_pf416b (bf16 y)
+    fb: Function,
     /// x as bf16 [PF_MAX][max k]
     pub(super) xb: DeviceBuffer<u16>,
     pub min_rows: usize,
+    /// widest k taken: PF_K (MUSE_PFG_WIDE=0: D, the target's own linears only, as before)
+    pub max_k: usize,
     /// off: gemv_f4 as before (musev-gbench --pf compares the two)
     pub on: std::cell::Cell<bool>,
 }
 
 const PF_MIN: usize = 64;
-const PF_K: usize = D;
+/// the widest k it takes: the DFlash2 drafter's fc (5 taps x D; q4f_gemv_f4_x1 before, n / 16 reads of x from L2)
+pub(super) const PF_K: usize = 5 * D;
 /// k-muse PF416_SMEM
-const PF416_SMEM: u32 = 3 * (64 * 128 + 128 * 32 + 128 * 4);
+pub(super) const PF416_SMEM: u32 = 3 * (64 * 128 + 128 * 32 + 128 * 4);
 
 impl Pfg {
     pub(super) fn from_env(mm: &Module) -> Result<Option<Pfg>> {
@@ -28,25 +33,54 @@ impl Pfg {
             return Ok(None);
         }
         Ok(Some(Pfg { xbf: mm.function("muse_x_bf16")?, f: { let f = mm.function("muse_pf416")?; f.set_smem_carveout(100)?; f },
-            xb: DeviceBuffer::zeroed(PF_MAX.max(DEC_MAX) * PF_K)?, min_rows, on: std::cell::Cell::new(true) }))
+            fb: { let f = mm.function("muse_pf416b")?; f.set_smem_carveout(100)?; f },
+            xb: DeviceBuffer::zeroed(PF_MAX.max(DEC_MAX) * PF_K)?, min_rows, on: std::cell::Cell::new(true),
+            max_k: if std::env::var("MUSE_PFG_WIDE").is_ok_and(|v| v == "0") { D } else { PF_K } }))
+    }
+}
+
+impl Pfg {
+    /// (muse_x_bf16, muse_pf416) when this GEMM goes through muse_pf416 (gemv_pfg's test)
+    pub(super) fn takes(&self, rows: usize, n: usize, k: usize, ks: usize) -> Option<(&Function, &Function)> {
+        if !self.on.get() || rows < self.min_rows || rows > PF_MAX.max(DEC_MAX) || k > self.max_k || n % 128 != 0 || k % (64 * ks) != 0 {
+            return None;
+        }
+        Some((&self.xbf, &self.f))
     }
 }
 
 impl Model {
+    /// A prompt forward of `rows` whose layers' qkvg all go through muse_pf416 from the bf16 x that the fused norm
+    /// writes (MUSE_FUSE): the f32 hf is then never read, and the norm need not write it.
+    pub(super) fn pf_takes_xb(&self, rows: usize) -> bool {
+        self.pfg.as_ref().is_some_and(|p| p.on.get() && rows >= p.min_rows && rows <= PF_MAX && D <= p.max_k)
+            && std::env::var("MUSE_PF_HF").map_or(true, |v| v != "1")
+    }
+
     /// gemv_f4_raw through muse_pf416 when MUSE_PFG takes `rows`; false: not taken. `ks` = gemv_f4_raw's split.
     pub(super) unsafe fn gemv_pfg(&self, y: DevPtr, ldy: usize, x: DevPtr, ldx: usize, rows: usize, codes: DevPtr,
         sf: DevPtr, ws: DevPtr, n: usize, k: usize, ks: usize) -> Result<bool> {
+        unsafe { self.gemv_pfg_o(y, ldy, x, ldx, rows, codes, sf, ws, n, k, ks, false) }
+    }
+
+    /// `gemv_pfg`; o16: y is bf16 (muse_pf416b)
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn gemv_pfg_o(&self, y: DevPtr, ldy: usize, x: DevPtr, ldx: usize, rows: usize, codes: DevPtr,
+        sf: DevPtr, ws: DevPtr, n: usize, k: usize, ks: usize, o16: bool) -> Result<bool> {
         let Some(p) = &self.pfg else { return Ok(false) };
-        if !p.on.get() || rows < p.min_rows || rows > PF_MAX.max(DEC_MAX) || k > PF_K || n % 128 != 0 || k % (64 * ks) != 0 {
+        if !p.on.get() || rows < p.min_rows || rows > PF_MAX.max(DEC_MAX) || k > p.max_k || n % 128 != 0 || k % (64 * ks) != 0 {
             return Ok(false);
         }
         let s = &self.s;
         // the layer's input RMSNorm already wrote this x as bf16 into xb (forward, MUSE_FUSE)
-        let pre = x == self.b.hf.ptr() && self.hf_xb.get() == p.xb.ptr();
+        // (Split: or the bf16 copy of the hf rows at hf_src, at hf_xb)
+        let (xbp, src) = (self.hf_xb.get(), self.hf_src.get());
+        let pre = (x == self.b.hf.ptr() && xbp == p.xb.ptr()) || (!src.is_null() && x == src && !xbp.is_null());
+        let xb = if pre { xbp } else { p.xb.ptr() };
         unsafe {
             if !pre { s.launch(&p.xbf, ((rows * k / 2) as u32).div_ceil(256), 256, 0, (p.xb.ptr(), x, ldx as u32, rows as u32, k as u32))?; }
-            s.launch(&p.f, (rows.div_ceil(64) as u32, (n / 128) as u32), 256, PF416_SMEM,
-                (y, ldy as u32, p.xb.ptr(), rows as u32, k as u32, codes, sf, ws, 1.0f32, (k / ks) as u32))?;
+            s.launch(if o16 { &p.fb } else { &p.f }, (rows.div_ceil(64) as u32, (n / 128) as u32), 256, PF416_SMEM,
+                (y, ldy as u32, xb, rows as u32, k as u32, codes, sf, ws, 1.0f32, (k / ks) as u32))?;
         }
         Ok(true)
     }
