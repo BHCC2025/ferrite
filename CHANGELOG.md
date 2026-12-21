@@ -38,9 +38,9 @@ available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1
   - The fused residual add and norm no longer writes an f32 copy that nothing reads (`MUSE_PF_HF=1`: writes it), the
     norm kernels keep each row in registers, and on one card the attention output projection writes bf16, the
     precision the next step rounds it to (`MUSE_O16=0`: f32; the gain was measured on DGX Spark).
-- Muse decode on one card runs each step's layers as a CUDA graph, captured once a shape (`MUSE_GRAPH=0`: eager
-  launches). Tensor parallel keeps eager launches; `MUSE_TP_SYNC=flags` (two or three cards of one machine,
-  experimental, off) syncs the cards on the GPU instead.
+- Muse decode on one card runs each step's layers as a CUDA graph, captured once a shape (`MUSE_GRAPH=0`: decode
+  CUDA graphs off, eager launches). Tensor parallel keeps eager launches; `MUSE_TP_SYNC=flags` (two or three cards of
+  one machine) syncs the cards on the GPU instead: experimental, opt-in, and not covered by the release tests.
 - Version 0.14.1.
 
 ### Fixed
