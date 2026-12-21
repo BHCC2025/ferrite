@@ -17,9 +17,11 @@ available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1
   code / prose tasks, tok/s at 1 / 2 / 3 / 4 requests at once (total):
   - **One RTX PRO 4000 Blackwell** (`tools/serve-muse-rtxpro4000.sh`): code 85 / 133 / 159 / 169, prose
     46 / 72 / 98 / 114; a 216K-token prompt's first token after 148 s.
-  - **Two RTX PRO 4000 Blackwell, tensor parallel in one process over P2P** (`tools/serve-muse-rtxpro4000-tp3.sh`,
-    `--features muse-tp`): code 113 / 161 / 190 / 197, prose 63 / 93 / 122 / 134; a 216K-token prompt's first token
-    after 101 s, then 75 tok/s.
+  - **Two RTX PRO 4000 Blackwell, tensor parallel in one process over P2P** (`MUSE_TP_WORLD=2
+    tools/serve-muse-rtxpro4000-tp3.sh`, or `MUSE_CARDS=a,b` naming the two cards; `--features muse-tp`): code
+    113 / 161 / 190 / 197, prose 63 / 93 / 122 / 134; a 216K-token prompt's first token after 101 s, then 75 tok/s.
+    The launcher takes three cards by default; three cards work but were slower than two on the test machine, whose
+    third card is on PCIe x8.
   - **One DGX Spark** (`tools/serve-muse-gb10.sh`): code 39.5 at 1 request, 83.9 at 4; prose 20.2 / 57.6.
   - **Two DGX Sparks, tensor parallel over the direct link** (`tools/serve-muse-gb10-tp2.sh`, `muse-follow` on the
     second node): code 47.1 at 1 request, 103.3 at 4; prose 29.6 / 75.4.

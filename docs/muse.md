@@ -23,12 +23,14 @@ Read both before you use the model.
 | Setup | Launcher | Weights and K / V | Code, 1 / 4 requests (tok/s) |
 |---|---|---|---|
 | One RTX PRO 4000 Blackwell 24 GB | `tools/serve-muse-rtxpro4000.sh` | everything on the card; global layers' K / V in NVFP4 | 85 / 169 |
-| Two RTX PRO 4000 Blackwell 24 GB | `tools/serve-muse-rtxpro4000-tp3.sh` (`MUSE_CARDS=0,1`) | each card half of every layer | 113 / 197 |
+| Two RTX PRO 4000 Blackwell 24 GB | `MUSE_TP_WORLD=2 tools/serve-muse-rtxpro4000-tp3.sh` (or `MUSE_CARDS=a,b`) | each card half of every layer | 113 / 197 |
 | One DGX Spark | `tools/serve-muse-gb10.sh` | everything on the GPU; global K / V in bf16 | 39.5 / 83.9 |
 | Two DGX Sparks | `tools/serve-muse-gb10-tp2.sh` | each node half of every layer; global K / V in bf16 | 47.1 / 103.3 |
 
 The numbers are from [Measured](#measured) below: one request is a short code task with drafting; "4 requests" is the
 total of four at once.
+The multi-card launcher takes three cards when `MUSE_TP_WORLD` and `MUSE_CARDS` are not set. Three cards work, but on
+the test machine (third card on PCIe x8) they were slower than two, so give two cards as above.
 
 ## Requirements
 
@@ -75,7 +77,8 @@ FE_KARCH=sm_121a cargo build --release -p fe-server --features muse-tp -p fe-mus
 
 ```bash
 MUSE_DIR=/var/tmp/models/meta-models-Muse-Glimmer-1.5-30B-NVFP4 tools/serve-muse-rtxpro4000.sh         # one card
-MUSE_DIR=... MUSE_CARDS=0,1 tools/serve-muse-rtxpro4000-tp3.sh                                         # two cards
+MUSE_DIR=... MUSE_TP_WORLD=2 tools/serve-muse-rtxpro4000-tp3.sh                                       # two cards (the first two free)
+MUSE_DIR=... MUSE_CARDS=1,2 tools/serve-muse-rtxpro4000-tp3.sh                                         # two cards by index (as tested)
 tools/serve-muse-gb10.sh                                                                               # one DGX Spark
 tools/serve-muse-gb10-tp2.sh                                                                           # two DGX Sparks
 ```
