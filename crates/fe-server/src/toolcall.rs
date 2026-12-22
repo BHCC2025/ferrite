@@ -27,6 +27,13 @@ impl ToolSet {
     pub fn from_openai(tools: &[Json]) -> Self {
         let mut out = Vec::new();
         for t in tools {
+            // a namespace (`{"type": "namespace", "name", "tools": [..]}`): its functions are called as `namespace.function`
+            if t.get("type").and_then(Json::as_str) == Some("namespace") {
+                let ns = t.get("name").and_then(Json::as_str).unwrap_or_default();
+                let members = Self::from_openai(t.get("tools").and_then(Json::as_array).map_or(&[][..], |v| v));
+                out.extend(members.tools.into_iter().map(|(n, p)| (format!("{ns}.{n}"), p)));
+                continue;
+            }
             let f = t.get("function").unwrap_or(t);
             let Some(name) = f.get("name").and_then(Json::as_str) else { continue };
             let props = f

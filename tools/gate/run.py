@@ -15,13 +15,14 @@ import argparse, hashlib, json, os, re, signal, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gatelib import corpus, checks_api as A, checks_engine as E
 from gatelib import checks_vision as V
+from gatelib import checks_tools as T
 from gatelib.profile import Profile, SUITE
 from gatelib.refs import Refs
 from gatelib.server import Server
 
 TIERS = ["quick", "release", "full"]
 START_S = 12  # a server start and stop, for the estimate of --list
-API = {"exact": A.exact, "seeded": A.seeded, "streams": A.streams, "pcache_chat": A.pcache_chat, "alternating": A.alternating, "longmid": A.longmid, "runaway": A.runaway, "vision": V.vision}
+API = {"exact": A.exact, "seeded": A.seeded, "streams": A.streams, "pcache_chat": A.pcache_chat, "alternating": A.alternating, "longmid": A.longmid, "runaway": A.runaway, "vision": V.vision, "tools": T.tools}
 
 
 class Ctx:

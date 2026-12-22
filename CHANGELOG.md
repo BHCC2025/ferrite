@@ -4,6 +4,31 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.2] - 2026-12-22
+
+### Fixed
+
+- **Muse-Glimmer-1.5-30B: tool calls with a wrong name reach the right tool.** The model often writes a call's name in
+  the `tool.function` form of its chat template's examples (`bash.bash`, `bash.exec`, `functions.read`) while the
+  message itself is addressed to the plain tool (`bash`). Ferrite passed the written name on, so a coding agent
+  answered "tool not found": 42 of 67 calls in a test of 64 requests with four tools, 0 of 67 now. The order is: the
+  written name when it is an offered tool, then the tool the message is addressed to, then the one part of a dotted
+  name that is an offered tool; any other name is passed on as written. The arguments are now read with that tool's
+  schema too.
+- The functions of a namespace tool (`{"type": "namespace", "tools": [...]}`) are known to the reply parsers as
+  `namespace.function`, so their arguments get the schema's types.
+
+### Added
+
+- Gate suite: a `tools` check (`tools-quick` and two planted faults) in the quick tier of every profile. It sends 32
+  requests with a coding agent's four tools, half of them streamed, then goes on with a tool result in two
+  conversations. It fails on a tool that was not offered, arguments that do not fit the schema, call markup in the
+  answer, or an answer that does not use the result.
+
+### Changed
+
+- Version 0.14.2. No kernel, model or scheduler code changed since 0.14.1.
+
 ## [0.14.1] - 2026-12-21
 
 ### Changed
@@ -1190,6 +1215,7 @@ Qwen3.8-27B behind an OpenAI-compatible API.
 - One-line install (`scripts/install.sh`), an agent-led install guide ([AGENTS.md](AGENTS.md)) and a prebuilt
   `ferrite-0.1.0-dgx-spark-aarch64.tar.gz` (aarch64, CUDA 13, kernels for `sm_121a`).
 
+[0.14.2]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.2
 [0.14.1]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.1
 [0.14.0]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.0
 [0.13.1]: https://github.com/BHCC2025/ferrite/releases/tag/v0.13.1

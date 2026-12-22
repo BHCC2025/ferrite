@@ -203,6 +203,26 @@ impl MuseParser {
         out
     }
 
+    /// The offered tool a call means. The model often copies the `tool.function` form of its template's examples into the invoke name
+    /// (`bash.bash`, `bash.exec`, `functions.read`) while the message's recipient is the plain tool name. In order: the invoke name when it
+    /// is an offered tool, the recipient when it is one, the one part of the dotted name that is one. Else the name as written.
+    fn tool_name(&self, name: String, recipient: &str) -> String {
+        let Some(tools) = &self.tools else { return if name.is_empty() { recipient.to_string() } else { name } };
+        let offered = |n: &str| tools.properties(n).is_some();
+        if offered(&name) {
+            return name;
+        }
+        if offered(recipient) || name.is_empty() {
+            return recipient.to_string();
+        }
+        let mut parts: Vec<&str> = name.split('.').filter(|p| offered(p)).collect();
+        parts.dedup();
+        match parts[..] {
+            [one] => one.to_string(),
+            _ => name,
+        }
+    }
+
     /// `<atem:function_calls><atem:invoke name="N"><atem:parameter name="K">V</atem:parameter>...</atem:invoke></atem:function_calls>`
     fn emit_call(&mut self, recipient: &str, body: &str, out: &mut Vec<Delta>) -> bool {
         const INV0: &str = "<atem:invoke name=\"";
@@ -214,7 +234,7 @@ impl MuseParser {
         let Some(q) = r.find("\">") else { return false };
         let name = unescape_attr(&r[..q]);
         let mut rest = &r[q + 2..];
-        let name = if name.is_empty() { recipient.to_string() } else { name };
+        let name = self.tool_name(name, recipient);
         let props = self.tools.as_ref().and_then(|t| t.properties(&name)).cloned();
         let mut args = serde_json::Map::new();
         while let Some(p) = rest.trim_start().strip_prefix(P0) {
@@ -301,5 +321,35 @@ mod tests {
         assert_eq!(r, "need weather");
         assert_eq!(c, "Checking.");
         assert_eq!(calls, vec![("get_weather".to_string(), "{\"city\": \"Paris\", \"days\": 3}".to_string())]);
+    }
+
+    /// One call to `to` with this invoke name, read with the tools bash / read / write (and the namespace `web` with `search`).
+    fn named(to: &str, name: &str) -> (String, String) {
+        let f = |n: &str| serde_json::json!({"type": "function", "function": {"name": n,
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}}}}});
+        let tools = ToolSet::from_openai(&[f("bash"), f("read"), f("write"),
+            serde_json::json!({"type": "namespace", "name": "web", "tools": [f("search")]})]);
+        let t = format!(" to={to}{MSG}<atem:function_calls>\n<atem:invoke name=\"{name}\">\n<atem:parameter name=\"command\">7</atem:parameter>\n<atem:parameter name=\"timeout\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>{EOT}");
+        let (_, _, mut calls) = run(&t, Some(tools));
+        assert_eq!(calls.len(), 1);
+        calls.pop().unwrap()
+    }
+
+    #[test]
+    fn dotted_tool_names() {
+        // the recipient names the tool; argument types come from that tool's schema
+        for n in ["bash", "bash.bash", "bash.exec", "bash.execute", "functions.bash", ""] {
+            assert_eq!(named("bash", n), ("bash".to_string(), "{\"command\": \"7\", \"timeout\": 3}".to_string()), "{n}");
+        }
+        // the recipient is wrong too: the one offered part of the name
+        assert_eq!(named("read.read", "read.read").0, "read");
+        assert_eq!(named("bash.exec", "bash.exec").0, "bash");
+        assert_eq!(named("functions.write", "functions.write").0, "write");
+        // an offered invoke name wins over the recipient; a namespace tool keeps its full name
+        assert_eq!(named("bash", "read").0, "read");
+        assert_eq!(named("web.search", "web.search"), ("web.search".to_string(), "{\"command\": \"7\", \"timeout\": 3}".to_string()));
+        // unknown or ambiguous: as written
+        assert_eq!(named("nope", "nope.run").0, "nope.run");
+        assert_eq!(named("x", "read.write").0, "read.write");
     }
 }

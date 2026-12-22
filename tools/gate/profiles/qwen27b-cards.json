@@ -45,6 +45,9 @@
     ]
   },
   "cells": [
+    {"name": "tools-quick", "check": "tools", "tier": "quick", "variant": "default", "n": 32, "conc": 4, "est_s": 90},
+    {"name": "tools-plant-name", "check": "tools", "tier": "quick", "variant": "default", "n": 4, "conc": 4, "plant": "name", "expect": "red", "est_s": 20},
+    {"name": "tools-plant-result", "check": "tools", "tier": "quick", "variant": "default", "n": 4, "conc": 4, "plant": "result", "expect": "red", "est_s": 20},
     {"name": "exact-greedy-quick", "check": "exact", "tier": "quick", "variant": "default", "mode": "greedy", "scenarios": ["diff4", "stagger", "drop", "park8"]},
     {"name": "streams-short-code-quick", "check": "streams", "tier": "quick", "variant": "default", "cell": "short", "kind": "code", "conc": [1, 4], "runs": 1},
     {"name": "exact-greedy", "check": "exact", "variant": "default", "mode": "greedy"},

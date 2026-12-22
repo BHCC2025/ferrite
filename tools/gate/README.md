@@ -26,7 +26,7 @@ tools/gate/run.py --profile inkling-gb10 --make-refs --release v0.9.5 --build /p
 
 | tier | when | what |
 |---|---|---|
-| `quick` | after a change | the address scan, one selftest, the lanes check and its planted fault, exactness (greedy, 37 streams), seeded sampling 4 at once, streams 1 and 4, a 4-turn chat with thinking and a tool |
+| `quick` | after a change | the address scan, one selftest, the lanes check and its planted fault, exactness (greedy, 37 streams), seeded sampling 4 at once, streams 1 and 4, a 4-turn chat with thinking and a tool, tool use (32 requests with a coding agent's tools) and its two planted faults |
 | `release` | before a release | quick, plus the deep selftest, the logit hashes against the release, one prompt-cache engine check and its planted fault, exactness sampled with drafting, with drafting off and with the cache off (the smaller scenario set), a prose streams cell, the deep chat with the cache on, alternating conversations at one size with the pool on and off, the park planted fault, and one speed A B B A (short and 8K, drafting on and off) against the release build |
 | `full` | a new engine, new hardware or a structural change | every cell: all selftest sizes, every prompt-cache lane, every exactness setting on all scenarios, 8 lanes and 1 lane, alternating at 50K and 118K, the deep chat with the cache off, the prefill-rows sweep, speed with 32K |
 
@@ -43,6 +43,7 @@ Through the OpenAI API (`gatelib/checks_api.py`), for any engine:
 | `seeded` | 16 seeded sampled requests (top-p, top-k, min-p, penalties), alone and 4 at once | the text of each equals the reference |
 | `streams` | 1, 2, 4, 6 or 8 requests started together; total and per-stream tok/s, time to first token | every stream's text equals the same prompt alone |
 | `pcache_chat` | a 5-turn chat at a deep context (88K) with thinking and a tool; tokens cached and first-token time each turn | later turns are cached (`expect_cached`); every reply equals the same chat on a server with the cache off (`compare_to`) |
+| `tools` | (`gatelib/checks_tools.py`) 32 requests with a coding agent's four tools (read, bash, edit, write), sampled with the model's own settings, half of them streamed, then two conversations that go on with a tool result; no references | every call names an offered tool, its arguments are JSON that fits the schema, the finish is `tool_calls`, no call markup in the answer, 90% of the replies call a tool, and the answers use the tool's result |
 | `alternating` | N conversations taking turns, one request at a time; switch time from the server log's first-token line | informational; with `compare_to`, replies equal another variant's (pool on against pool off) |
 | `longmid` | a long prompt arriving while N streams decode: its first token, the streams' rate before and during, and the pauses (p95, longest) between their streamed chunks while it is read | informational |
 | `speed` | short / 8K / 32K x code / prose, drafting on and off, one unscored then `runs` scored requests a cell, legs A B B A | informational; the table shows medians, min-max, B against A, the decode rate of each leg, and `steady: NO` when the two legs of one build differ by more than 10% (measure that cell again) |
@@ -127,7 +128,9 @@ checkout (it wins). `GATE_MODEL_DIR` and `GATE_PORT` also work. Keys:
    `"expect": "red"`.
 5. `run.py --profile NAME --tier full --list`, then make references from the last release:
    `run.py --profile NAME --make-refs --release TAG --build <release checkout>`.
-6. Run the quick tier, then the full tier once; check that the `startup_log` patterns show the settings and that the
+6. A new model or new kernels: `tools-quick` must pass before the model serves anyone. The other checks compare text with
+   references, so a call that is wrong the same way every time passes them.
+7. Run the quick tier, then the full tier once; check that the `startup_log` patterns show the settings and that the
    first-token columns are filled (they come from the server log's `done:` line). Write each cell's seconds into
    `est_s`, choose the release cells so that `--tier release --list` stays under 45 minutes, set `"tested": true`
    and state the wall times in the table above.
