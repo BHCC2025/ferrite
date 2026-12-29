@@ -319,6 +319,9 @@ impl Comm for LocalComm {
     fn overlaps(&self) -> bool {
         true
     }
+    fn splits_drafter(&self) -> bool {
+        self.world == 2
+    }
     fn push_early(&self, s: &Stream, src: DevPtr, full: usize, bytes: usize) -> Result<()> {
         ensure!(self.pending.get().is_none(), "tp local: push_early twice");
         if full <= self.push_min || bytes == 0 || bytes >= full {

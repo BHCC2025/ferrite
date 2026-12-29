@@ -192,6 +192,11 @@ pub fn start(dir: PathBuf, ctx: usize) -> Result<Q4Engine> {
             None => None,
         };
         let mut m = Model::load_tp(&dir, slots, ctx, pages, tp)?;
+        if let Some(t) = m.tp.as_mut() {
+            // the follower has loaded too: the first call (the split drafter's load) meets it in its replay loop
+            t.comm.barrier()?;
+            tracing::info!("muse: tensor parallel rank {} of {} up", t.rank, t.world);
+        }
         if want_df {
             let (taps, en) = fe_muse::dflash::env_conv();
             m.load_dflash(&dd, taps, en)?;
@@ -199,11 +204,6 @@ pub fn start(dir: PathBuf, ctx: usize) -> Result<Q4Engine> {
                 m.dfl.as_ref().map_or(0, |d| d.weight_bytes) as f64 / 1e9, cfg_drafts);
         }
         let vis = load_vision(&dir);
-        if let Some(t) = m.tp.as_mut() {
-            // the follower has loaded too: the first call meets it in its collectives
-            t.comm.barrier()?;
-            tracing::info!("muse: tensor parallel rank {} of {} up", t.rank, t.world);
-        }
         let (free, total) = fe_cuda::mem_info().unwrap_or((0, 0));
         tracing::info!("muse: loaded {} in {:.0} s ({:.1} GB of weights, {:.2} GB K/V; card {:.1} of {:.1} GB free)", dir.display(),
             t.elapsed().as_secs_f64(), m.weight_bytes as f64 / 1e9, m.kv_bytes as f64 / 1e9, free as f64 / 1e9, total as f64 / 1e9);

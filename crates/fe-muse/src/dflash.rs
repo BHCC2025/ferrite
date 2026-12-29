@@ -8,7 +8,8 @@ use anyhow::{Context, Result, ensure};
 use fe_cuda::{DevPtr, DeviceBuffer, Function};
 use fe_fp4::Checkpoint;
 
-use crate::engine::{D, FF, HD, Model, Nv4, VOCAB, bf16s_f32};
+use crate::engine::tp::{Call, nv4_cols, nv4_rows};
+use crate::engine::{D, FF, HD, LOGIT_MAX, Model, Nv4, VOCAB, bf16s_f32};
 
 pub const BLK: usize = 16;
 pub const DRAFTS: usize = BLK - 1;
@@ -27,6 +28,10 @@ pub const CPS: usize = 2304;
 /// rows of one context write (prompt pieces are at most this)
 const CH: usize = 1024;
 const MASK: u32 = 201818;
+/// muse_df_gemvb: K splits of the D-wide bf16 linears (8 k64 steps each), rows a pass, its x staging bytes
+const GB_KS: usize = D / 64 / 8;
+const GB_ROWS: usize = 32;
+const GB_SMEM: usize = GB_ROWS * (32 * 8 + 4) * 4;
 
 /// The capture convention from the environment: MUSE_DFLASH_TAPS = after (the residual after target layers
 /// target_layer_ids, the HF hidden_states[id + 1]) or before (before them, sglang's muse_glimmer capture);
@@ -69,7 +74,11 @@ pub(crate) struct DFns {
     attn: Function,
     swiglu: Function,
     gemv_bf16: Function,
+    gemvb: Function,
+    gred: Function,
     top16: Function,
+    toppk: Function,
+    topmg: Function,
     select: Function,
     pub cap: Function,
 }
@@ -110,6 +119,14 @@ pub struct Dflash {
     vals: DeviceBuffer<f32>,
     cand: DeviceBuffer<u32>,
     g: DeviceBuffer<f32>,
+    /// muse_df_gemvb partials [GB_KS][GB_ROWS][PROJ], and the unit column scales muse_gemv416_red multiplies by
+    gbp: DeviceBuffer<f32>,
+    ones: DeviceBuffer<f32>,
+    /// tensor parallel: this rank holds MLP features ff0..ff0 + ff of every drafter layer and scores its lm_head rows;
+    /// pk: the top-16 exchange [rows][64]
+    pub split: bool,
+    ff: usize,
+    pk: DeviceBuffer<f32>,
     anchors: DeviceBuffer<u32>,
     out: DeviceBuffer<u32>,
     pub(crate) f: DFns,
@@ -171,12 +188,23 @@ impl Model {
             "{}: not the Muse-Glimmer-1.5 DFlash2 drafter layout", dir.display());
         let tl: Vec<usize> = dc["target_layer_ids"].as_array().context("target_layer_ids")?.iter().map(gi).collect();
         ensure!(tl.len() == NTAP, "target layers {tl:?}");
+        // tensor parallel over a transport that splits the drafter: every rank loads it, with its share of the MLPs
+        // (MUSE_DF_TP=0 on rank 0: rank 0 alone, whole)
+        let (rank, split) = self.tp.as_ref().map_or((0, false), |t| (t.rank, t.world == 2 && t.comm.splits_drafter()
+            && (t.rank > 0 || std::env::var("MUSE_DF_TP").map_or(true, |v| v != "0"))));
+        if split {
+            let d = dir.to_str().context("drafter path")?.to_string();
+            self.lead(|| Ok(Call::Drafter { dir: d, taps: taps.to_vec(), norm: embed_norm }))?;
+        }
+        let ff = if split { FF / 2 } else { FF };
+        let ffr = (rank * ff, (rank + 1) * ff);
         let ck = Checkpoint::open(dir)?;
         let m = fe_cuda::Module::load(crate::K_MUSE_CUBIN)?;
         let fnn = |n: &str| m.function(n);
         let f = DFns { embed: fnn("muse_df_embed")?, rms: fnn("muse_df_rms")?, conv: fnn("muse_df_conv")?,
             qkv_store: fnn("muse_df_qkv_store")?, attn: fnn("muse_df_attn")?, swiglu: fnn("muse_df_swiglu")?,
-            gemv_bf16: fnn("muse_df_gemv_bf16")?, top16: fnn("muse_df_top16")?, select: fnn("muse_df_select")?,
+            gemv_bf16: fnn("muse_df_gemv_bf16")?,
+            gemvb: { let f = fnn("muse_df_gemvb")?; f.set_max_dynamic_smem(GB_SMEM as u32)?; f }, gred: fnn("muse_gemv416_red")?, top16: fnn("muse_df_top16")?, toppk: fnn("muse_df_toppk")?, topmg: fnn("muse_df_topmg")?, select: fnn("muse_df_select")?,
             cap: fnn("muse_df_cap")? };
         let cells = self.slots * CPS * KVD;
         let mut layers = vec![];
@@ -195,13 +223,14 @@ impl Model {
                 o: Nv4::load(&ck, &[&p("self_attn.o_proj")])?,
                 mlp_proj: bf16buf(&ck, &p("mlp_conv.kernel_projection.weight"), PROJ * D)?,
                 mlp_base: bf16buf(&ck, &p("mlp_conv.base_kernel"), 4 * D)?,
-                gu: Nv4::load(&ck, &[&p("mlp.gate_proj"), &p("mlp.up_proj")])?,
-                down: Nv4::load(&ck, &[&p("mlp.down_proj")])?,
+                gu: if split { nv4_rows(&ck, &[(&p("mlp.gate_proj"), ffr), (&p("mlp.up_proj"), ffr)])? }
+                    else { Nv4::load(&ck, &[&p("mlp.gate_proj"), &p("mlp.up_proj")])? },
+                down: if split { nv4_cols(&ck, &p("mlp.down_proj"), ffr)? } else { Nv4::load(&ck, &[&p("mlp.down_proj")])? },
                 kc: DeviceBuffer::zeroed(cells)?,
                 vc: DeviceBuffer::zeroed(cells)?,
             };
-            ensure!(ly.qkv.n == QKV && ly.qkv.k == D && ly.o.n == D && ly.o.k == DNQ * HD && ly.gu.n == 2 * FF
-                && ly.down.n == D && ly.down.k == FF, "drafter layer {l} shapes");
+            ensure!(ly.qkv.n == QKV && ly.qkv.k == D && ly.o.n == D && ly.o.k == DNQ * HD && ly.gu.n == 2 * ff
+                && ly.down.n == D && ly.down.k == ff, "drafter layer {l} shapes");
             weight_bytes += ly.qkv.bytes() + ly.o.bytes() + ly.gu.bytes() + ly.down.bytes() + ly.att_proj.bytes()
                 + ly.mlp_proj.bytes();
             kv_bytes += ly.kc.bytes() + ly.vc.bytes();
@@ -244,17 +273,24 @@ impl Model {
             vals: DeviceBuffer::zeroed(nd * TOPK)?,
             cand: DeviceBuffer::zeroed(nd * TOPK)?,
             g: DeviceBuffer::zeroed(nd * RANK)?,
+            gbp: DeviceBuffer::zeroed(GB_KS * GB_ROWS * PROJ)?,
+            ones: DeviceBuffer::from_slice(&vec![1.0f32; PROJ])?,
+            split, ff, pk: DeviceBuffer::zeroed(nd * 64)?,
             anchors: DeviceBuffer::zeroed(self.slots)?,
             out: DeviceBuffer::zeroed(nd)?,
             f, weight_bytes, kv_bytes, n_drafts: std::cell::Cell::new(0), _m: m,
         };
         eprintln!("muse: DFlash2 drafter {}: weights {:.2} GB, K / V {:.3} GB ({CPS} cells x {} lanes), captures after target \
-            layers {taps:?} (checkpoint target_layer_ids {tl:?}), embed norm {}", dir.display(), weight_bytes as f64 / 1e9,
-            kv_bytes as f64 / 1e9, self.slots, if embed_norm { "on" } else { "off" });
+            layers {taps:?} (checkpoint target_layer_ids {tl:?}), embed norm {}{}", dir.display(), weight_bytes as f64 / 1e9,
+            kv_bytes as f64 / 1e9, self.slots, if embed_norm { "on" } else { "off" },
+            if split { "; split over the ranks" } else { "" });
         self.dfl = Some(Box::new(d));
         // decode graphs hold the drafter tap buffers by address
         self.graphs_clear();
         self.s.sync()?;
+        if split {
+            self.tp.as_mut().unwrap().comm.barrier()?;
+        }
         Ok(())
     }
 
@@ -388,8 +424,13 @@ impl Model {
             }
         }
         let anchors: Vec<u32> = items.iter().map(|i| i.1).collect();
+        if self.dfl.as_ref().unwrap().split {
+            self.lead(|| Ok(Call::Draft { items: items.to_vec() }))?;
+        }
         let cs = self.cs_rows(&pos);
         let d = self.dfl.as_ref().unwrap();
+        let tp = self.tp.as_ref().filter(|_| d.split);
+        let ff = d.ff;
         let s = &self.s;
         let b = self.bufs();
         let mut out = vec![0u32; nd];
@@ -407,7 +448,39 @@ impl Model {
                     base.at(side * 2 * D), res))?;
                 Ok(())
             };
+            // MUSE_DF_GEMVB=0: the scalar kernel (drafts may differ in near-ties; the target's picks do not)
+            let gemvb = std::env::var("MUSE_DF_GEMVB").map_or(true, |v| v != "0");
             let bf = |y: DevPtr, ldy: usize, x: DevPtr, rows: usize, w: &DeviceBuffer<u16>, n: usize| -> Result<()> {
+                if gemvb {
+                    let mut r0 = 0;
+                    while r0 < rows {
+                        let m = (rows - r0).min(GB_ROWS);
+                        s.launch(&d.f.gemvb, (n.div_ceil(128) as u32, GB_KS as u32), 256, (m * (32 * 8 + 4) * 4) as u32, (d.gbp.ptr(),
+                            x.add::<f32>(r0 * D), D as u32, m as u32, D as u32, w.ptr(), n as u32, GB_KS as u32))?;
+                        s.launch(&d.f.gred, ((m * n) as u32).div_ceil(256), 256, 0, (y.add::<f32>(r0 * ldy), ldy as u32, d.gbp.ptr(),
+                            GB_KS as u32, m as u32, n as u32, d.ones.ptr(), 1.0f32))?;
+                        r0 += m;
+                    }
+                    if std::env::var_os("MUSE_DF_CHECK").is_some() {
+                        // debug: against the scalar kernel, the worst |difference| over the row's rms
+                        let t = DeviceBuffer::<f32>::zeroed(rows * n)?;
+                        s.launch(&d.f.gemv_bf16, ((n as u32).div_ceil(8), (rows as u32).div_ceil(16)), 256, 0, (t.ptr(), n as u32, x,
+                            D as u32, rows as u32, D as u32, w.ptr(), n as u32))?;
+                        let (mut want, mut got) = (vec![0f32; rows * n], vec![0f32; rows * n]);
+                        s.memcpy_dtoh(&mut want, t.ptr())?;
+                        for r in 0..rows {
+                            s.memcpy_dtoh(&mut got[r * n..(r + 1) * n], y.add::<f32>(r * ldy))?;
+                        }
+                        s.sync()?;
+                        let mut worst = 0f32;
+                        for (a, b) in want.chunks(n).zip(got.chunks(n)) {
+                            let rms = (a.iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt().max(1e-20);
+                            worst = a.iter().zip(b).fold(worst, |m, (p, q)| m.max(if q.is_finite() { (p - q).abs() / rms } else { f32::INFINITY }));
+                        }
+                        eprintln!("df check n {n} rows {rows}: worst difference {worst:.2e} of the row rms");
+                    }
+                    return Ok(());
+                }
                 s.launch(&d.f.gemv_bf16, ((n as u32).div_ceil(8), (rows as u32).div_ceil(16)), 256, 0, (y, ldy as u32, x,
                     D as u32, rows as u32, D as u32, w.ptr(), n as u32))?;
                 Ok(())
@@ -427,9 +500,12 @@ impl Model {
                 s.launch(&d.f.rms, nbu, 256, 0, (d.h.ptr(), d.res.ptr(), DevPtr(0), ly.post_ln.ptr(), 1e-5f32))?;
                 bf(d.proj.ptr(), PROJ, d.h.ptr(), nb, &ly.mlp_proj, PROJ)?;
                 conv(d.h.ptr(), 0, &ly.mlp_base, d.x.ptr(), DevPtr(0))?;
-                self.gemv_dec(d.gub.ptr(), 2 * FF, d.x.ptr(), D, nb, &ly.gu)?;
-                s.launch(&d.f.swiglu, ((FF as u32).div_ceil(256), nbu), 256, 0, (d.act.ptr(), d.gub.ptr(), FF as u32))?;
-                self.gemv_dec(d.y.ptr(), D, d.act.ptr(), FF, nb, &ly.down)?;
+                self.gemv_dec(d.gub.ptr(), 2 * ff, d.x.ptr(), D, nb, &ly.gu)?;
+                s.launch(&d.f.swiglu, ((ff as u32).div_ceil(256), nbu), 256, 0, (d.act.ptr(), d.gub.ptr(), ff as u32))?;
+                self.gemv_dec(d.y.ptr(), D, d.act.ptr(), ff, nb, &ly.down)?;
+                if let Some(t) = tp {
+                    t.sum_any(s, d.y.ptr(), nb * D)?;
+                }
                 conv(d.y.ptr(), 1, &ly.mlp_base, DevPtr(0), d.res.ptr())?;
             }
             s.launch(&d.f.rms, nbu, 256, 0, (d.h.ptr(), d.res.ptr(), DevPtr(0), d.norm.ptr(), 1e-5f32))?;
@@ -437,14 +513,48 @@ impl Model {
                 s.memcpy_dtod(d.hrows.at(i * DRAFTS * D), d.h.at((i * BLK + 1) * D), DRAFTS * D * 4)?;
             }
             // unary logits over the target's lm_head (no output multiplier / soft cap: dflash_config has none)
-            self.gemv_dec(b.0, VOCAB, d.hrows.ptr(), D, nd, self.head())?;
-            s.launch(&d.f.top16, nd as u32, 256, 0, (d.vals.ptr(), d.cand.ptr(), b.0, VOCAB as u32, VOCAB as u32))?;
+            if let Some(t) = tp {
+                // each rank scores its lm_head rows and takes their top 16; the two lists are exchanged and merged
+                let (h, vh) = (self.head(), t.vh);
+                let mut r0 = 0;
+                while r0 < nd {
+                    let m = (nd - r0).min(LOGIT_MAX);
+                    self.gemv_dec_raw(t.lg_ptr(), vh, d.hrows.at(r0 * D), D, m, h.codes.ptr(), h.sf.ptr(), h.ws.ptr(), vh, D)?;
+                    s.launch(&d.f.top16, m as u32, 256, 0, (d.vals.at(r0 * TOPK), d.cand.at(r0 * TOPK), t.lg_ptr(), vh as u32, vh as u32))?;
+                    r0 += m;
+                }
+                let base: usize = t.vhs[..t.rank].iter().sum();
+                s.launch(&d.f.toppk, (nd as u32).div_ceil(4), 256, 0, (d.pk.ptr(), d.vals.ptr(), d.cand.ptr(), nd as u32, base as u32, t.rank as u32))?;
+                t.sum_any(s, d.pk.ptr(), nd * 64)?;
+                s.launch(&d.f.topmg, (nd as u32).div_ceil(256), 256, 0, (d.vals.ptr(), d.cand.ptr(), d.pk.ptr(), nd as u32, VOCAB as u32))?;
+                if t.rank == 0 && nd <= LOGIT_MAX && std::env::var_os("MUSE_DF_CHECK").is_some() {
+                    // debug: rank 0's whole lm_head on the same rows, bit for bit
+                    let (tv, tc) = (DeviceBuffer::<f32>::zeroed(nd * TOPK)?, DeviceBuffer::<u32>::zeroed(nd * TOPK)?);
+                    self.gemv_dec(b.0, VOCAB, d.hrows.ptr(), D, nd, h)?;
+                    s.launch(&d.f.top16, nd as u32, 256, 0, (tv.ptr(), tc.ptr(), b.0, VOCAB as u32, VOCAB as u32))?;
+                    let (mut v0, mut v1, mut c0, mut c1) = (vec![0f32; nd * TOPK], vec![0f32; nd * TOPK], vec![0u32; nd * TOPK], vec![0u32; nd * TOPK]);
+                    s.memcpy_dtoh(&mut v0, tv.ptr())?;
+                    s.memcpy_dtoh(&mut v1, d.vals.ptr())?;
+                    s.memcpy_dtoh(&mut c0, tc.ptr())?;
+                    s.memcpy_dtoh(&mut c1, d.cand.ptr())?;
+                    s.sync()?;
+                    let bad = (0..nd * TOPK).filter(|&i| v0[i].to_bits() != v1[i].to_bits() || c0[i] != c1[i]).count();
+                    let hi = c0.iter().filter(|&&c| c as usize >= vh).count();
+                    eprintln!("df top16 check rows {nd}: {bad} of {} differ ({hi} from rank 1)", nd * TOPK);
+                }
+            } else {
+                self.gemv_dec(b.0, VOCAB, d.hrows.ptr(), D, nd, self.head())?;
+                s.launch(&d.f.top16, nd as u32, 256, 0, (d.vals.ptr(), d.cand.ptr(), b.0, VOCAB as u32, VOCAB as u32))?;
+            }
             bf(d.g.ptr(), RANK, d.hrows.ptr(), nd, &d.hproj, RANK)?;
             s.launch(&d.f.select, ni as u32, 512, 0, (d.out.ptr(), d.cand.ptr(), d.vals.ptr(), d.g.ptr(), d.pred.ptr(),
                 d.succ.ptr(), d.anchors.ptr()))?;
             s.memcpy_dtoh(&mut out, d.out.ptr())?;
         }
         s.sync()?;
+        if let Some(t) = tp {
+            t.comm.check()?;
+        }
         d.n_drafts.set(d.n_drafts.get() + ni);
         Ok(out.chunks(DRAFTS).map(|c| c.to_vec()).collect())
     }

@@ -19,12 +19,12 @@ fn main() -> Result<()> {
     };
     Shape { slots: 1, ctx, pages: None }.send(c.as_mut())?;
     let mut m = Model::load_tp(&dir, 1, ctx, None, Some(Tp::new(c)?))?;
+    m.tp.as_mut().unwrap().comm.barrier()?;
     if let Some(dd) = arg("--dflash") {
         // the drafter on rank 0 (as fe-server), its prompt context pass included
         let (taps, en) = fe_muse::dflash::env_conv();
         m.load_dflash(std::path::Path::new(&dd), taps, en)?;
     }
-    m.tp.as_mut().unwrap().comm.barrier()?;
     let mut seed = 0x1234_5678_9abc_def1u64;
     for n in lens {
         let toks: Vec<u32> = (0..n).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % 150000) as u32 + 1000 }).collect();

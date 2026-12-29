@@ -4,6 +4,31 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.3] - 2026-12-28
+
+### Changed
+
+- **Muse-Glimmer-1.5-30B generates faster on every setup, with the same output.** Short tasks, greedy, DFlash2 drafting,
+  default settings; total tok/s for 1 request and for 4 at once, the median of 3 runs, against the same tests of
+  0.14.1 (0.14.2 changed no engine code):
+  - **One RTX PRO 4000 Blackwell** (+6% to +18%): code 85 -> 91, 4 at once 168 -> 193; prose 46.0 -> 48.6, 4 at once 112 -> 132.
+  - **Two RTX PRO 4000 Blackwell, tensor parallel** (+24% to +52%): code 114 -> 141, 4 at once 197 -> 296; prose 64 -> 80, 4 at once 133 -> 203.
+  - **One DGX Spark** (+4% to +12%): code 40.6 -> 42.1, 4 at once 85 -> 95; prose 20.7 -> 21.6, 4 at once 58.6 -> 66.
+  - **Two DGX Sparks, tensor parallel** (+15% to +36%): code 47.0 -> 54.0, 4 at once 103 -> 140; prose 29.4 -> 35.5, 4 at once 76 -> 103.
+- What changed, each with a switch that turns it off:
+  - the DFlash2 drafter's bf16 projections run on tensor cores (`MUSE_DF_GEMVB=0`), on every setup;
+  - tensor parallel: a rank computes a layer's query, key, value and gate rows in one launch instead of four, bit for bit
+    the same (`MUSE_QKVG1=0`);
+  - tensor parallel: the DFlash2 drafter is split over both cards or both DGX Sparks instead of running on the first one
+    (`MUSE_DF_TP=0`).
+- **Two DGX Sparks: both nodes now need the drafter's folder at the same path.** The launcher stops with a message when
+  the second node does not have it; copy the folder there, or set `MUSE_DF_TP=0`.
+- docs/muse.md describes `MUSE_DRAFTS` and `Q4_DRAFT_ADAPT`, the settings for how many drafts a step checks.
+- Known issue in the gate suite's `tools` check, not in the engine: on one card and on one DGX Spark, one of its two
+  follow-up conversations fails. Its made-up tool returns a file's text for a directory listing, and the model keeps checking instead of
+  answering. 0.14.2 and 0.14.3 give the same replies there word for word (32 of 32 conversations on one card).
+- Version 0.14.3. Prompt reading and the other models' engines are unchanged.
+
 ## [0.14.2] - 2026-12-22
 
 ### Fixed
@@ -1215,6 +1240,7 @@ Qwen3.8-27B behind an OpenAI-compatible API.
 - One-line install (`scripts/install.sh`), an agent-led install guide ([AGENTS.md](AGENTS.md)) and a prebuilt
   `ferrite-0.1.0-dgx-spark-aarch64.tar.gz` (aarch64, CUDA 13, kernels for `sm_121a`).
 
+[0.14.3]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.3
 [0.14.2]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.2
 [0.14.1]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.1
 [0.14.0]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.0

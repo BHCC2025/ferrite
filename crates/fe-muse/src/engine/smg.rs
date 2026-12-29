@@ -12,6 +12,7 @@ pub struct Smg {
     g44m: Function,
     g41x: Function,
     g44ms: Function,
+    redq: Function,
     /// one-pass MLP buffers (64 rows): quantized activations, their scales, partials
     dac: DeviceBuffer<u8>,
     dasf: DeviceBuffer<u8>,
@@ -40,7 +41,7 @@ impl Smg {
             return Ok(None);
         }
         Ok(Some(Smg { xbf: mm.function("muse_x_bf16")?, g4m: mm.function("muse_gemv4m")?, g4ms: { let f = mm.function("muse_gemv4ms")?; f.set_max_dynamic_smem(64 * 528)?; f },
-            g44m: mm.function("muse_gemv44m")?, g41x: { let f = mm.function("muse_gemv41x")?; f.set_max_dynamic_smem(G41X_XS as u32)?; f }, g44ms: { let f = mm.function("muse_gemv44ms")?; f.set_max_dynamic_smem(2 * 64 * 144)?; f }, dac: DeviceBuffer::zeroed(DEC_MAX * FF / 2)?, dasf: DeviceBuffer::zeroed(DEC_MAX * FF / 16)?,
+            g44m: mm.function("muse_gemv44m")?, redq: mm.function("muse_gemv416_redq")?, g41x: { let f = mm.function("muse_gemv41x")?; f.set_max_dynamic_smem(G41X_XS as u32)?; f }, g44ms: { let f = mm.function("muse_gemv44ms")?; f.set_max_dynamic_smem(2 * 64 * 144)?; f }, dac: DeviceBuffer::zeroed(DEC_MAX * FF / 2)?, dasf: DeviceBuffer::zeroed(DEC_MAX * FF / 16)?,
             dpart: DeviceBuffer::zeroed((DEC_MAX * 2 * FF * KSG).max(DEC_MAX * D * KSD))?,
             xb: DeviceBuffer::zeroed(DEC_MAX * XB_K / 2)?, part: DeviceBuffer::zeroed(GPART / GEMV_ROWS * DEC_MAX)?, min_rows, on: std::cell::Cell::new(true) }))
     }
@@ -92,6 +93,62 @@ impl Model {
             }
         }
         let _ = b;
+        Ok(true)
+    }
+}
+
+/// gemv_dec_raw's K split of an n x k linear at `rows` rows
+fn ks_of(n: usize, k: usize, rows: usize) -> usize {
+    let ctas = n.div_ceil(128);
+    let mut ks = gemv_ctas().div_ceil(ctas).clamp(1, 8);
+    while ks > 1 && k / 64 / ks < 8 {
+        ks -= 1;
+    }
+    while ks > 1 && ks * rows.min(GEMV_ROWS) * n > GPART {
+        ks -= 1;
+    }
+    ks
+}
+
+impl Model {
+    /// A tensor-parallel rank's [q | k | v | gate] rows (nq + nk + nk + nq, D wide) of hf in one GEMV, written to
+    /// the one-card qkvg places (muse_gemv416_redq): the kernels, K split and sums of the four separate calls, so the
+    /// same bits. false: not taken, nothing enqueued (another split, 7 - 11 rows, MUSE_SMG off, MUSE_QKVG1=0).
+    pub(super) unsafe fn gemv_qkvg1(&self, w: &Nv4, r0: usize, rows: usize, nq: usize, nk: usize) -> Result<bool> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let Some(g) = &self.smg else { return Ok(false) };
+        if !*ON.get_or_init(|| std::env::var("MUSE_QKVG1").map_or(true, |v| v != "0")) || !g.on.get() || g.min_rows > 0
+            || rows > DEC_MAX || std::env::var_os("MUSE_GEMV_CHECK").is_some() {
+            return Ok(false);
+        }
+        let (n, k) = (w.n, w.k);
+        let ks = ks_of(n, k, rows);
+        if ks < 2 || n != 2 * (nq + nk) || ks != ks_of(nq, k, rows) || ks != ks_of(nk, k, rows) {
+            return Ok(false);
+        }
+        let (b, s) = (&self.b, &self.s);
+        let (y, x) = (b.qkvg.at(r0 * LDQKVG), b.hf.at(r0 * D));
+        let kst = k / 64;
+        let nrt = kst.div_ceil(4);
+        let steps = (0..ks).map(|z| (4 * ((z + 1) * nrt / ks)).min(kst) - 4 * (z * nrt / ks)).max().unwrap_or(0);
+        let xs = rows * steps * 128;
+        let grid = (n.div_ceil(128) as u32, ks as u32);
+        unsafe {
+            if rows <= 8 && xs <= G41X_XS {
+                s.launch(&g.g41x, grid, 256, xs as u32, (y, LDQKVG as u32, g.part.ptr(), x, D as u32, rows as u32, k as u32,
+                    w.codes.ptr(), w.sf.ptr(), w.ws.ptr(), n as u32, 1.0f32, ks as u32))?;
+            } else if rows >= 12 {
+                if !(r0 == 0 && self.hf_xb.get() == g.xb.ptr()) {
+                    s.launch(&g.xbf, ((rows * k / 2) as u32).div_ceil(256), 256, 0, (g.xb.ptr(), x, D as u32, rows as u32, k as u32))?;
+                }
+                s.launch(&g.g4ms, grid, 256, (rows.div_ceil(8) * 8 * 528) as u32, (y, LDQKVG as u32, g.part.ptr(), g.xb.ptr(),
+                    rows as u32, k as u32, w.codes.ptr(), w.sf.ptr(), w.ws.ptr(), n as u32, 1.0f32, ks as u32))?;
+            } else {
+                return Ok(false);
+            }
+            s.launch(&g.redq, ((rows * n) as u32).div_ceil(256), 256, 0, (y, LDQKVG as u32, g.part.ptr(), ks as u32, rows as u32,
+                n as u32, w.ws.ptr(), 1.0f32, nq as u32, nk as u32))?;
+        }
         Ok(true)
     }
 }

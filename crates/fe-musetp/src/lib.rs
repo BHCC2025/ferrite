@@ -62,6 +62,9 @@ impl Comm for FabricComm {
     fn barrier(&mut self) -> Result<()> {
         self.fab.barrier()
     }
+    fn splits_drafter(&self) -> bool {
+        true
+    }
     fn check(&self) -> Result<()> {
         self.fab.check()
     }

@@ -13,8 +13,10 @@
 //! - lm_head: vocabulary rows VOCAB / w; the logits are gathered on every rank (soft cap and argmax as on one card).
 //! - two reductions a layer: after o_proj (f32 partials) and after down_proj (bf16 partials, summed in f32), the same
 //!   bits on every rank; embedding, norms and the residual stream are replicated.
-//! - rank 0 keeps the whole lm_head as well (its target rows are the first VOCAB / w) for the DFlash2 drafter, which runs
-//!   on rank 0 only, as does the vision encoder (rank 0 sends the picture rows with the forward call).
+//! - rank 0 keeps the whole lm_head as well (its target rows are the first VOCAB / w) for a DFlash2 drafter on rank 0
+//!   alone. Where the transport says so ([`Comm::splits_drafter`]) every rank runs the drafter (its context comes from the
+//!   replicated residuals), each with its half of the MLP features and of the lm_head rows (MUSE_DF_TP=0: rank 0 alone).
+//! - the vision encoder runs on rank 0 only (rank 0 sends the picture rows with the forward call).
 //!
 //! Serving: rank 0 runs the scheduler; each state-changing model call goes to the other ranks first ([`Call`], the
 //! `tp_*` methods) and they replay it in order ([`Model::follow`]), so every rank holds the same sequence state and
@@ -75,6 +77,10 @@ pub trait Comm: Send {
     /// The device collectives can be captured in a CUDA graph (launches and copies only: no host wait, no host
     /// state a replay would skip), so a decode pass of every rank is one graph (Model::forward). Default: no.
     fn capturable(&self) -> bool {
+        false
+    }
+    /// The DFlash2 drafter runs on both ranks, split (dflash.rs). Default: on rank 0 only.
+    fn splits_drafter(&self) -> bool {
         false
     }
     /// Number the next collective c + 1 (every rank sets the same: Model::forward numbers a pass's collectives from 0,
@@ -215,6 +221,10 @@ impl Tp {
         }
         let w = &l.qkvg;
         let (nq, nk) = (self.nq * HD, self.nkv * HD);
+        let check = !prompt && std::env::var_os("MUSE_QKVG_CHECK").is_some();
+        if !prompt && !check && unsafe { m.gemv_qkvg1(w, r0, n, nq, nk)? } {
+            return Ok(());
+        }
         // (first weight row, rows, column in the qkvg row)
         let parts = [(0, nq, 0), (nq, nk, 4096), (nq + nk, nk, 4096 + 256), (nq + 2 * nk, nq, 4096 + 512)];
         for (w0, rn, c0) in parts {
@@ -226,6 +236,34 @@ impl Tp {
                 } else {
                     m.gemv_dec_raw(y, LDQKVG, x, D, n, codes, sf, ws, rn, D)?;
                 }
+            }
+        }
+        if check {
+            // debug: the one-launch qkvg against the four calls, bit for bit (the four calls' values wiped in between)
+            let (p, len) = (m.b.qkvg.at(r0 * LDQKVG), n * LDQKVG);
+            let (mut want, mut got) = (vec![0f32; len], vec![0f32; len]);
+            unsafe { m.s.memcpy_dtoh(&mut want, p)? };
+            m.s.sync()?;
+            let wipe: Vec<f32> = (0..len).map(|i| {
+                let c = i % LDQKVG;
+                let mine = c < nq || (4096..4096 + nk).contains(&c) || (4352..4352 + nk).contains(&c) || (4608..4608 + nq).contains(&c);
+                if mine { f32::NAN } else { want[i] }
+            }).collect();
+            unsafe { m.s.memcpy_htod(p, &wipe)? };
+            if unsafe { m.gemv_qkvg1(w, r0, n, nq, nk)? } {
+                unsafe { m.s.memcpy_dtoh(&mut got, p)? };
+                m.s.sync()?;
+                let diff = want.iter().zip(&got).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                static SEEN: std::sync::Mutex<std::collections::BTreeMap<usize, (usize, usize)>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+                let mut g = SEEN.lock().unwrap();
+                let e = g.entry(n).or_default();
+                e.0 += 1;
+                e.1 += diff;
+                if diff > 0 || e.0 % 208 == 0 {
+                    eprintln!("qkvg check rank {} rows {n}: {} calls, {} differing words", self.rank, e.0, e.1);
+                }
+            } else {
+                unsafe { m.s.memcpy_htod(p, &want)? };
             }
         }
         Ok(())
@@ -320,6 +358,16 @@ impl Tp {
         self.comm.sum_bf16_f32(s, m.b.yb.at(r0 * D), m.b.y.at(r0 * D), n * D, self.red.ptr())
     }
 
+    /// y (f32 [n]) = the sum of every rank's y, in place (the split drafter)
+    pub(crate) fn sum_any(&self, s: &Stream, y: DevPtr, n: usize) -> Result<()> {
+        self.comm.sum_f32(s, y, y, n, self.red.ptr())
+    }
+
+    /// this rank's logits scratch [LOGIT_MAX][vh]
+    pub(crate) fn lg_ptr(&self) -> DevPtr {
+        self.lg.ptr()
+    }
+
     /// logits (f32 [rows][VOCAB], the shared logits buffer) of the normed rows hf: this rank's vocabulary rows, then
     /// gathered from every rank
     pub(super) unsafe fn logits(&self, m: &Model, rows: usize, prompt: bool) -> Result<()> {
@@ -373,7 +421,7 @@ fn shares(rank: usize, world: usize) -> Result<(Vec<LayerShare>, Vec<usize>)> {
 }
 
 /// An NVFP4 W4A16 weight of row ranges of several tensors (concatenated in order), all columns.
-fn nv4_rows(ck: &Checkpoint, parts: &[(&str, (usize, usize))]) -> Result<Nv4> {
+pub(crate) fn nv4_rows(ck: &Checkpoint, parts: &[(&str, (usize, usize))]) -> Result<Nv4> {
     let (mut codes, mut sf, mut ws) = (Vec::new(), Vec::new(), Vec::new());
     let mut k0 = 0;
     for &(p, (r0, r1)) in parts {
@@ -395,7 +443,7 @@ fn nv4_rows(ck: &Checkpoint, parts: &[(&str, (usize, usize))]) -> Result<Nv4> {
 }
 
 /// An NVFP4 W4A16 weight of input columns k0..k1 of one tensor (row-parallel linear).
-fn nv4_cols(ck: &Checkpoint, p: &str, (k0, k1): (usize, usize)) -> Result<Nv4> {
+pub(crate) fn nv4_cols(ck: &Checkpoint, p: &str, (k0, k1): (usize, usize)) -> Result<Nv4> {
     let t = ck.get(&format!("{p}.weight"))?;
     ensure!(t.dtype == "U8" && t.shape.len() == 2, "{p}: {} {:?}", t.dtype, t.shape);
     let (n, k) = (t.shape[0], t.shape[1] * 2);
@@ -436,6 +484,10 @@ pub enum Call {
     Park { slot: usize, snap: u64, id: u64 },
     Unpark { slot: usize, id: u64 },
     Drop { ids: Vec<u64> },
+    /// load the split drafter (Model::load_dflash's arguments)
+    Drafter { dir: String, taps: Vec<usize>, norm: bool },
+    /// Model::dflash_draft
+    Draft { items: Vec<(usize, u32)> },
 }
 
 struct W(Vec<u8>);
@@ -557,6 +609,21 @@ impl Call {
                 w.u(ids.len());
                 ids.iter().for_each(|&i| w.u(i as usize));
             }
+            Call::Drafter { dir, taps, norm } => {
+                w.0.push(11);
+                w.u(dir.len());
+                w.0.extend_from_slice(dir.as_bytes());
+                w.us(taps);
+                w.u(*norm as usize);
+            }
+            Call::Draft { items } => {
+                w.0.push(12);
+                w.u(items.len());
+                for &(s, a) in items {
+                    w.u(s);
+                    w.u(a as usize);
+                }
+            }
         }
         w.0
     }
@@ -592,6 +659,15 @@ impl Call {
             10 => {
                 let n = r.u()?;
                 Call::Drop { ids: (0..n).map(|_| r.u().map(|v| v as u64)).collect::<Result<_>>()? }
+            }
+            11 => {
+                let n = r.u()?;
+                let dir = String::from_utf8(r.take(n)?.to_vec())?;
+                Call::Drafter { dir, taps: r.us()?, norm: r.u()? != 0 }
+            }
+            12 => {
+                let n = r.u()?;
+                Call::Draft { items: (0..n).map(|_| Ok((r.u()?, r.u()? as u32))).collect::<Result<_>>()? }
             }
             t => bail!("tp call: unknown tag {t}"),
         };
@@ -635,7 +711,7 @@ impl Model {
     }
 
     /// rank 0: send `c` to the followers (after the drops of objects released since the last call)
-    fn lead(&mut self, c: impl FnOnce() -> Result<Call>) -> Result<()> {
+    pub(crate) fn lead(&mut self, c: impl FnOnce() -> Result<Call>) -> Result<()> {
         let Some(t) = self.tp.as_mut().filter(|t| t.rank == 0) else { return Ok(()) };
         let ids: Vec<u64> = std::mem::take(&mut *t.drops.lock().unwrap());
         if !ids.is_empty() {
@@ -784,6 +860,13 @@ impl Model {
                     let pk = parks.get(&id).with_context(|| format!("follow: no park {id}"))?;
                     self.unpark(slot, pk)?;
                 }
+                Call::Drafter { dir, taps, norm } => {
+                    let taps = taps.try_into().map_err(|t| anyhow::anyhow!("follow: drafter taps {t:?}"))?;
+                    self.load_dflash(Path::new(&dir), taps, norm)?;
+                }
+                Call::Draft { items } => {
+                    self.dflash_draft(&items)?;
+                }
                 Call::Drop { ids } => {
                     for i in ids {
                         snaps.remove(&i);
@@ -828,6 +911,8 @@ mod tests {
             Call::Park { slot: 1, snap: 9, id: 10 },
             Call::Unpark { slot: 2, id: 10 },
             Call::Drop { ids: vec![9, 10] },
+            Call::Drafter { dir: "/m/x-assistant".into(), taps: vec![0, 12, 24, 36, 48], norm: false },
+            Call::Draft { items: vec![(0, 7), (3, 201818)] },
         ];
         for c in cs {
             assert_eq!(Call::decode(&c.encode()).unwrap(), c);

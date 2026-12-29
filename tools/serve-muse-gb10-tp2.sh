@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Serve Muse-Glimmer-1.5-30B (meta-models/Muse-Glimmer-1.5-30B-NVFP4) with Ferrite on TWO DGX Sparks, tensor parallel
 # over the RoCE link (crates/fe-muse engine/tp.rs, crates/fe-musetp): rank 0 and the OpenAI-compatible server on this
-# node (it also holds the DFlash2 drafter and the vision encoder), rank 1 (muse-follow) on FERRITE_PEER replaying rank
+# node (it also holds the vision encoder), rank 1 (muse-follow) on FERRITE_PEER replaying rank
 # 0's model calls. Each rank holds half of every layer (one kv head and its 16 q heads, half of the MLP features, half of
 # the vocabulary); two reductions a layer.
 #
@@ -14,7 +14,8 @@
 #
 # Environment (defaults in brackets):
 #   MUSE_DIR          the checkpoint folder on both nodes [$FERRITE_MODELS/meta-models-Muse-Glimmer-1.5-30B-NVFP4]; the
-#                     drafter (rank 0 only) is MUSE_DFLASH_DIR [<checkpoint>-assistant beside it], MUSE_DFLASH=0: none
+#                     drafter (split over both nodes; MUSE_DF_TP=0: rank 0 only) is MUSE_DFLASH_DIR
+#                     [<checkpoint>-assistant beside it, on both nodes], MUSE_DFLASH=0: none
 #   FERRITE_HOST [0.0.0.0], FERRITE_PORT [8000], FERRITE_MODEL_ID [muse-glimmer-1.5-30b], FERRITE_CTX [262144]
 #   MUSE_LANES [4], MUSE_KV_POSITIONS [the context], MUSE_VISION [1]; global K / V is bf16 (TP needs it)
 #   FERRITE_MIN_FREE_GB [40] MemAvailable each node must have; FERRITE_PEER, FERRITE_TP_HOST, ...: tools/site.sh
@@ -35,7 +36,7 @@ fl_int MUSE_LANES "$LANES" 1 8
 [ "${MUSE_GLOBAL_KV:-bf16}" = bf16 ] || fl_die "MUSE_GLOBAL_KV must be bf16 under tensor parallel (not '${MUSE_GLOBAL_KV}')"
 export MUSE_GLOBAL_KV=bf16 MUSE_LANES=$LANES
 ENVS="MUSE_GLOBAL_KV=bf16"
-for v in MUSE_SMG MUSE_GEMV_CTAS MUSE_TP_ROCE_ROWS FE_FOLLOW_SPIN_MS FE_FOLLOW_PIN FE_ROCE FE_ROCE_ALLREDUCE FE_ROCE_CHUNK_MIN FE_ROCE_CHUNK_BYTES; do
+for v in MUSE_SMG MUSE_DF_GEMVB MUSE_QKVG1 MUSE_GEMV_CTAS MUSE_TP_ROCE_ROWS FE_FOLLOW_SPIN_MS FE_FOLLOW_PIN FE_ROCE FE_ROCE_ALLREDUCE FE_ROCE_CHUNK_MIN FE_ROCE_CHUNK_BYTES; do
   [ -z "${!v:-}" ] || ENVS="$ENVS $v=${!v}"
 done
 DRY=0
@@ -62,6 +63,10 @@ if [ $DRY = 0 ]; then
   done
   [ -n "$(ssh -n "$FERRITE_PEER" "ls $FOLLOWER $PWD/tools/tp2-exec.sh $M/model.safetensors.index.json 2>/dev/null | wc -l | grep -x 3")" ] ||
     fl_die "$FERRITE_PEER needs $FOLLOWER, $PWD/tools/ and the checkpoint at $M"
+  DD=${MUSE_DFLASH_DIR:-$M-assistant}
+  if [ "${MUSE_DFLASH:-1}" != 0 ] && [ "${MUSE_DF_TP:-1}" != 0 ] && [ -f "$DD/config.json" ]; then
+    ssh -n "$FERRITE_PEER" "test -f $DD/config.json" || fl_die "$FERRITE_PEER needs the drafter at $DD too (or MUSE_DF_TP=0: rank 0 only)"
+  fi
   fl_say "rank 0 here, rank 1 on $FERRITE_PEER; $LANES lanes x $CTXV positions, global K/V bf16; checkpoint $M"
   fl_banner "${FERRITE_MODEL_ID:-muse-glimmer-1.5-30b}" "two nodes, loading takes about a minute"
 fi

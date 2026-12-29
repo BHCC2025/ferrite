@@ -278,6 +278,115 @@ pub unsafe extern "ptx-kernel" fn muse_df_gemv_bf16(y: *mut f32, ldy: u32, x: *c
     });
 }
 
+/// muse_df_gemv_bf16 on bf16 tensor cores, K split over the grid: part[z][r][c] = sum over split z's k of bf16(x[r][k])
+/// w[c][k] (w bf16 [n][k]); muse_gemv416_red adds the partials. The split's x is staged once a CTA as bf16 pairs
+/// (row stride span + 4 words: conflict-free B loads), the weights a warp by cp.async in double-buffered k64 steps.
+/// m <= 32 rows; n % 16 == 0, k % 64 == 0. grid (ceil(n / 128), ksplit), block 256, dynamic smem
+/// m * (32 * steps + 4) * 4 bytes, steps = the longest split in k64 steps.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_df_gemvb(part: *mut f32, x: *const f32, ldx: u32, m: u32, k: u32, w: *const u16,
+    n: u32, ksplit: u32) {
+    let t = bid_x() * 8 + warp_id();
+    let l = lane();
+    let g = l >> 2;
+    let t4 = l & 3;
+    let z = bid_y();
+    let kst = k >> 6;
+    let s0 = z * kst / ksplit;
+    let s1 = (z + 1) * kst / ksplit;
+    let span = (s1 - s0) * 32;
+    let xst = span + 4;
+    let xs = smem::dyn_base::<u8>().addr();
+    let mut i = tid_x();
+    while i < m * span {
+        let row = i / span;
+        let c = i - row * span;
+        let p = x.add(row as usize * ldx as usize + (s0 * 64 + 2 * c) as usize);
+        let v = bf16::pack2(*p, *p.add(1));
+        unsafe { core::arch::asm!("st.shared.u32 [{a}], {v};", a = in(reg32) xs + (row * xst + c) * 4, v = in(reg32) v, options(nostack)) };
+        i += 256;
+    }
+    sync_threads();
+    if t * 16 >= n {
+        return;
+    }
+    let sm = static_shared!(mdgb_sm, u8, 8 * 4096).addr() + warp_id() * 4096;
+    let kb = 2 * k as usize;
+    let wrow = (w as *const u8).add((t * 16) as usize * kb);
+    let issue = |st: u32, buf: u32| {
+        unroll!(i in 4 => {
+            let c = l + 32 * i as u32;
+            let row = c >> 3;
+            let cc = c & 7;
+            unsafe {
+                cp_async_16(sm + buf * 2048 + row * 128 + ((cc ^ (row & 7)) << 4),
+                    wrow.add(row as usize * kb + (st * 128 + cc * 16) as usize));
+            }
+        });
+        cp_async_commit();
+    };
+    // ldmatrix x4: lanes 0-7 rows 0-7 and 8-15 rows 8-15 of the k16 block's first 8 columns, 16-31 the same of the last 8
+    let lrow = l & 15;
+    let lhalf = l >> 4;
+    let nt = m.div_ceil(8);
+    let mut bo = [0u32; 4];
+    let mut bv = [false; 4];
+    unroll!(c in 4 => {
+        let row = 8 * c as u32 + g;
+        bv[c] = row < m;
+        bo[c] = xs + (if row < m { row } else { 0 } * xst + t4) * 4;
+    });
+    let mut d = [[0.0f32; 4]; 4];
+    if s0 < s1 {
+        issue(s0, 0);
+    }
+    let mut st = s0;
+    while st < s1 {
+        let buf = (st - s0) & 1;
+        if st + 1 < s1 {
+            issue(st + 1, buf ^ 1);
+            cp_async_wait::<1>();
+        } else {
+            cp_async_wait::<0>();
+        }
+        sync_warp();
+        unroll!(u in 4 => {
+            let a = ldmatrix_x4(sm + buf * 2048 + lrow * 128 + (((2 * u as u32 + lhalf) ^ (lrow & 7)) << 4));
+            let o = ((st - s0) * 32 + 8 * u as u32) * 4;
+            unroll!(c in 4 => {
+                if (c as u32) < nt {
+                    let b = if bv[c] {
+                        let (b0, b1): (u32, u32);
+                        unsafe {
+                            core::arch::asm!("ld.shared.u32 {v}, [{a}];", v = out(reg32) b0, a = in(reg32) bo[c] + o, options(readonly, nostack));
+                            core::arch::asm!("ld.shared.u32 {v}, [{a}];", v = out(reg32) b1, a = in(reg32) bo[c] + o + 16, options(readonly, nostack));
+                        }
+                        [b0, b1]
+                    } else {
+                        [0, 0]
+                    };
+                    mma_bf16_16816(&mut d[c], a, b);
+                }
+            });
+        });
+        sync_warp();
+        st += 1;
+    }
+    let ra = (t * 16 + g) as usize;
+    let pz = part.add((z * m) as usize * n as usize);
+    unroll!(c in 4 => {
+        let tb = 8 * c as u32 + 2 * t4;
+        if tb < m {
+            *pz.add(tb as usize * n as usize + ra) = d[c][0];
+            *pz.add(tb as usize * n as usize + ra + 8) = d[c][2];
+        }
+        if tb + 1 < m {
+            *pz.add((tb + 1) as usize * n as usize + ra) = d[c][1];
+            *pz.add((tb + 1) as usize * n as usize + ra + 8) = d[c][3];
+        }
+    });
+}
+
 /// dst[r][c] = f32(src[r][c]) (bf16 rows), c < cols. grid (rows, ceil(cols / 256)), block 256.
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn muse_df_cap(dst: *mut f32, ldd: u32, src: *const u16, lds: u32, cols: u32) {
@@ -358,6 +467,49 @@ pub unsafe extern "ptx-kernel" fn muse_df_top16(vals: *mut f32, idx: *mut u32, l
             sync_warp();
             round += 1;
         }
+    }
+}
+
+/// A rank's top-16 of its vocabulary rows (vals / idx [m][16], idx + base) as pk [m][64] f32 for one summed exchange:
+/// values at [0..32), indices (exact in f32 below 2^24) at [32..64), 16 a rank; the other rank's places 0.
+/// grid ceil(m / 4), block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_df_toppk(pk: *mut f32, vals: *const f32, idx: *const u32, m: u32, base: u32, rank: u32) {
+    let i = bid_x() * 256 + tid_x();
+    if i >= m * 64 {
+        return;
+    }
+    let (r, c) = (i / 64, i % 64);
+    let (h, k) = (c & 31, (c & 15) + r * TOPK);
+    let v = if h / 16 != rank {
+        0.0
+    } else if c < 32 {
+        *vals.add(k as usize)
+    } else {
+        (*idx.add(k as usize)).wrapping_add(base) as f32
+    };
+    *pk.add(i as usize) = v;
+}
+
+/// The top-16 of both ranks' sorted lists in pk (muse_df_toppk, summed): muse_df_top16's order (largest first, the
+/// lower index, so rank 0's, on ties). grid ceil(m / 256), block 256.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_df_topmg(vals: *mut f32, idx: *mut u32, pk: *const f32, m: u32, vocab: u32) {
+    let r = bid_x() * 256 + tid_x();
+    if r >= m {
+        return;
+    }
+    let p = pk.add(r as usize * 64);
+    let (mut a, mut b) = (0u32, 16u32);
+    let mut k = 0;
+    while k < TOPK {
+        let (va, vb) = (*p.add(a as usize), *p.add(b as usize));
+        let s = if va >= vb { a } else { b };
+        if va >= vb { a += 1 } else { b += 1 }
+        let ix = *p.add(32 + s as usize) as u32;
+        *vals.add((r * TOPK + k) as usize) = if va >= vb { va } else { vb };
+        *idx.add((r * TOPK + k) as usize) = if ix < vocab { ix } else { vocab - 1 };
+        k += 1;
     }
 }
 

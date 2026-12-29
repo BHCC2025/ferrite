@@ -1468,3 +1468,32 @@ pub unsafe extern "ptx-kernel" fn muse_gemv416_red(y: *mut f32, ldy: u32, part: 
     }
     *y.add((tok * ldy + c) as usize) = s * *ws.add(c as usize) * scale;
 }
+
+/// muse_gemv416_red of a tensor-parallel rank's stacked [q nq | k nk | v nk | gate nq] rows (n = 2 nq + 2 nk) into the
+/// one-card qkvg row at kv head 0's places: q at 0, k at 4096, v at 4096 + 256, gate at 4096 + 512. Same sums.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_gemv416_redq(y: *mut f32, ldy: u32, part: *const f32, ksplit: u32, m: u32, n: u32,
+    ws: *const f32, scale: f32, nq: u32, nk: u32) {
+    let i = bid_x() * 256 + tid_x();
+    if i >= m * n {
+        return;
+    }
+    let tok = i / n;
+    let c = i - tok * n;
+    let mut s = 0.0f32;
+    let mut zz = 0;
+    while zz < ksplit {
+        s += *part.add(((zz * m + tok) * n + c) as usize);
+        zz += 1;
+    }
+    let o = if c < nq {
+        c
+    } else if c < nq + nk {
+        c - nq + 4096
+    } else if c < nq + 2 * nk {
+        c - (nq + nk) + 4096 + 256
+    } else {
+        c - (nq + 2 * nk) + 4096 + 512
+    };
+    *y.add((tok * ldy + o) as usize) = s * *ws.add(c as usize) * scale;
+}

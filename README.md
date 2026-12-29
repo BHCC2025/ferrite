@@ -49,10 +49,10 @@ and each guide has the full tables, the long-context figures and how they were m
 | **Qwen4-35B-A3B** | One NVIDIA DGX Spark | 121; 197 in total with 4 requests | 4 | [docs/qwen4.md](docs/qwen4.md) |
 | Qwen4-35B-A3B | Three RTX PRO 4000 Blackwell (24 GB) | 280 | 4 | [docs/qwen4.md](docs/qwen4.md) |
 | Qwen4-35B-A3B | One RTX 5060 Ti (16 GB) and the CPU, x86_64 with AVX2 and 34 GB or more of host memory | 149 | 1, or 2 / 4 at 64K / 32K | [docs/qwen4.md](docs/qwen4.md) |
-| **Muse-Glimmer-1.5-30B** (text, pictures, short video) | One RTX PRO 4000 Blackwell (24 GB) | 85; 169 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
-| Muse-Glimmer-1.5-30B | Two RTX PRO 4000 Blackwell (24 GB), tensor parallel | 113; 197 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
-| Muse-Glimmer-1.5-30B | One NVIDIA DGX Spark | 39.5; 83.9 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
-| Muse-Glimmer-1.5-30B | Two NVIDIA DGX Spark, tensor parallel | 47.1; 103.3 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
+| **Muse-Glimmer-1.5-30B** (text, pictures, short video) | One RTX PRO 4000 Blackwell (24 GB) | 91; 193 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
+| Muse-Glimmer-1.5-30B | Two RTX PRO 4000 Blackwell (24 GB), tensor parallel | 141; 296 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
+| Muse-Glimmer-1.5-30B | One NVIDIA DGX Spark | 42.1; 95 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
+| Muse-Glimmer-1.5-30B | Two NVIDIA DGX Spark, tensor parallel | 54.0; 140 in total with 4 requests | 4 | [docs/muse.md](docs/muse.md) |
 
 - **The Intel Arc Pro B70 row is no longer maintained.** The test card is gone, so that engine is not built or tested
   on later versions; the last one run on the card is 0.7.1. Its code, guide and model stay available
@@ -216,7 +216,7 @@ again (finished steps are skipped):
 curl -fsSL https://raw.githubusercontent.com/BHCC2025/ferrite/main/scripts/install.sh | bash
 ```
 
-It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.14.2` pins one; a few minutes
+It builds the latest release from source into `~/ferrite` (`FERRITE_HOME`; `--version 0.14.3` pins one; a few minutes
 the first time: rustup, the pinned toolchains, `cargo build`) and puts the models into
 `/var/tmp/models` (`FERRITE_MODELS`). It starts the server in the background (log `~/ferrite/logs/server-8000.log`;
 stop it with `~/ferrite/scripts/ferritectl.sh stop`) and sends it a test request. `--no-serve` stops after the
