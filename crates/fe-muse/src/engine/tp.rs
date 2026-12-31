@@ -486,8 +486,8 @@ pub enum Call {
     Drop { ids: Vec<u64> },
     /// load the split drafter (Model::load_dflash's arguments)
     Drafter { dir: String, taps: Vec<usize>, norm: bool },
-    /// Model::dflash_draft
-    Draft { items: Vec<(usize, u32)> },
+    /// Model::dflash_draft_ks (per item drafts 1..=15)
+    Draft { items: Vec<(usize, u32)>, ks: Vec<usize> },
 }
 
 struct W(Vec<u8>);
@@ -616,12 +616,15 @@ impl Call {
                 w.us(taps);
                 w.u(*norm as usize);
             }
-            Call::Draft { items } => {
+            Call::Draft { items, ks } => {
                 w.0.push(12);
                 w.u(items.len());
                 for &(s, a) in items {
                     w.u(s);
                     w.u(a as usize);
+                }
+                for &k in ks {
+                    w.u(k);
                 }
             }
         }
@@ -667,7 +670,9 @@ impl Call {
             }
             12 => {
                 let n = r.u()?;
-                Call::Draft { items: (0..n).map(|_| Ok((r.u()?, r.u()? as u32))).collect::<Result<_>>()? }
+                let items: Vec<(usize, u32)> = (0..n).map(|_| Ok((r.u()?, r.u()? as u32))).collect::<Result<_>>()?;
+                let ks = (0..n).map(|_| r.u()).collect::<Result<Vec<_>>>()?;
+                Call::Draft { items, ks }
             }
             t => bail!("tp call: unknown tag {t}"),
         };
@@ -864,8 +869,8 @@ impl Model {
                     let taps = taps.try_into().map_err(|t| anyhow::anyhow!("follow: drafter taps {t:?}"))?;
                     self.load_dflash(Path::new(&dir), taps, norm)?;
                 }
-                Call::Draft { items } => {
-                    self.dflash_draft(&items)?;
+                Call::Draft { items, ks } => {
+                    self.dflash_draft_ks(&items, &ks)?;
                 }
                 Call::Drop { ids } => {
                     for i in ids {
@@ -912,7 +917,7 @@ mod tests {
             Call::Unpark { slot: 2, id: 10 },
             Call::Drop { ids: vec![9, 10] },
             Call::Drafter { dir: "/m/x-assistant".into(), taps: vec![0, 12, 24, 36, 48], norm: false },
-            Call::Draft { items: vec![(0, 7), (3, 201818)] },
+            Call::Draft { items: vec![(0, 7), (3, 201818)], ks: vec![5, 15] },
         ];
         for c in cs {
             assert_eq!(Call::decode(&c.encode()).unwrap(), c);

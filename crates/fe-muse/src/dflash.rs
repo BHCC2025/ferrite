@@ -72,6 +72,7 @@ pub(crate) struct DFns {
     conv: Function,
     qkv_store: Function,
     attn: Function,
+    attn2: Function,
     swiglu: Function,
     gemv_bf16: Function,
     gemvb: Function,
@@ -129,6 +130,9 @@ pub struct Dflash {
     pk: DeviceBuffer<f32>,
     anchors: DeviceBuffer<u32>,
     out: DeviceBuffer<u32>,
+    /// selector per-item draft counts and row offsets (active post-layer rows)
+    sks: DeviceBuffer<u32>,
+    soff: DeviceBuffer<u32>,
     pub(crate) f: DFns,
     pub weight_bytes: usize,
     pub kv_bytes: usize,
@@ -202,7 +206,7 @@ impl Model {
         let m = fe_cuda::Module::load(crate::K_MUSE_CUBIN)?;
         let fnn = |n: &str| m.function(n);
         let f = DFns { embed: fnn("muse_df_embed")?, rms: fnn("muse_df_rms")?, conv: fnn("muse_df_conv")?,
-            qkv_store: fnn("muse_df_qkv_store")?, attn: fnn("muse_df_attn")?, swiglu: fnn("muse_df_swiglu")?,
+            qkv_store: fnn("muse_df_qkv_store")?, attn: fnn("muse_df_attn")?, attn2: fnn("muse_df_attn2")?, swiglu: fnn("muse_df_swiglu")?,
             gemv_bf16: fnn("muse_df_gemv_bf16")?,
             gemvb: { let f = fnn("muse_df_gemvb")?; f.set_max_dynamic_smem(GB_SMEM as u32)?; f }, gred: fnn("muse_gemv416_red")?, top16: fnn("muse_df_top16")?, toppk: fnn("muse_df_toppk")?, topmg: fnn("muse_df_topmg")?, select: fnn("muse_df_select")?,
             cap: fnn("muse_df_cap")? };
@@ -278,6 +282,8 @@ impl Model {
             split, ff, pk: DeviceBuffer::zeroed(nd * 64)?,
             anchors: DeviceBuffer::zeroed(self.slots)?,
             out: DeviceBuffer::zeroed(nd)?,
+            sks: DeviceBuffer::zeroed(self.slots)?,
+            soff: DeviceBuffer::zeroed(self.slots)?,
             f, weight_bytes, kv_bytes, n_drafts: std::cell::Cell::new(0), _m: m,
         };
         eprintln!("muse: DFlash2 drafter {}: weights {:.2} GB, K / V {:.3} GB ({CPS} cells x {} lanes), captures after target \
@@ -404,13 +410,37 @@ impl Model {
         Ok(h)
     }
 
-    /// DFlash2 drafts: for each (slot, anchor) - the token picked after the slot's last position - 15 greedy drafts.
+    /// DFlash2 drafts: for each (slot, anchor) - the token picked after the slot's last position - up to 15 greedy drafts.
     pub fn dflash_draft(&mut self, items: &[(usize, u32)]) -> Result<Vec<Vec<u32>>> {
+        if let Ok(v) = std::env::var("MUSE_DF_K") {
+            if let Ok(k) = v.parse::<usize>() {
+                let ks = vec![k; items.len()];
+                return self.dflash_draft_ks(items, &ks);
+            }
+        }
+        let ks = vec![DRAFTS; items.len()];
+        self.dflash_draft_ks(items, &ks)
+    }
+
+    /// DFlash2 drafts with a per-item count `ks` (1..=15): the full 16-row blocks run (non-causal block attention),
+    /// but the final lm_head / selector score only the first `ks` hidden rows of each lane. Bit-exact prefix of
+    /// `dflash_draft` for the same item.
+    pub fn dflash_draft_ks(&mut self, items: &[(usize, u32)], ks: &[usize]) -> Result<Vec<Vec<u32>>> {
         ensure!(self.dfl.is_some(), "no DFlash2 drafter loaded");
         ensure!(!items.is_empty() && items.len() <= self.slots, "dflash: {} items", items.len());
+        ensure!(ks.len() == items.len(), "dflash: {} k of {} items", ks.len(), items.len());
+        ensure!(ks.iter().all(|&k| k >= 1 && k <= DRAFTS), "dflash: k {ks:?} out of 1..={DRAFTS}");
         let ni = items.len();
         let nb = ni * BLK;
-        let nd = ni * DRAFTS;
+        let sks: Vec<u32> = ks.iter().map(|&k| k as u32).collect();
+        let mut hoff = Vec::with_capacity(ni + 1);
+        let mut h0 = 0usize;
+        for &k in ks {
+            hoff.push(h0 as u32);
+            h0 += k;
+        }
+        hoff.push(h0 as u32);
+        let nd = h0;
         let mut ids = vec![MASK; nb];
         let mut pos = vec![0u32; nb];
         let mut cb = vec![0u64; nb];
@@ -425,7 +455,7 @@ impl Model {
         }
         let anchors: Vec<u32> = items.iter().map(|i| i.1).collect();
         if self.dfl.as_ref().unwrap().split {
-            self.lead(|| Ok(Call::Draft { items: items.to_vec() }))?;
+            self.lead(|| Ok(Call::Draft { items: items.to_vec(), ks: ks.to_vec() }))?;
         }
         let cs = self.cs_rows(&pos);
         let d = self.dfl.as_ref().unwrap();
@@ -435,7 +465,19 @@ impl Model {
         let b = self.bufs();
         let mut out = vec![0u32; nd];
         let nbu = nb as u32;
+        let probe = std::env::var_os("MUSE_DF_TIME").is_some() && tp.map_or(true, |t| t.rank == 0);
+        let mut pt = std::time::Instant::now();
+        let mut t_embed = 0f64;
+        let mut t_layers = 0f64;
+        let mut t_final = 0f64;
+        let mut t_head = 0f64;
+        let mut t_select = 0f64;
+        let mut t_tail = 0f64;
+        let ops = probe && std::env::var_os("MUSE_DF_OPS").is_some();
+        let mut op_t = [0f64; 9];
+        let mut ot = std::time::Instant::now();
         unsafe {
+            macro_rules! tick { ($i:expr) => { if ops { s.sync()?; op_t[$i] += ot.elapsed().as_secs_f64() * 1000.0; ot = std::time::Instant::now(); } } }
             s.memcpy_htod(d.ids.ptr(), &ids)?;
             s.memcpy_htod(d.pos.ptr(), &pos)?;
             s.memcpy_htod(d.cbase.ptr(), &cb)?;
@@ -485,32 +527,54 @@ impl Model {
                     D as u32, rows as u32, D as u32, w.ptr(), n as u32))?;
                 Ok(())
             };
-            for ly in &d.layers {
+            if probe { s.sync()?; t_embed = pt.elapsed().as_secs_f64() * 1000.0; pt = std::time::Instant::now(); }
+            for _li in 0..5 {
+                let ly = &d.layers[_li];
+                ot = std::time::Instant::now();
                 s.launch(&d.f.rms, nbu, 256, 0, (d.h.ptr(), d.res.ptr(), DevPtr(0), ly.in_ln.ptr(), 1e-5f32))?;
+                tick!(0);
                 bf(d.proj.ptr(), PROJ, d.h.ptr(), nb, &ly.att_proj, PROJ)?;
                 conv(d.h.ptr(), 0, &ly.att_base, d.x.ptr(), DevPtr(0))?;
+                tick!(1);
                 self.gemv_dec(d.qkvb.ptr(), QKV, d.x.ptr(), D, nb, &ly.qkv)?;
+                tick!(2);
                 s.launch(&d.f.qkv_store, (nbu, (DNQ + DNKV) as u32), 32, 0, (d.qkvb.ptr(), QKV as u32, DNQ as u32,
                     ly.q_norm.ptr(), ly.k_norm.ptr(), 1e-5f32, d.cs.ptr(), ly.kc.ptr(), ly.vc.ptr(), KVD as u32, d.pos.ptr(),
                     d.cbase.ptr(), CPS as u32))?;
-                s.launch(&d.f.attn, (DNQ as u32, nbu), 128, 0, (d.ao.ptr(), d.qkvb.ptr(), QKV as u32, ly.kc.ptr(), ly.vc.ptr(),
-                    WIN as u32, 1.0f32 / (HD as f32).sqrt(), d.pos.ptr(), d.cbase.ptr(), CPS as u32))?;
+                tick!(3);
+                if nbu >= 48 {
+                    s.launch(&d.f.attn2, (DNKV as u32, nbu / 2), 128, 0, (d.ao.ptr(), d.qkvb.ptr(), QKV as u32, ly.kc.ptr(), ly.vc.ptr(),
+                        WIN as u32, 1.0f32 / (HD as f32).sqrt(), d.pos.ptr(), d.cbase.ptr(), CPS as u32))?;
+                } else {
+                    s.launch(&d.f.attn, (DNKV as u32, nbu), 128, 0, (d.ao.ptr(), d.qkvb.ptr(), QKV as u32, ly.kc.ptr(), ly.vc.ptr(),
+                        WIN as u32, 1.0f32 / (HD as f32).sqrt(), d.pos.ptr(), d.cbase.ptr(), CPS as u32))?;
+                }
+                tick!(4);
                 self.gemv_dec(d.y.ptr(), D, d.ao.ptr(), DNQ * HD, nb, &ly.o)?;
                 conv(d.y.ptr(), 1, &ly.att_base, DevPtr(0), d.res.ptr())?;
+                tick!(5);
                 s.launch(&d.f.rms, nbu, 256, 0, (d.h.ptr(), d.res.ptr(), DevPtr(0), ly.post_ln.ptr(), 1e-5f32))?;
+                tick!(0);
                 bf(d.proj.ptr(), PROJ, d.h.ptr(), nb, &ly.mlp_proj, PROJ)?;
                 conv(d.h.ptr(), 0, &ly.mlp_base, d.x.ptr(), DevPtr(0))?;
+                tick!(1);
                 self.gemv_dec(d.gub.ptr(), 2 * ff, d.x.ptr(), D, nb, &ly.gu)?;
                 s.launch(&d.f.swiglu, ((ff as u32).div_ceil(256), nbu), 256, 0, (d.act.ptr(), d.gub.ptr(), ff as u32))?;
                 self.gemv_dec(d.y.ptr(), D, d.act.ptr(), ff, nb, &ly.down)?;
+                tick!(7);
                 if let Some(t) = tp {
                     t.sum_any(s, d.y.ptr(), nb * D)?;
                 }
                 conv(d.y.ptr(), 1, &ly.mlp_base, DevPtr(0), d.res.ptr())?;
+                tick!(8);
+                if probe { s.sync()?; t_layers += pt.elapsed().as_secs_f64() * 1000.0; pt = std::time::Instant::now(); }
             }
             s.launch(&d.f.rms, nbu, 256, 0, (d.h.ptr(), d.res.ptr(), DevPtr(0), d.norm.ptr(), 1e-5f32))?;
+            if probe { s.sync()?; t_final = pt.elapsed().as_secs_f64() * 1000.0; pt = std::time::Instant::now(); }
+            s.memcpy_htod(d.sks.ptr(), &sks)?;
+            s.memcpy_htod(d.soff.ptr(), &hoff[..ni])?;
             for i in 0..ni {
-                s.memcpy_dtod(d.hrows.at(i * DRAFTS * D), d.h.at((i * BLK + 1) * D), DRAFTS * D * 4)?;
+                s.memcpy_dtod(d.hrows.at(hoff[i] as usize * D), d.h.at((i * BLK + 1) * D), ks[i] * D * 4)?;
             }
             // unary logits over the target's lm_head (no output multiplier / soft cap: dflash_config has none)
             if let Some(t) = tp {
@@ -527,6 +591,7 @@ impl Model {
                 s.launch(&d.f.toppk, (nd as u32).div_ceil(4), 256, 0, (d.pk.ptr(), d.vals.ptr(), d.cand.ptr(), nd as u32, base as u32, t.rank as u32))?;
                 t.sum_any(s, d.pk.ptr(), nd * 64)?;
                 s.launch(&d.f.topmg, (nd as u32).div_ceil(256), 256, 0, (d.vals.ptr(), d.cand.ptr(), d.pk.ptr(), nd as u32, VOCAB as u32))?;
+                if probe { s.sync()?; t_head = pt.elapsed().as_secs_f64() * 1000.0; pt = std::time::Instant::now(); }
                 if t.rank == 0 && nd <= LOGIT_MAX && std::env::var_os("MUSE_DF_CHECK").is_some() {
                     // debug: rank 0's whole lm_head on the same rows, bit for bit
                     let (tv, tc) = (DeviceBuffer::<f32>::zeroed(nd * TOPK)?, DeviceBuffer::<u32>::zeroed(nd * TOPK)?);
@@ -545,18 +610,25 @@ impl Model {
             } else {
                 self.gemv_dec(b.0, VOCAB, d.hrows.ptr(), D, nd, self.head())?;
                 s.launch(&d.f.top16, nd as u32, 256, 0, (d.vals.ptr(), d.cand.ptr(), b.0, VOCAB as u32, VOCAB as u32))?;
+                if probe { s.sync()?; t_head = pt.elapsed().as_secs_f64() * 1000.0; pt = std::time::Instant::now(); }
             }
             bf(d.g.ptr(), RANK, d.hrows.ptr(), nd, &d.hproj, RANK)?;
             s.launch(&d.f.select, ni as u32, 512, 0, (d.out.ptr(), d.cand.ptr(), d.vals.ptr(), d.g.ptr(), d.pred.ptr(),
-                d.succ.ptr(), d.anchors.ptr()))?;
+                d.succ.ptr(), d.anchors.ptr(), d.sks.ptr(), d.soff.ptr()))?;
+            if probe { s.sync()?; t_select = pt.elapsed().as_secs_f64() * 1000.0; pt = std::time::Instant::now(); }
             s.memcpy_dtoh(&mut out, d.out.ptr())?;
         }
         s.sync()?;
+        if probe { t_tail = pt.elapsed().as_secs_f64() * 1000.0; }
+        if probe {
+            eprintln!("df time: ni={ni} nd={nd} embed={t_embed:.2} layers={t_layers:.2} final={t_final:.2} head={t_head:.2} select={t_select:.2} tail={t_tail:.2} sum={:.2} ms", t_embed+t_layers+t_final+t_head+t_select+t_tail);
+            if ops { eprintln!("df ops: rms {:.2} projconv {:.2} qkv {:.2} store {:.2} attn {:.2} oconv {:.2} gu_down {:.2} sumconv {:.2} ms", op_t[0], op_t[1], op_t[2], op_t[3], op_t[4], op_t[5], op_t[7], op_t[8]); }
+        }
         if let Some(t) = tp {
             t.comm.check()?;
         }
         d.n_drafts.set(d.n_drafts.get() + ni);
-        Ok(out.chunks(DRAFTS).map(|c| c.to_vec()).collect())
+        Ok((0..ni).map(|i| out[hoff[i] as usize..hoff[i + 1] as usize].to_vec()).collect())
     }
 
     /// Debug: the drafter's final hidden rows and top-16 of the last draft (host copies).

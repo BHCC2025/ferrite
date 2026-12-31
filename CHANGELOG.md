@@ -4,6 +4,30 @@ Notable changes to Ferrite, newest release first. Every section below is a tagge
 available. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.4] - 2026-12-31
+
+### Changed
+
+- **Muse-Glimmer-1.5-30B generates faster with several requests at once, with the same output.** Short tasks, greedy,
+  DFlash2 drafting, default settings; total tok/s for 4 requests at once, the median of 3 runs, against the same tests
+  of 0.14.3:
+  - **One RTX PRO 4000 Blackwell**: code 193 -> 209, prose 132 -> 144.
+  - **Two RTX PRO 4000 Blackwell, tensor parallel**: code 296 -> 318, prose 203 -> 216.
+  - **One DGX Spark**: code 95 -> 100, prose 66 -> 69.
+  - **Two DGX Sparks, tensor parallel**: code 140 -> 147, prose 103 -> 108.
+- One request at a time is not faster: the same speed on RTX cards and on two DGX Sparks, about 2% slower on one DGX
+  Spark (code 42.1 -> 41.1, prose 21.6 -> 21.1).
+- What changed:
+  - the drafter scores only as many drafts as each request uses, instead of the longest count of all requests;
+  - its attention takes two rows a block when three or more requests draft;
+  - the generation kernels copy weights and inputs to the GPU's shared memory in separate threads;
+  - two cards in one process: a card reads its own half of a sum in place, without a copy to itself.
+- docs/muse.md describes `Q4_VERIFY_ROWS`, how many tokens one step checks over all requests. The default stays 16:
+  64 is faster for short code tasks and slower for long prompts, 4 at once.
+- Known issue in the gate suite's `tools` check, not in the engine: on one card and on one DGX Spark, one of its two
+  follow-up conversations still fails, as in 0.14.3 (see there).
+- Version 0.14.4. The other models' engines are unchanged.
+
 ## [0.14.3] - 2026-12-28
 
 ### Changed
@@ -1240,6 +1264,7 @@ Qwen3.8-27B behind an OpenAI-compatible API.
 - One-line install (`scripts/install.sh`), an agent-led install guide ([AGENTS.md](AGENTS.md)) and a prebuilt
   `ferrite-0.1.0-dgx-spark-aarch64.tar.gz` (aarch64, CUDA 13, kernels for `sm_121a`).
 
+[0.14.4]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.4
 [0.14.3]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.3
 [0.14.2]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.2
 [0.14.1]: https://github.com/BHCC2025/ferrite/releases/tag/v0.14.1

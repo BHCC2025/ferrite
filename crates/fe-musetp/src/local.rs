@@ -206,7 +206,8 @@ impl LocalComm {
     /// One collective: `bytes` of `src` into this rank's send buffer, the cross-card waits, then `k(table)` on `s`.
     /// `full`: the bytes of a rank's part (the same on every rank: picks push or pull), `bytes`: what this rank sends
     /// (0 if it is masked out)
-    fn exchange(&self, s: &Stream, src: DevPtr, full: usize, bytes: usize, k: impl FnOnce(DevPtr) -> Result<()>) -> Result<()> {
+    fn exchange(&self, s: &Stream, src: DevPtr, full: usize, bytes: usize,
+        k: impl FnOnce(DevPtr, DevPtr) -> Result<()>) -> Result<()> {
         ensure!(full <= SEND_BYTES && bytes <= full, "tp local: {bytes} bytes > send buffer {SEND_BYTES}");
         let push = full > self.push_min;
         let sh = &self.sh;
@@ -225,8 +226,8 @@ impl LocalComm {
         };
         let par = (c % 2) as usize;
         if bytes > sent && push {
-            // the peers' slots first (P2P writes), then this rank's own
-            for q in (0..self.world).map(|i| (self.rank + 1 + i) % self.world) {
+            // the peers' slots (P2P writes); this rank's own partial is read from src by the kernel
+            for q in (0..self.world).map(|i| (self.rank + 1 + i) % self.world).filter(|&q| q != self.rank) {
                 let base = sh.pubs[q].get().unwrap().recv[par];
                 s.memcpy_dtod(DevPtr(base + (self.rank * SEND_BYTES + sent) as u64), src.add::<u8>(sent), bytes - sent)?;
             }
@@ -238,7 +239,7 @@ impl LocalComm {
             // Launches and copies only (graph-capturable).
             let (w, r, p) = (self.world as u32, self.rank as u32, par as u32);
             unsafe { s.launch(&self.f_ready, 1, 32, 0, (self.fl.ptr(), self.flp.ptr(), p, w, r, self.to_ns))? };
-            k(if push { self.tabp[par].ptr() } else { self.tab[par].ptr() })?;
+            k(if push { self.tabp[par].ptr() } else { self.tab[par].ptr() }, if push { src } else { DevPtr(0) })?;
             unsafe { s.launch(&self.f_done, 1, 32, 0, (self.fl.ptr(), self.flp.ptr(), p, w, r))? };
             return Ok(());
         }
@@ -248,7 +249,7 @@ impl LocalComm {
             spin(sh, &sh.ready_gen[q], c, self.timeout)?;
             s.wait(&sh.pubs[q].get().unwrap().ready[par].0)?;
         }
-        k(if push { self.tabp[par].ptr() } else { self.tab[par].ptr() })?;
+        k(if push { self.tabp[par].ptr() } else { self.tab[par].ptr() }, if push { src } else { DevPtr(0) })?;
         s.record(&self.done[par].0)?;
         sh.done_gen[self.rank].store(c, Ordering::Release);
         Ok(())
@@ -290,15 +291,15 @@ impl Comm for LocalComm {
     fn sum_f32_mask(&self, s: &Stream, partial: DevPtr, out: DevPtr, n: usize, _scratch: DevPtr, mask: u32) -> Result<()> {
         ensure!(n % 4 == 0, "tp local: sum_f32 of {n}");
         let mine = mask & (1 << self.rank) != 0;
-        self.exchange(s, partial, n * 4, if mine { n * 4 } else { 0 }, |tab| unsafe {
-            s.launch(&self.f_sum, (n as u32).div_ceil(1024), 256, 0, (out, tab, self.world as u32, mask, n as u32))?;
+        self.exchange(s, partial, n * 4, if mine { n * 4 } else { 0 }, |tab, mine| unsafe {
+            s.launch(&self.f_sum, (n as u32).div_ceil(1024), 256, 0, (out, tab, mine, self.rank as u32, self.world as u32, mask, n as u32))?;
             Ok(())
         })
     }
     fn sum_bf16_f32(&self, s: &Stream, partial: DevPtr, out: DevPtr, n: usize, _scratch: DevPtr) -> Result<()> {
         ensure!(n % 8 == 0, "tp local: sum_bf16 of {n}");
-        self.exchange(s, partial, n * 2, n * 2, |tab| unsafe {
-            s.launch(&self.f_sumb, (n as u32).div_ceil(2048), 256, 0, (out, tab, self.world as u32, self.all(), n as u32))?;
+        self.exchange(s, partial, n * 2, n * 2, |tab, mine| unsafe {
+            s.launch(&self.f_sumb, (n as u32).div_ceil(2048), 256, 0, (out, tab, mine, self.rank as u32, self.world as u32, self.all(), n as u32))?;
             Ok(())
         })
     }
@@ -311,8 +312,8 @@ impl Comm for LocalComm {
         let w32: Vec<u32> = (0..3).map(|q| w.get(q).map_or(0, |&x| (x / 2) as u32)).collect();
         let total = w32.iter().sum::<u32>();
         let full = rows * w.iter().max().unwrap() * 2;
-        self.exchange(s, mine, full, rows * w[self.rank] * 2, |tab| unsafe {
-            s.launch(&self.f_gat, (total.div_ceil(256), rows as u32), 256, 0, (out, tab, w32[0], w32[1], w32[2]))?;
+        self.exchange(s, mine, full, rows * w[self.rank] * 2, |tab, own| unsafe {
+            s.launch(&self.f_gat, (total.div_ceil(256), rows as u32), 256, 0, (out, tab, own, self.rank as u32, w32[0], w32[1], w32[2]))?;
             Ok(())
         })
     }
@@ -333,7 +334,7 @@ impl Comm for LocalComm {
         s.record(&self.ev_split)?;
         self.cs.wait(&self.ev_split)?;
         self.wait_free(&self.cs, c)?;
-        for q in (0..self.world).map(|i| (self.rank + 1 + i) % self.world) {
+        for q in (0..self.world).map(|i| (self.rank + 1 + i) % self.world).filter(|&q| q != self.rank) {
             let base = self.sh.pubs[q].get().unwrap().recv[par];
             self.cs.memcpy_dtod(DevPtr(base + (self.rank * SEND_BYTES) as u64), src, bytes)?;
         }

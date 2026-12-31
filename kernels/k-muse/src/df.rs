@@ -155,7 +155,7 @@ pub unsafe extern "ptx-kernel" fn muse_df_qkv_store(x: *mut f32, ldx: u32, nq: u
 /// [rows][ldq] (normed + roped), out [rows][32 * 128] bf16 values; caches [cell][8 * 128] bf16 (ring >= win + 16).
 /// grid (32, rows), block 128 (4 warps split the keys, merged in shared memory).
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn muse_df_attn(out: *mut f32, q: *const f32, ldq: u32, kc: *const u16, vc: *const u16, win: u32,
+pub unsafe extern "ptx-kernel" fn muse_df_attn_ref(out: *mut f32, q: *const f32, ldq: u32, kc: *const u16, vc: *const u16, win: u32,
     scale: f32, pos: *const u32, cbase: *const u64, ring: u32) {
     let red: Shared<f32> = static_shared!(mda_red, f32, 4 * 130 * 4);
     let qh = bid_x();
@@ -229,6 +229,382 @@ pub unsafe extern "ptx-kernel" fn muse_df_attn(out: *mut f32, q: *const f32, ldq
             *orow.add(i) = r16(a[i] * inv);
         });
     }
+}
+
+/// Draft block attention, four q heads of one kv head a CTA: the same per-head key order and merge as
+/// muse_df_attn_ref, with the K / V of a key loaded once for all four heads. grid (8, rows), block 128.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_df_attn(out: *mut f32, q: *const f32, ldq: u32, kc: *const u16, vc: *const u16, win: u32,
+    scale: f32, pos: *const u32, cbase: *const u64, ring: u32) {
+    let red: Shared<f32> = static_shared!(mda_red4, f32, 4 * 4 * 130 * 4);
+    let kvh = bid_x();
+    let r = bid_y();
+    let w = warp_id();
+    let l = lane();
+    let ldc = DNKV * DHD;
+    let p = *pos.add(r as usize);
+    let cb = *cbase.add(r as usize) as usize;
+    let (kc, vc) = (kc.add(cb), vc.add(cb));
+    let mut qq = [[0.0f32; 4]; 4];
+    unroll!(h in 4 => {
+        let qr = q.add((r * ldq + (4 * kvh + h as u32) * DHD + 4 * l) as usize);
+        qq[h] = [*qr * scale, *qr.add(1) * scale, *qr.add(2) * scale, *qr.add(3) * scale];
+    });
+    let lo = if p + 1 > win { p + 1 - win } else { 0 };
+    let hi = p - r % BLK + BLK;
+    let mut m = [-1.0e30f32; 4];
+    let mut sum = [0.0f32; 4];
+    let mut acc = [[0.0f32; 4]; 4];
+    let mut kp = lo + w;
+    let mut ci = if ring == 0 { kp } else { kp % ring };
+    while kp < hi {
+        let base = (ci * ldc + kvh * DHD + 4 * l) as usize;
+        let k2 = *(kc.add(base) as *const [u32; 2]);
+        let (k0, k1) = bf16::unpack2(k2[0]);
+        let (k2a, k3) = bf16::unpack2(k2[1]);
+        let v2 = *(vc.add(base) as *const [u32; 2]);
+        let (v0, v1) = bf16::unpack2(v2[0]);
+        let (v2a, v3) = bf16::unpack2(v2[1]);
+        unroll!(h in 4 => {
+            let s = warp::sum(qq[h][0] * k0 + qq[h][1] * k1 + qq[h][2] * k2a + qq[h][3] * k3);
+            let mn = m[h].max(s);
+            let corr = math::exp(m[h] - mn);
+            let pe = math::exp(s - mn);
+            sum[h] = sum[h] * corr + pe;
+            acc[h][0] = acc[h][0] * corr + pe * v0;
+            acc[h][1] = acc[h][1] * corr + pe * v1;
+            acc[h][2] = acc[h][2] * corr + pe * v2a;
+            acc[h][3] = acc[h][3] * corr + pe * v3;
+            m[h] = mn;
+        });
+        kp += 4;
+        ci += 4;
+        if ring != 0 && ci >= ring {
+            ci -= ring;
+        }
+    }
+    unroll!(h in 4 => {
+        let o = (h as u32 * 4 + w) * 130;
+        if l == 0 {
+            red.set(o, m[h]);
+            red.set(o + 1, sum[h]);
+        }
+        unroll!(i in 4 => {
+            red.set(o + 2 + 4 * l + i as u32, acc[h][i]);
+        });
+    });
+    sync_threads();
+    if w == 0 {
+        unroll!(h in 4 => {
+            let mut mx = -1.0e30f32;
+            unroll!(k in 4 => {
+                mx = mx.max(red.at((h as u32 * 4 + k as u32) * 130));
+            });
+            let mut tot = 0.0f32;
+            let mut a = [0.0f32; 4];
+            unroll!(k in 4 => {
+                let b = (h as u32 * 4 + k as u32) * 130;
+                let f = math::exp(red.at(b) - mx);
+                tot += red.at(b + 1) * f;
+                unroll!(i in 4 => {
+                    a[i] += red.at(b + 2 + 4 * l + i as u32) * f;
+                });
+            });
+            let inv = if tot > 0.0 { 1.0 / tot } else { 0.0 };
+            let orow = out.add((r * DNQ * DHD + (4 * kvh + h as u32) * DHD + 4 * l) as usize);
+            unroll!(i in 4 => {
+                *orow.add(i) = r16(a[i] * inv);
+            });
+        });
+    }
+}
+
+/// muse_df_attn with two adjacent rows sharing every K / V load. grid (8, rows / 2), block 128.
+/// Each physical warp p handles the same key residue for both rows, preserving each row's
+/// four-warp key partition and merge order exactly.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_df_attn2(out: *mut f32, q: *const f32, ldq: u32, kc: *const u16, vc: *const u16, win: u32,
+    scale: f32, pos: *const u32, cbase: *const u64, ring: u32) {
+    let red: Shared<f32> = static_shared!(mda2_red4, f32, 4 * 4 * 130 * 4);
+    let kvh = bid_x();
+    let r0 = bid_y() * 2;
+    let r1 = r0 + 1;
+    let wp = warp_id();
+    let l = lane();
+    let ldc = DNKV * DHD;
+    let p0 = *pos.add(r0 as usize);
+    let p1 = *pos.add(r1 as usize);
+    let cb0 = *cbase.add(r0 as usize) as usize;
+    let cb1 = *cbase.add(r1 as usize) as usize;
+    let (kc0, vc0) = (kc.add(cb0), vc.add(cb0));
+    let _cb1 = cb1;
+    let mut qq0 = [[0.0f32; 4]; 4];
+    let mut qq1 = [[0.0f32; 4]; 4];
+    unroll!(h in 4 => {
+        let qr0 = q.add((r0 * ldq + (4 * kvh + h as u32) * DHD + 4 * l) as usize);
+        let qr1 = q.add((r1 * ldq + (4 * kvh + h as u32) * DHD + 4 * l) as usize);
+        qq0[h] = [*qr0 * scale, *qr0.add(1) * scale, *qr0.add(2) * scale, *qr0.add(3) * scale];
+        qq1[h] = [*qr1 * scale, *qr1.add(1) * scale, *qr1.add(2) * scale, *qr1.add(3) * scale];
+    });
+    let lo0 = if p0 + 1 > win { p0 + 1 - win } else { 0 };
+    let lo1 = if p1 + 1 > win { p1 + 1 - win } else { 0 };
+    let hi = p0 - r0 % BLK + BLK;
+    // Original warp index of each row whose key sequence has residue wp mod 4.
+    let wr0 = (wp + 4 - (lo0 & 3)) & 3;
+    let wr1 = (wp + 4 - (lo1 & 3)) & 3;
+    let s0 = lo0 + wr0;
+    let s1 = lo1 + wr1;
+    let mut m0 = [-1.0e30f32; 4];
+    let mut sum0 = [0.0f32; 4];
+    let mut acc0 = [[0.0f32; 4]; 4];
+    let mut m1 = [-1.0e30f32; 4];
+    let mut sum1 = [0.0f32; 4];
+    let mut acc1 = [[0.0f32; 4]; 4];
+    let mut kp = s0.min(s1);
+    let mut ci = if ring == 0 { kp } else { kp % ring }; 
+    while kp < hi {
+        let base = (ci * ldc + kvh * DHD + 4 * l) as usize;
+        let k2 = *(kc0.add(base) as *const [u32; 2]);
+        let (k0, k1) = bf16::unpack2(k2[0]);
+        let (k2a, k3) = bf16::unpack2(k2[1]);
+        let v2 = *(vc0.add(base) as *const [u32; 2]);
+        let (v0, v1) = bf16::unpack2(v2[0]);
+        let (v2a, v3) = bf16::unpack2(v2[1]);
+        if kp >= s0 {
+            unroll!(h in 4 => {
+                let s = warp::sum(qq0[h][0] * k0 + qq0[h][1] * k1 + qq0[h][2] * k2a + qq0[h][3] * k3);
+                let mn = m0[h].max(s);
+                let corr = math::exp(m0[h] - mn);
+                let pe = math::exp(s - mn);
+                sum0[h] = sum0[h] * corr + pe;
+                acc0[h][0] = acc0[h][0] * corr + pe * v0;
+                acc0[h][1] = acc0[h][1] * corr + pe * v1;
+                acc0[h][2] = acc0[h][2] * corr + pe * v2a;
+                acc0[h][3] = acc0[h][3] * corr + pe * v3;
+                m0[h] = mn;
+            });
+        }
+        if kp >= s1 {
+            unroll!(h in 4 => {
+                let s = warp::sum(qq1[h][0] * k0 + qq1[h][1] * k1 + qq1[h][2] * k2a + qq1[h][3] * k3);
+                let mn = m1[h].max(s);
+                let corr = math::exp(m1[h] - mn);
+                let pe = math::exp(s - mn);
+                sum1[h] = sum1[h] * corr + pe;
+                acc1[h][0] = acc1[h][0] * corr + pe * v0;
+                acc1[h][1] = acc1[h][1] * corr + pe * v1;
+                acc1[h][2] = acc1[h][2] * corr + pe * v2a;
+                acc1[h][3] = acc1[h][3] * corr + pe * v3;
+                m1[h] = mn;
+            });
+        }
+        kp += 4;
+        ci += 4;
+        if ring != 0 && ci >= ring {
+            ci -= ring;
+        }
+    }
+    unroll!(h in 4 => {
+        let o = (h as u32 * 4 + wr0) * 130;
+        if l == 0 {
+            red.set(o, m0[h]);
+            red.set(o + 1, sum0[h]);
+        }
+        unroll!(i in 4 => {
+            red.set(o + 2 + 4 * l + i as u32, acc0[h][i]);
+        });
+    });
+    sync_threads();
+    if wp == 0 {
+        unroll!(h in 4 => {
+            let mut mx = -1.0e30f32;
+            unroll!(k in 4 => {
+                mx = mx.max(red.at((h as u32 * 4 + k as u32) * 130));
+            });
+            let mut tot = 0.0f32;
+            let mut a = [0.0f32; 4];
+            unroll!(k in 4 => {
+                let b = (h as u32 * 4 + k as u32) * 130;
+                let f = math::exp(red.at(b) - mx);
+                tot += red.at(b + 1) * f;
+                unroll!(i in 4 => {
+                    a[i] += red.at(b + 2 + 4 * l + i as u32) * f;
+                });
+            });
+            let inv = if tot > 0.0 { 1.0 / tot } else { 0.0 };
+            let orow = out.add((r0 * DNQ * DHD + (4 * kvh + h as u32) * DHD + 4 * l) as usize);
+            unroll!(i in 4 => {
+                *orow.add(i) = r16(a[i] * inv);
+            });
+        });
+    }
+    sync_threads();
+    unroll!(h in 4 => {
+        let o = (h as u32 * 4 + wr1) * 130;
+        if l == 0 {
+            red.set(o, m1[h]);
+            red.set(o + 1, sum1[h]);
+        }
+        unroll!(i in 4 => {
+            red.set(o + 2 + 4 * l + i as u32, acc1[h][i]);
+        });
+    });
+    sync_threads();
+    if wp == 0 {
+        unroll!(h in 4 => {
+            let mut mx = -1.0e30f32;
+            unroll!(k in 4 => {
+                mx = mx.max(red.at((h as u32 * 4 + k as u32) * 130));
+            });
+            let mut tot = 0.0f32;
+            let mut a = [0.0f32; 4];
+            unroll!(k in 4 => {
+                let b = (h as u32 * 4 + k as u32) * 130;
+                let f = math::exp(red.at(b) - mx);
+                tot += red.at(b + 1) * f;
+                unroll!(i in 4 => {
+                    a[i] += red.at(b + 2 + 4 * l + i as u32) * f;
+                });
+            });
+            let inv = if tot > 0.0 { 1.0 / tot } else { 0.0 };
+            let orow = out.add((r1 * DNQ * DHD + (4 * kvh + h as u32) * DHD + 4 * l) as usize);
+            unroll!(i in 4 => {
+                *orow.add(i) = r16(a[i] * inv);
+            });
+        });
+    }
+}
+
+/// muse_df_attn with four adjacent rows in one 512-thread CTA sharing a 64-key K / V tile
+/// in padded shared memory. grid (8, rows / 4), block 512.
+#[unsafe(no_mangle)]
+pub unsafe extern "ptx-kernel" fn muse_df_attn4(out: *mut f32, q: *const f32, ldq: u32, kc: *const u16, vc: *const u16, win: u32,
+    scale: f32, pos: *const u32, cbase: *const u64, ring: u32) {
+    let red: Shared<f32> = static_shared!(mda4_red, f32, 4 * 4 * 130 * 4);
+    let sku: Shared<u32> = static_shared!(mda4_k, u32, 64 * 66 * 4);
+    let svu: Shared<u32> = static_shared!(mda4_v, u32, 64 * 66 * 4);
+    let sk: Shared<[u32; 2]> = sku.cast();
+    let sv: Shared<[u32; 2]> = svu.cast();
+    let kvh = bid_x();
+    let rbase = bid_y() * 4;
+    let tid = tid_x();
+    let wid = warp_id();
+    let rg = wid / 4;
+    let w = wid % 4;
+    let r = rbase + rg;
+    let l = lane();
+    let ldc = DNKV * DHD;
+    let p = *pos.add(r as usize);
+    let cb = *cbase.add(r as usize) as usize;
+    let (kc0, vc0) = (kc.add(cb), vc.add(cb));
+    let mut qq = [[0.0f32; 4]; 4];
+    unroll!(h in 4 => {
+        let qr = q.add((r * ldq + (4 * kvh + h as u32) * DHD + 4 * l) as usize);
+        qq[h] = [*qr * scale, *qr.add(1) * scale, *qr.add(2) * scale, *qr.add(3) * scale];
+    });
+    let lo = if p + 1 > win { p + 1 - win } else { 0 };
+    let hi = p - r % BLK + BLK;
+    let p0 = *pos.add(rbase as usize);
+    let lo0 = if p0 + 1 > win { p0 + 1 - win } else { 0 };
+    let hi_g = p0 - rbase % BLK + BLK;
+    let start = lo + w;
+    let mut m = [-1.0e30f32; 4];
+    let mut sum = [0.0f32; 4];
+    let mut acc = [[0.0f32; 4]; 4];
+    let key_idx = tid / 8;
+    let part = tid % 8;
+    let mut tile_lo = lo0;
+    while tile_lo < hi_g {
+        let tile_hi = (tile_lo + 64).min(hi_g);
+        let valid = tile_hi - tile_lo;
+        if key_idx < valid {
+            let kp = tile_lo + key_idx;
+            let ci = if ring == 0 { kp } else { kp % ring };
+            let gbase = (ci * ldc + kvh * DHD + part * 16) as usize;
+            let pk = kc0.add(gbase) as *const [u32; 4];
+            let pv = vc0.add(gbase) as *const [u32; 4];
+            let ka = *pk;
+            let kb = *(pk.add(1));
+            let va = *pv;
+            let vb = *(pv.add(1));
+            let sp = key_idx * 33 + part * 4;
+            sk.set(sp, [ka[0], ka[1]]);
+            sk.set(sp + 1, [ka[2], ka[3]]);
+            sk.set(sp + 2, [kb[0], kb[1]]);
+            sk.set(sp + 3, [kb[2], kb[3]]);
+            sv.set(sp, [va[0], va[1]]);
+            sv.set(sp + 1, [va[2], va[3]]);
+            sv.set(sp + 2, [vb[0], vb[1]]);
+            sv.set(sp + 3, [vb[2], vb[3]]);
+        }
+        sync_threads();
+        let base_k = tile_lo.max(start);
+        let mut kp = base_k + ((start.wrapping_sub(base_k)) & 3);
+        while kp < tile_hi {
+            let ki = kp - tile_lo;
+            let kv2 = sk.at(ki * 33 + l);
+            let (k0, k1) = bf16::unpack2(kv2[0]);
+            let (k2a, k3) = bf16::unpack2(kv2[1]);
+            let vv2 = sv.at(ki * 33 + l);
+            let (v0, v1) = bf16::unpack2(vv2[0]);
+            let (v2a, v3) = bf16::unpack2(vv2[1]);
+            unroll!(h in 4 => {
+                let s = warp::sum(qq[h][0] * k0 + qq[h][1] * k1 + qq[h][2] * k2a + qq[h][3] * k3);
+                let mn = m[h].max(s);
+                let corr = math::exp(m[h] - mn);
+                let pe = math::exp(s - mn);
+                sum[h] = sum[h] * corr + pe;
+                acc[h][0] = acc[h][0] * corr + pe * v0;
+                acc[h][1] = acc[h][1] * corr + pe * v1;
+                acc[h][2] = acc[h][2] * corr + pe * v2a;
+                acc[h][3] = acc[h][3] * corr + pe * v3;
+                m[h] = mn;
+            });
+            kp += 4;
+        }
+        sync_threads();
+        tile_lo = tile_hi;
+    }
+    let _ = hi;
+    unroll!(rgx in 4 => {
+        if rg == rgx as u32 {
+            unroll!(h in 4 => {
+                let o = (h as u32 * 4 + w) * 130;
+                if l == 0 {
+                    red.set(o, m[h]);
+                    red.set(o + 1, sum[h]);
+                }
+                unroll!(i in 4 => {
+                    red.set(o + 2 + 4 * l + i as u32, acc[h][i]);
+                });
+            });
+        }
+        sync_threads();
+        if rg == rgx as u32 && w == 0 {
+            unroll!(h in 4 => {
+                let mut mx = -1.0e30f32;
+                unroll!(k in 4 => {
+                    mx = mx.max(red.at((h as u32 * 4 + k as u32) * 130));
+                });
+                let mut tot = 0.0f32;
+                let mut a = [0.0f32; 4];
+                unroll!(k in 4 => {
+                    let b = (h as u32 * 4 + k as u32) * 130;
+                    let f = math::exp(red.at(b) - mx);
+                    tot += red.at(b + 1) * f;
+                    unroll!(i in 4 => {
+                        a[i] += red.at(b + 2 + 4 * l + i as u32) * f;
+                    });
+                });
+                let inv = if tot > 0.0 { 1.0 / tot } else { 0.0 };
+                let orow = out.add((r * DNQ * DHD + (4 * kvh + h as u32) * DHD + 4 * l) as usize);
+                unroll!(i in 4 => {
+                    *orow.add(i) = r16(a[i] * inv);
+                });
+            });
+        }
+        sync_threads();
+    });
 }
 
 /// out[r][i] = bf16(silu(bf16(g)) * bf16(u)), x[r] = gate [f] | up [f]. grid (ceil(f / 256), rows), block 256.
@@ -513,12 +889,12 @@ pub unsafe extern "ptx-kernel" fn muse_df_topmg(vals: *mut f32, idx: *mut u32, p
     }
 }
 
-/// The candidate selector's greedy walk over one block: for e = 0..15, score[c] = unary[e][c] +
-/// sum_r A[pred][r] g[e][r] B[cand[e][c]][r], pred = the anchor (e = 0) or the pick of e - 1; the pick is the highest
-/// score (lowest c on ties). grid = items, block = 512 (warp c = candidate c).
+/// The candidate selector's greedy walk over one block: for e = 0..steps[it], score[c] = unary[row][c] +
+/// sum_r A[pred][r] g[row][r] B[cand[row][c]][r], row = off[it] + e, pred = the anchor (e = 0) or the pick of e - 1;
+/// the pick is the highest score (lowest c on ties). grid = items, block = 512 (warp c = candidate c).
 #[unsafe(no_mangle)]
 pub unsafe extern "ptx-kernel" fn muse_df_select(out: *mut u32, cand: *const u32, unary: *const f32, g: *const f32,
-    a: *const u16, b: *const u16, anchors: *const u32) {
+    a: *const u16, b: *const u16, anchors: *const u32, steps: *const u32, off: *const u32) {
     let sc: Shared<f32> = static_shared!(mds_sc, f32, 16 * 4);
     let sp: Shared<u32> = static_shared!(mds_p, u32, 4);
     let it = bid_x();
@@ -529,8 +905,10 @@ pub unsafe extern "ptx-kernel" fn muse_df_select(out: *mut u32, cand: *const u32
     }
     sync_threads();
     let mut e = 0u32;
-    while e < BLK - 1 {
-        let row = it * (BLK - 1) + e;
+    let st = *steps.add(it as usize);
+    let o = *off.add(it as usize);
+    while e < st {
+        let row = o + e;
         let pred = sp.at(0) as usize;
         let tok = *cand.add((row * TOPK + c) as usize) as usize;
         let gr = g.add((row * RANK) as usize);

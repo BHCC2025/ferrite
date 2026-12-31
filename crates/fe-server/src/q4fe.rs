@@ -127,24 +127,26 @@ impl Q4Model for Q4Fe {
     fn commit_many(&mut self, c: &[(usize, usize)]) -> Result<()> {
         self.m.commit_many(c)
     }
-    fn mtp_only_draft(&mut self, items: &[(usize, u32)], k: usize) -> Result<Vec<Vec<u32>>> {
+    fn mtp_only_draft(&mut self, items: &[(usize, u32)], ks: &[usize]) -> Result<Vec<Vec<u32>>> {
+        let k = ks.iter().copied().max().unwrap_or(0);
         self.m.mtp_draft_ids(items, k)
     }
-    fn mtp_draft(&mut self, items: &[(usize, u32)], k: usize) -> Result<Vec<Vec<u32>>> {
+    fn mtp_draft(&mut self, items: &[(usize, u32)], ks: &[usize]) -> Result<Vec<Vec<u32>>> {
+        let kmax = ks.iter().copied().max().unwrap_or(0);
         if self.m.has_dflash() {
             // a draft block takes 8 positions of the slot: none in the last 8 (plain decode there)
             let ok: Vec<usize> = (0..items.len()).filter(|&i| self.m.tokens[items[i].0].len() + 8 <= self.m.ctx).collect();
             let mut out = vec![vec![]; items.len()];
             if !ok.is_empty() {
                 let sub: Vec<(usize, u32)> = ok.iter().map(|&i| items[i]).collect();
-                for (&i, mut d) in ok.iter().zip(self.m.dflash_draft(&sub)?) {
-                    d.truncate(k);
+                for (p, (&i, mut d)) in ok.iter().zip(self.m.dflash_draft(&sub)?).enumerate() {
+                    d.truncate(ks[ok[p]]);
                     out[i] = d;
                 }
             }
             return Ok(out);
         }
-        self.m.mtp_draft_ids(items, k)
+        self.m.mtp_draft_ids(items, kmax)
     }
     fn snap_save(&mut self, s: usize) -> Result<Snap> {
         self.m.snap_save(s)

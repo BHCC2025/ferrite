@@ -250,6 +250,8 @@ pub struct Model {
     graph_caps: usize,
     /// end position of the prefill call in progress (0: none): drafter context rows it overwrites later are skipped
     pub(crate) pf_end: std::cell::Cell<usize>,
+    /// MUSE_TP_PROF: mlp_smg kernel times q4a/gu/gu_act/down/out
+    mlp_p: std::cell::RefCell<[f64; 5]>,
 }
 
 /// The global layers' NVFP4 K / V (k-muse kvf4.rs): each global layer's k / v buffer holds codes [cell][2][64 bytes]
@@ -507,7 +509,7 @@ impl Model {
             // the debug compares sync inside the pass: no graphs with them
             graph_on: std::env::var("MUSE_GRAPH").map_or(true, |v| v != "0") && std::env::var_os("MUSE_DECG_CHECK").is_none()
                 && std::env::var_os("MUSE_GEMV_CHECK").is_none(),
-            pf_end: std::cell::Cell::new(0) })
+            pf_end: std::cell::Cell::new(0), mlp_p: std::cell::RefCell::new([0.0; 5]) })
     }
 
     /// the logits scratch (LOGIT_MAX rows of VOCAB f32; the drafter's unary logits reuse it)
@@ -998,6 +1000,10 @@ impl Model {
         if let Some(t) = &self.tp {
             t.comm.set_calls(0);
         }
+        let prof_fw = std::env::var_os("MUSE_TP_PROF").is_some();
+        let t_fw0 = std::time::Instant::now();
+        let mut t_fw_layers = 0f64;
+        let mut t_fw_dfl = 0f64;
         let tp_graph = self.tp.as_ref().is_none_or(|t| t.comm.capturable());
         if !prompt && !img && !want_stage && !want_taps && self.graph_on && tp_graph {
             // decode / verify: the layers as one CUDA graph a shape (rows, row groups, z bucket), captured on first use.
@@ -1027,6 +1033,7 @@ impl Model {
         } else {
             unsafe { self.run_layers(&lp, &mut st, &mut tapv)? };
         }
+        if prof_fw { self.s.sync()?; t_fw_layers = t_fw0.elapsed().as_secs_f64() * 1000.0; }
         if let Some(t) = &self.tp {
             t.comm.set_calls(2 * NL as u64);
         }
@@ -1046,7 +1053,13 @@ impl Model {
             }
             self.dfl_after_forward(&its, prompt)?;
         }
-        self.logits(logit_rows, copy, prompt)
+        let t_fw1 = std::time::Instant::now();
+        if prof_fw { self.s.sync()?; t_fw_dfl = t_fw1.elapsed().as_secs_f64() * 1000.0; }
+        let res = self.logits(logit_rows, copy, prompt);
+        if prof_fw && self.tp.as_ref().is_none_or(|t| t.rank == 0) {
+            eprintln!("tp fwd n {n} prompt {prompt} logits {}: layers {:.2} dfl {:.2} logits {:.2} total {:.2} ms", logit_rows.len(), t_fw_layers, t_fw_dfl, t_fw1.elapsed().as_secs_f64() * 1000.0, t_fw0.elapsed().as_secs_f64() * 1000.0);
+        }
+        res
     }
 
     /// Decode graphs captured so far (the cache is per Model: each engine instance, a TP rank too, captures its own
@@ -1074,9 +1087,15 @@ impl Model {
         }
         let b = &self.b;
         let s = &self.s;
+        let prof = std::env::var_os("MUSE_TP_PROF").is_some();
+        if prof { *self.mlp_p.borrow_mut() = [0.0; 5]; }
+        let mut ptm = [0f64; 10];
+        let mut pt0 = std::time::Instant::now();
+        macro_rules! lap { ($i:expr) => { if prof { s.sync()?; ptm[$i] += pt0.elapsed().as_secs_f64() * 1000.0; pt0 = std::time::Instant::now(); } } }
         unsafe {
             s.launch(&self.f.embed, n as u32, 256, 0, (b.x.ptr(), b.ids.ptr(), self.emb_codes.ptr(), self.emb_sf.ptr(),
                 self.emb_s2, 1e-5f32, self.img_buf.ptr(), if img { b.img_map.ptr() } else { DevPtr(0) }))?;
+            lap!(0);
             if want_stage { st.push(("emb".into(), grab_bf16(s, b.x.ptr(), n * D)?)); }
             // kv / q heads of this card (tensor parallel: the rank's, at kv head 0's places)
             // musev (k-muse fuse.rs): post_add + the next RMSNorm in one kernel, and the input RMSNorm also writing
@@ -1112,6 +1131,7 @@ impl Model {
                     self.gemv_dec(b.qkvg.ptr(), LDQKVG, b.hf.ptr(), D, n, &l.qkvg)?;
                 }
                 self.hf_xb.set(DevPtr(0));
+                lap!(1);
                 if ds { st.push(("qkvg_raw".into(), grab_f32(s, b.qkvg.ptr(), n * LDQKVG)?)); }
                 if let (false, Some(g)) = (sliding, &self.kvf4) {
                     // global layer, NVFP4 K / V (k-muse kvf4.rs)
@@ -1170,6 +1190,7 @@ impl Model {
                         b.pos.ptr(), win, zalloc))?;
                 }
                 }
+                lap!(2);
                 let h = if prompt { self.tp.as_ref().map_or(0, |t| t.split_rows(n)) } else { 0 };
                 // one card, prompt rows on muse_pf416: o as bf16 into yb (free until the MLP), read so by post_add
                 if prompt && self.tp.is_none() && !ds && fuse {
@@ -1187,9 +1208,11 @@ impl Model {
                     self.gemv_dec(b.y.ptr(), D, b.ao.ptr(), NQ * HD, n, &l.o)?;
                 }
                 }
+                lap!(3);
                 if let Some(t) = &self.tp {
                     t.sum_attn(self, n, li)?;
                 }
+                lap!(4);
                 if ds { st.push(("q".into(), grab_bf16(s, b.q.ptr(), n * NQ * HD)?)); st.push(("ao".into(), grab_f32(s, b.ao.ptr(), n * NQ * HD)?)); st.push(("y".into(), grab_f32(s, b.y.ptr(), n * D)?)); }
                 if fuse {
                     let (yfa, yba) = if o16 { (DevPtr(0), b.yb.ptr()) } else { (b.y.ptr(), DevPtr(0)) };
@@ -1200,6 +1223,7 @@ impl Model {
                 if ds { st.push(("x1".into(), grab_bf16(s, b.x.ptr(), n * D)?)); }
                 s.launch(&self.f.rms, n as u32, 256, 0, (DevPtr(0), b.hb.ptr(), b.x.ptr(), l.w_pf.ptr(), 1e-5f32, DevPtr(0)))?;
                 }
+                lap!(5);
                 if ds {
                     st.push(("h2".into(), grab_bf16(s, b.hb.ptr(), n * D)?));
                     if let Some(g) = &self.dbg_gu {
@@ -1222,9 +1246,11 @@ impl Model {
                 } else {
                     self.mlp_dec(l, n)?;
                 }
+                lap!(6);
                 if ds { st.push(("mlp".into(), grab_bf16(s, b.yb.ptr(), n * D)?)); }
                 // the MLP output: bf16 yb, or (tensor parallel) the f32 sum of every rank's yb in y
                 let (yf, ybm) = if let Some(t) = &self.tp { t.sum_mlp(self, n)?; (b.y.ptr(), DevPtr(0)) } else { (DevPtr(0), b.yb.ptr()) };
+                lap!(7);
                 if fuse && li + 1 < nl {
                     // prefill on muse_pf416: the next qkvg reads the bf16 x only (MUSE_PF_HF=1: hf as well)
                     let hfo = if prompt && !xbo.is_null() && self.pf_takes_xb(n) { DevPtr(0) } else { b.hf.ptr() };
@@ -1241,12 +1267,18 @@ impl Model {
                             D as u32, D as u32))?;
                     }
                 }
+                lap!(8);
                 if want_taps && TAP_LAYERS.contains(&li) {
                     let mut h = vec![0u16; n * D];
                     s.memcpy_dtoh(&mut h, b.x.ptr())?;
                     tapv.push((li, h));
                 }
             }
+            }
+            if prof && self.tp.as_ref().is_none_or(|t| t.rank == 0) {
+                s.sync()?;
+                let m = *self.mlp_p.borrow();
+                eprintln!("tp layers n {n} prompt {prompt}: embed {:.2} qkvg {:.2} attn {:.2} oproj {:.2} sum_attn {:.2} premlp {:.2} mlp {:.2} (q4a {:.2} gu {:.2} act {:.2} down {:.2} out {:.2}) sum_mlp {:.2} post {:.2} sum {:.2} ms", ptm[0], ptm[1], ptm[2], ptm[3], ptm[4], ptm[5], ptm[6], m[0], m[1], m[2], m[3], m[4], ptm[7], ptm[8], ptm.iter().sum::<f64>());
             }
         }
         Ok(())

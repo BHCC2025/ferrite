@@ -22,10 +22,10 @@ Read both before you use the model.
 
 | Setup | Launcher | Weights and K / V | Code, 1 / 4 requests (tok/s) |
 |---|---|---|---|
-| One RTX PRO 4000 Blackwell 24 GB | `tools/serve-muse-rtxpro4000.sh` | everything on the card; global layers' K / V in NVFP4 | 91 / 193 |
-| Two RTX PRO 4000 Blackwell 24 GB | `MUSE_TP_WORLD=2 tools/serve-muse-rtxpro4000-tp3.sh` (or `MUSE_CARDS=a,b`) | each card half of every layer | 141 / 296 |
-| One DGX Spark | `tools/serve-muse-gb10.sh` | everything on the GPU; global K / V in bf16 | 42.1 / 95 |
-| Two DGX Sparks | `tools/serve-muse-gb10-tp2.sh` | each node half of every layer; global K / V in bf16 | 54.0 / 140 |
+| One RTX PRO 4000 Blackwell 24 GB | `tools/serve-muse-rtxpro4000.sh` | everything on the card; global layers' K / V in NVFP4 | 90 / 209 |
+| Two RTX PRO 4000 Blackwell 24 GB | `MUSE_TP_WORLD=2 tools/serve-muse-rtxpro4000-tp3.sh` (or `MUSE_CARDS=a,b`) | each card half of every layer | 140 / 318 |
+| One DGX Spark | `tools/serve-muse-gb10.sh` | everything on the GPU; global K / V in bf16 | 41.1 / 100 |
+| Two DGX Sparks | `tools/serve-muse-gb10-tp2.sh` | each node half of every layer; global K / V in bf16 | 54.0 / 147 |
 
 The numbers are from [Measured](#measured) below: one request is a short code task with drafting; "4 requests" is the
 total of four at once.
@@ -108,6 +108,7 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 | `MUSE_DFLASH` | 1 | 0 turns the DFlash2 drafter off; `MUSE_DFLASH_DIR` names its folder |
 | `MUSE_DRAFTS` | 7 | the most drafts one step checks for a request, 1 to 15 |
 | `Q4_DRAFT_ADAPT` | 1 | a request drafts its recent average of accepted drafts plus 2, up to `MUSE_DRAFTS`; 0: always `MUSE_DRAFTS`. `MUSE_DRAFTS=15` with 1 is a little faster on code; 15 with 0 was the fastest on short code tasks, but slower on a 73K-token prompt (two RTX PRO 4000) |
+| `Q4_VERIFY_ROWS` | 16 | tokens one step checks over all requests (each request's next token and its drafts). 64 with `MUSE_DRAFTS=15` is faster for 4 short code tasks at once, but slower for 4 long prompts at once: two DGX Sparks 57K tokens 69 -> 61 tok/s, two RTX PRO 4000 73K tokens 129 -> 112 |
 | `MUSE_DF_GEMVB`, `MUSE_QKVG1`, `MUSE_DF_TP` | 1 | the faster generation paths of 0.14.3 (see [How each setup works](#how-each-setup-works)); 0 turns one off |
 | `MUSE_DRAFT_LANES` | 0 | 0: every decoding request drafts. N > 0: above N decoding requests, only requests whose recent drafts were accepted at least `MUSE_DRAFT_EMA` (2.0) tokens a step draft |
 | `MUSE_CARD` | the first RTX PRO 4000 Blackwell with nothing on it | one-card launcher: the card, nvidia-smi index or UUID |
@@ -140,7 +141,8 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   in at the picture's prompt rows; video is sampled at 2 frames a second and encoded two frames a group. Pictures
   carry ids in the prompt, so the prompt cache works for prompts with pictures.
 - **Generation kernels** (0.14.3): the drafter's bf16 projections run on tensor cores (`MUSE_DF_GEMVB`), and with
-  tensor parallel each rank computes a layer's query, key, value and gate rows in one launch (`MUSE_QKVG1`).
+  tensor parallel each rank computes a layer's query, key, value and gate rows in one launch (`MUSE_QKVG1`). Since
+  0.14.4 the drafter scores only the drafts a step uses, for each request on its own.
 - **Drafting**: DFlash2 proposes a block of 16 tokens a step from the target's hidden states; the target verifies them
   and keeps the longest correct prefix, so the output is the same as without drafting.
 
@@ -157,20 +159,20 @@ A B B A against 0.14.0 (the prompts are code; "25K" is 24,974 tokens, "100K" 99,
 | One DGX Spark | 6.4K / 25K tokens | 2,189 / 2,068 | 2.92 / 12.1 s | 1,836 / 1,705 tok/s |
 | Two DGX Sparks (TP2) | 6.4K / 25K tokens | 2,957 / 2,858 | 2.16 / 8.74 s | 2,041 / 1,964 tok/s |
 
-**Generation** (Ferrite 0.14.3, the gate suite's streams cells): short code and prose tasks, greedy, DFlash2 drafting with
+**Generation** (Ferrite 0.14.4, the gate suite's streams cells): short code and prose tasks, greedy, DFlash2 drafting with
 the default settings, 1 and 4 requests started together (total tok/s, the median of 3 runs). The last two columns are
-the same cells in the 0.14.1 release tests (0.14.2 changed no engine code). One request varies with how many drafts a
-task accepts: one RTX PRO 4000 code 78-108 tok/s over its runs, two cards 127-156, one DGX Spark 35.8-45.5, two
-DGX Sparks 49.9-62. Without drafting, 1 / 4 requests: two RTX PRO 4000 50.3 / 190 tok/s, two DGX Sparks 21.4 / 81
-(0.14.3); one RTX PRO 4000 32 / 123, one DGX Spark 13.0 / 50.1 (0.14.1; that path is unchanged).
+the same cells in the 0.14.3 release tests. One request varies with how many drafts a task accepts: one RTX PRO 4000
+code 77-107 tok/s over its runs, two cards 127-156, one DGX Spark 34.9-44.4, two DGX Sparks 50-62. Without drafting,
+1 / 4 requests: two RTX PRO 4000 50.3 / 190 tok/s, two DGX Sparks 21.4 / 81 (0.14.3); one RTX PRO 4000 32 / 123, one
+DGX Spark 13.0 / 50.1 (0.14.1).
 RTX PRO 4000 Blackwell: an AMD EPYC host, PCIe 4.0; DGX Spark: DGX OS, driver 580.
 
-| Setup | Code, 1 / 4 requests | Prose, 1 / 4 requests | Code, 0.14.1 | Prose, 0.14.1 |
+| Setup | Code, 1 / 4 requests | Prose, 1 / 4 requests | Code, 0.14.3 | Prose, 0.14.3 |
 |---|---|---|---|---|
-| One RTX PRO 4000 | 91 / 193 | 48.6 / 132 | 85 / 168 | 46.0 / 112 |
-| Two RTX PRO 4000 (TP2) | 141 / 296 | 80 / 203 | 114 / 197 | 64 / 133 |
-| One DGX Spark | 42.1 / 95 | 21.6 / 66 | 40.6 / 85 | 20.7 / 58.6 |
-| Two DGX Sparks (TP2) | 54.0 / 140 | 35.5 / 103 | 47.0 / 103 | 29.4 / 76 |
+| One RTX PRO 4000 | 90 / 209 | 48.6 / 144 | 91 / 193 | 48.6 / 132 |
+| Two RTX PRO 4000 (TP2) | 140 / 318 | 80 / 216 | 141 / 296 | 80 / 203 |
+| One DGX Spark | 41.1 / 100 | 21.1 / 69 | 42.1 / 95 | 21.6 / 66 |
+| Two DGX Sparks (TP2) | 54.0 / 147 | 35.3 / 108 | 54.0 / 140 | 35.5 / 103 |
 
 ## Accuracy and tests
 

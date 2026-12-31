@@ -12,6 +12,7 @@ pub struct Smg {
     g44m: Function,
     g41x: Function,
     g44ms: Function,
+    g44msx: Function,
     redq: Function,
     /// one-pass MLP buffers (64 rows): quantized activations, their scales, partials
     dac: DeviceBuffer<u8>,
@@ -40,8 +41,8 @@ impl Smg {
         if std::env::var("MUSE_SMG").is_ok() && min_rows == 0 {
             return Ok(None);
         }
-        Ok(Some(Smg { xbf: mm.function("muse_x_bf16")?, g4m: mm.function("muse_gemv4m")?, g4ms: { let f = mm.function("muse_gemv4ms")?; f.set_max_dynamic_smem(64 * 528)?; f },
-            g44m: mm.function("muse_gemv44m")?, redq: mm.function("muse_gemv416_redq")?, g41x: { let f = mm.function("muse_gemv41x")?; f.set_max_dynamic_smem(G41X_XS as u32)?; f }, g44ms: { let f = mm.function("muse_gemv44ms")?; f.set_max_dynamic_smem(2 * 64 * 144)?; f }, dac: DeviceBuffer::zeroed(DEC_MAX * FF / 2)?, dasf: DeviceBuffer::zeroed(DEC_MAX * FF / 16)?,
+        Ok(Some(Smg { xbf: mm.function("muse_x_bf16")?, g4m: mm.function("muse_gemv4m")?, g4ms: { let f = mm.function("muse_gemv4ms7")?; f.set_max_dynamic_smem(2 * 64 * 128)?; f },
+            g44m: mm.function("muse_gemv44m")?, redq: mm.function("muse_gemv416_redq")?, g41x: { let f = mm.function("muse_gemv41x")?; f.set_max_dynamic_smem(G41X_XS as u32)?; f }, g44ms: { let f = mm.function("muse_gemv44ms")?; f.set_max_dynamic_smem(2 * 64 * 160)?; f }, g44msx: { let f = mm.function("muse_gemv44msx")?; f.set_max_dynamic_smem(16384)?; f }, dac: DeviceBuffer::zeroed(DEC_MAX * FF / 2)?, dasf: DeviceBuffer::zeroed(DEC_MAX * FF / 16)?,
             dpart: DeviceBuffer::zeroed((DEC_MAX * 2 * FF * KSG).max(DEC_MAX * D * KSD))?,
             xb: DeviceBuffer::zeroed(DEC_MAX * XB_K / 2)?, part: DeviceBuffer::zeroed(GPART / GEMV_ROWS * DEC_MAX)?, min_rows, on: std::cell::Cell::new(true) }))
     }
@@ -84,8 +85,8 @@ impl Model {
             if !(x == b.hf.ptr() && self.hf_xb.get() == g.xb.ptr()) {
                 s.launch(&g.xbf, ((rows * k / 2) as u32).div_ceil(256), 256, 0, (g.xb.ptr(), x, ldx as u32, rows as u32, k as u32))?;
             }
-            let (kf, sm) = if std::env::var_os("MUSE_SMG_NOSTAGE").is_some() { (&g.g4m, 0) } else { (&g.g4ms, (rows.div_ceil(8) * 8 * 528) as u32) };
-            s.launch(kf, (ctas as u32, ks as u32), 256, sm, (y, ldy as u32, g.part.ptr(), g.xb.ptr(), rows as u32,
+            let (kf, sm, gx) = if std::env::var_os("MUSE_SMG_NOSTAGE").is_some() { (&g.g4m, 0, ctas as u32) } else { (&g.g4ms, (2 * rows.div_ceil(8) * 8 * 128) as u32, n.div_ceil(112) as u32) };
+            s.launch(kf, (gx, ks as u32), 256, sm, (y, ldy as u32, g.part.ptr(), g.xb.ptr(), rows as u32,
                 k as u32, codes, sf, ws, n as u32, 1.0f32, ks as u32))?;
             if ks > 1 {
                 s.launch(&f.g416_red, ((rows * n) as u32).div_ceil(256), 256, 0, (y, ldy as u32, g.part.ptr(), ks as u32,
@@ -141,7 +142,7 @@ impl Model {
                 if !(r0 == 0 && self.hf_xb.get() == g.xb.ptr()) {
                     s.launch(&g.xbf, ((rows * k / 2) as u32).div_ceil(256), 256, 0, (g.xb.ptr(), x, D as u32, rows as u32, k as u32))?;
                 }
-                s.launch(&g.g4ms, grid, 256, (rows.div_ceil(8) * 8 * 528) as u32, (y, LDQKVG as u32, g.part.ptr(), g.xb.ptr(),
+                s.launch(&g.g4ms, (n.div_ceil(112) as u32, ks as u32), 256, (2 * rows.div_ceil(8) * 8 * 128) as u32, (y, LDQKVG as u32, g.part.ptr(), g.xb.ptr(),
                     rows as u32, k as u32, w.codes.ptr(), w.sf.ptr(), w.ws.ptr(), n as u32, 1.0f32, ks as u32))?;
             } else {
                 return Ok(false);
@@ -168,18 +169,27 @@ impl Model {
         // FF features (a tensor-parallel rank: its share)
         let (n2, ff) = (l.gu.n, l.down.k);
         let mu = n as u32;
-        let (gk, gs) = if std::env::var_os("MUSE_SMG_NOSTAGE").is_some() { (&g.g44m, 0) } else { (&g.g44ms, (2 * n.div_ceil(8) * 8 * 144) as u32) };
+        let (gk, gs, gw) = if std::env::var_os("MUSE_SMG_NOSTAGE").is_some() { (&g.g44m, 0, 256) }
+            else { (&g.g44ms, (2 * n.div_ceil(8) * 8 * 160) as u32, 192) };
+        let pmlp = std::env::var_os("MUSE_TP_PROF").is_some();
+        let mut mt = std::time::Instant::now();
+        macro_rules! mlap { ($i:expr) => { if pmlp { s.sync()?; let mut a = self.mlp_p.borrow_mut(); a[$i] += mt.elapsed().as_secs_f64() * 1000.0; mt = std::time::Instant::now(); } } }
         unsafe {
             s.launch(&f.q4a, ((n * D / 16) as u32).div_ceil(256), 256, 0, (g.dac.ptr(), g.dasf.ptr(), b.hb.ptr(),
                 mu, D as u32, D as u32, l.gu.g))?;
-            s.launch(gk, (((n2 / 16) as u32).div_ceil(8), KSG as u32), 256, gs, (g.dpart.ptr(), g.dac.ptr(),
+            mlap!(0);
+            s.launch(gk, (((n2 / 16) as u32).div_ceil(6), KSG as u32), gw, gs, (g.dpart.ptr(), g.dac.ptr(),
                 g.dasf.ptr(), mu, D as u32, l.gu.w.ptr(), gsw, n2 as u32, KSG as u32))?;
+            mlap!(1);
             s.launch(&f.gu_act, ((n * ff / 16) as u32).div_ceil(256), 256, 0, (g.dac.ptr(), g.dasf.ptr(), g.dpart.ptr(),
                 KSG as u32, mu, n2 as u32, l.gu.alpha.ptr(), l.down.g))?;
-            s.launch(gk, (((D / 16) as u32).div_ceil(8), KSD as u32), 256, gs, (g.dpart.ptr(), g.dac.ptr(), g.dasf.ptr(),
+            mlap!(2);
+            s.launch(gk, (((D / 16) as u32).div_ceil(6), KSD as u32), gw, gs, (g.dpart.ptr(), g.dac.ptr(), g.dasf.ptr(),
                 mu, ff as u32, l.down.w.ptr(), dsw, D as u32, KSD as u32))?;
+            mlap!(3);
             s.launch(&f.gemv_out, ((n * D) as u32).div_ceil(256), 256, 0, (b.yb.ptr(), D as u32, g.dpart.ptr(),
                 KSD as u32, mu, D as u32, l.down.alpha.ptr()))?;
+            mlap!(4);
         }
         Ok(true)
     }

@@ -12,7 +12,7 @@
 //! engine/tp.rs; on one card they are the plain calls).
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 
 use crate::q4::{Cfg, Item, ItemOut, Q4Engine, Q4Model};
 use fe_muse::engine::tp::{TpPark as Park, TpSnap as Snap};
@@ -113,17 +113,19 @@ impl Q4Model for MuseFe {
     fn commit_many(&mut self, c: &[(usize, usize)]) -> Result<()> {
         self.m.tp_commit_rows_many(c)
     }
-    fn mtp_draft(&mut self, items: &[(usize, u32)], k: usize) -> Result<Vec<Vec<u32>>> {
+    fn mtp_draft(&mut self, items: &[(usize, u32)], ks: &[usize]) -> Result<Vec<Vec<u32>>> {
         let mut out = vec![vec![]; items.len()];
         if self.m.dfl.is_none() {
             return Ok(out);
         }
+        ensure!(ks.len() == items.len(), "mtp_draft: {} k of {} items", ks.len(), items.len());
         // a draft block takes 16 positions of the slot: none in the last 16 (plain decode there)
-        let ok: Vec<usize> = (0..items.len()).filter(|&i| self.m.lens[items[i].0] + fe_muse::dflash::BLK <= self.m.ctx).collect();
+        let ok: Vec<usize> = (0..items.len()).filter(|&i| ks[i] >= 1
+            && self.m.lens[items[i].0] + fe_muse::dflash::BLK <= self.m.ctx).collect();
         if !ok.is_empty() {
             let sub: Vec<(usize, u32)> = ok.iter().map(|&i| items[i]).collect();
-            for (&i, mut d) in ok.iter().zip(self.m.dflash_draft(&sub)?) {
-                d.truncate(k);
+            let subk: Vec<usize> = ok.iter().map(|&i| ks[i]).collect();
+            for (&i, d) in ok.iter().zip(self.m.dflash_draft_ks(&sub, &subk)?) {
                 out[i] = d;
             }
         }

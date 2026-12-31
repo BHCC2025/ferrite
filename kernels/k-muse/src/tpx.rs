@@ -6,14 +6,15 @@
 use super::*;
 
 #[inline(always)]
-unsafe fn src(srcs: *const u64, p: u32) -> *const u32 {
-    *srcs.add(p as usize) as *const u32
+unsafe fn src(srcs: *const u64, mine: *const u8, rank: u32, p: u32) -> *const u32 {
+    if !mine.is_null() && p == rank { mine as *const u32 } else { *srcs.add(p as usize) as *const u32 }
 }
 
 /// out[i] = sum over the ranks p in `mask`, in rank order, of src_p[i] (f32). n % 4 == 0.
 /// grid ceil(n / 1024), block 256 (4 values a thread).
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn muse_tp_sum_f32(out: *mut f32, srcs: *const u64, world: u32, mask: u32, n: u32) {
+pub unsafe extern "ptx-kernel" fn muse_tp_sum_f32(out: *mut f32, srcs: *const u64, mine: *const u8, rank: u32,
+    world: u32, mask: u32, n: u32) {
     let i = (bid_x() * 256 + tid_x()) * 4;
     if i >= n {
         return;
@@ -23,7 +24,7 @@ pub unsafe extern "ptx-kernel" fn muse_tp_sum_f32(out: *mut f32, srcs: *const u6
     let mut p = 0;
     while p < world {
         if mask & (1 << p) != 0 {
-            let v = ldg_nc_v4(src(srcs, p).add(i as usize));
+            let v = ldg_nc_v4(src(srcs, mine, rank, p).add(i as usize));
             kcommon::unroll!(j in 4 => {
                 let x = f32::from_bits(v[j]);
                 acc[j] = if first { x } else { acc[j] + x };
@@ -40,7 +41,8 @@ pub unsafe extern "ptx-kernel" fn muse_tp_sum_f32(out: *mut f32, srcs: *const u6
 /// out[i] (f32) = sum over the ranks p in `mask`, in rank order, of src_p[i] (bf16, widened to f32). n % 8 == 0.
 /// grid ceil(n / 2048), block 256 (8 values a thread).
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn muse_tp_sum_bf16(out: *mut f32, srcs: *const u64, world: u32, mask: u32, n: u32) {
+pub unsafe extern "ptx-kernel" fn muse_tp_sum_bf16(out: *mut f32, srcs: *const u64, mine: *const u8, rank: u32,
+    world: u32, mask: u32, n: u32) {
     let i = (bid_x() * 256 + tid_x()) * 8;
     if i >= n {
         return;
@@ -50,7 +52,7 @@ pub unsafe extern "ptx-kernel" fn muse_tp_sum_bf16(out: *mut f32, srcs: *const u
     let mut p = 0;
     while p < world {
         if mask & (1 << p) != 0 {
-            let v = ldg_nc_v4(src(srcs, p).add(i as usize / 2));
+            let v = ldg_nc_v4(src(srcs, mine, rank, p).add(i as usize / 2));
             kcommon::unroll!(j in 4 => {
                 let (lo, hi) = (bf16::lo(v[j]), bf16::hi(v[j]));
                 acc[2 * j] = if first { lo } else { acc[2 * j] + lo };
@@ -68,7 +70,8 @@ pub unsafe extern "ptx-kernel" fn muse_tp_sum_bf16(out: *mut f32, srcs: *const u
 /// Column gather of 32-bit words: rank p's block src_p [rows][w_p] lands at out [rows][w0 + w1 + w2] columns
 /// off_p .. off_p + w_p (rank order). world <= 3 (w2 = 0 for two ranks). grid (ceil(total / 256), rows), block 256.
 #[unsafe(no_mangle)]
-pub unsafe extern "ptx-kernel" fn muse_tp_gather(out: *mut u32, srcs: *const u64, w0: u32, w1: u32, w2: u32) {
+pub unsafe extern "ptx-kernel" fn muse_tp_gather(out: *mut u32, srcs: *const u64, mine: *const u8, rank: u32,
+    w0: u32, w1: u32, w2: u32) {
     let total = w0 + w1 + w2;
     let j = bid_x() * 256 + tid_x();
     if j >= total {
@@ -76,7 +79,7 @@ pub unsafe extern "ptx-kernel" fn muse_tp_gather(out: *mut u32, srcs: *const u64
     }
     let r = bid_y();
     let (p, c, w) = if j < w0 { (0, j, w0) } else if j < w0 + w1 { (1, j - w0, w1) } else { (2, j - w0 - w1, w2) };
-    *out.add((r * total + j) as usize) = *src(srcs, p).add((r * w + c) as usize);
+    *out.add((r * total + j) as usize) = *src(srcs, mine, rank, p).add((r * w + c) as usize);
 }
 
 // ---- graph-capturable synchronisation (MUSE_TP_SYNC=flags, the default) -------------------------------------------

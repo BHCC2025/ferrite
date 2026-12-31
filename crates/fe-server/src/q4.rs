@@ -85,11 +85,11 @@ pub trait Q4Model {
         }
         Ok(())
     }
-    /// For every (slot, tok): `k` greedy MTP drafts after the slot's sequence followed by `tok`.
-    fn mtp_draft(&mut self, items: &[(usize, u32)], k: usize) -> Result<Vec<Vec<u32>>>;
+    /// For every (slot, tok): `ks[i]` greedy MTP drafts after the slot's sequence followed by `tok`.
+    fn mtp_draft(&mut self, items: &[(usize, u32)], ks: &[usize]) -> Result<Vec<Vec<u32>>>;
     /// With two drafters loaded (Q4_DRAFT=both): the MTP block's drafts; `mtp_draft` gives the block drafter's.
-    fn mtp_only_draft(&mut self, items: &[(usize, u32)], k: usize) -> Result<Vec<Vec<u32>>> {
-        self.mtp_draft(items, k)
+    fn mtp_only_draft(&mut self, items: &[(usize, u32)], ks: &[usize]) -> Result<Vec<Vec<u32>>> {
+        self.mtp_draft(items, ks)
     }
     /// The slot's state at its current length, without the K / V (which stays in the slot).
     fn snap_save(&mut self, s: usize) -> Result<Self::Snap>;
@@ -922,6 +922,11 @@ impl<S, P> Sched<S, P> {
         }
         // one batched MTP chain for every drafting lane (each takes its own count)
         let all: Vec<usize> = (0..live.len()).filter(|&k| ds[k] > 0).collect();
+        let probe = env_on("MUSE_STEP_TIME", false);
+        let ks_probe = ds.clone();
+        let all_probe = all.len();
+        let rows_probe: usize = rows.iter().map(|r: &Vec<u32>| r.len()).sum();
+        let t_draft = Instant::now();
         // Q4_DRAFT=both: the lanes on MTP draft in a second call
         let (dm, db): (Vec<usize>, Vec<usize>) = all.into_iter().partition(|&k| self.lanes[live[k]].act.as_ref().unwrap().on_mtp);
         for (di, mtp) in [(db, false), (dm, true)] {
@@ -929,8 +934,8 @@ impl<S, P> Sched<S, P> {
                 continue;
             }
             let items: Vec<(usize, u32)> = di.iter().map(|&k| (live[k], rows[k][0])).collect();
-            let kmax = di.iter().map(|&k| ds[k]).max().unwrap();
-            match if mtp { m.mtp_only_draft(&items, kmax) } else { m.mtp_draft(&items, kmax) } {
+            let ks: Vec<usize> = di.iter().map(|&k| ds[k]).collect();
+            match if mtp { m.mtp_only_draft(&items, &ks) } else { m.mtp_draft(&items, &ks) } {
                 Ok(v) => {
                     for (&k, d) in di.iter().zip(v) {
                         rows[k].extend(d.into_iter().take(ds[k]));
@@ -944,7 +949,9 @@ impl<S, P> Sched<S, P> {
                 }
             }
         }
+        let draft_ms = t_draft.elapsed().as_secs_f64() * 1000.0;
         let items: Vec<Item> = live.iter().zip(&rows).zip(&want).map(|((&l, r), &w)| Item { slot: l, rows: r, logits: w }).collect();
+        let t_step = Instant::now();
         let outs = match m.step(&items) {
             Ok(o) => o,
             Err(e) => {
@@ -957,6 +964,9 @@ impl<S, P> Sched<S, P> {
                 return Ok(());
             }
         };
+        if probe {
+            tracing::info!("q4 time: nl={} drafted={} ks={:?} rows={} draft={:.2} ms step={:.2} ms", live.len(), all_probe, ks_probe, rows_probe, draft_ms, t_step.elapsed().as_secs_f64() * 1000.0);
+        }
         let mut done = Vec::with_capacity(live.len());
         for (k, &l) in live.iter().enumerate() {
             let mut a = self.lanes[l].act.take().unwrap();

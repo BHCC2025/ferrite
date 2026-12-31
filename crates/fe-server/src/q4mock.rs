@@ -153,14 +153,14 @@ impl Q4Model for MockQ4 {
         sl.cells.extend_from_slice(&p[..n]);
         Ok(())
     }
-    fn mtp_draft(&mut self, items: &[(usize, u32)], k: usize) -> Result<Vec<Vec<u32>>> {
+    fn mtp_draft(&mut self, items: &[(usize, u32)], ks: &[usize]) -> Result<Vec<Vec<u32>>> {
         let mut all = vec![];
-        for &(s, tok) in items {
+        for (i, &(s, tok)) in items.iter().enumerate() {
             let sl = &self.slots[s];
             let mut h = sl.state();
             let mut t = tok;
             let mut out = vec![];
-            for _ in 0..k {
+            for _ in 0..ks[i] {
                 h = mix(mix(h, t as u64), DECODE);
                 let g = crate::sampler::argmax(&logits_t(h, t, self.echo));
                 // wrong one time in four
@@ -172,13 +172,13 @@ impl Q4Model for MockQ4 {
         Ok(all)
     }
     /// The second drafter (Q4_DRAFT=both): wrong one time in two.
-    fn mtp_only_draft(&mut self, items: &[(usize, u32)], k: usize) -> Result<Vec<Vec<u32>>> {
+    fn mtp_only_draft(&mut self, items: &[(usize, u32)], ks: &[usize]) -> Result<Vec<Vec<u32>>> {
         let mut all = vec![];
-        for &(s, tok) in items {
+        for (i, &(s, tok)) in items.iter().enumerate() {
             let mut h = self.slots[s].state();
             let mut t = tok;
             let mut out = vec![];
-            for _ in 0..k {
+            for _ in 0..ks[i] {
                 h = mix(mix(h, t as u64), DECODE);
                 let g = crate::sampler::argmax(&logits_t(h, t, self.echo));
                 t = if mix(h, 91) % 2 == 0 { (g + 1) % VOCAB as u32 } else { g };
